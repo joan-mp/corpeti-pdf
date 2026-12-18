@@ -23,3 +23,6 @@ opt-level = 3
 [profile.profiling]
 inherits = "release"
 debug = true
+
+[patch.crates-io]
+tiny-skia = { path = "third_party/tiny-skia" }
