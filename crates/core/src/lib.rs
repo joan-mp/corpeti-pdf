@@ -10,6 +10,7 @@ pub mod font;
 pub mod function;
 pub mod geom;
 pub mod image;
+pub mod inflate;
 pub mod object;
 pub mod pages;
 pub mod parse;

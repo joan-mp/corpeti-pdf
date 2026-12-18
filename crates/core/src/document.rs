@@ -32,6 +32,32 @@ impl Source {
             Source::Vec(v) => v,
         }
     }
+
+    /// Hint that `part` (a sub-slice of this source) won't be read again soon:
+    /// file-backed pages are dropped from the resident set (they re-fault
+    /// from the file if needed). Keeps RSS flat while streaming huge files.
+    pub fn release(&self, part: &[u8]) {
+        #[cfg(unix)]
+        if let Source::Mmap(m) = self {
+            let base = m.as_ptr() as usize;
+            let p = part.as_ptr() as usize;
+            if p < base || p + part.len() > base + m.len() {
+                return;
+            }
+            // 64 KiB alignment covers every page size in use (4K, 16K, 64K).
+            const A: usize = 64 << 10;
+            let from = (p - base).div_ceil(A) * A;
+            let to = ((p - base + part.len()) / A) * A;
+            if to > from {
+                // SAFETY: read-only file mapping; MADV_DONTNEED only drops
+                // clean page-cache pages from this process, contents stay.
+                unsafe {
+                    let _ = m.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, from, to - from);
+                }
+            }
+        }
+        let _ = part;
+    }
 }
 
 pub struct ObjStm {
@@ -107,8 +133,39 @@ thread_local! {
     static LOAD_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
+/// Raw stream bytes that can be handed to worker threads.
+pub enum SharedBytes {
+    File(Arc<Source>, usize, usize),
+    Owned(Arc<[u8]>),
+    Vec(Vec<u8>),
+}
+
+impl crate::inflate::Shared for SharedBytes {
+    fn release(&self, part: &[u8]) {
+        if let SharedBytes::File(s, _, _) = self {
+            s.release(part);
+        }
+    }
+}
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            SharedBytes::File(s, a, b) => &s.bytes()[*a..*b],
+            SharedBytes::Owned(v) => v,
+            SharedBytes::Vec(v) => v,
+        }
+    }
+}
+
+/// Flate streams at least this large (compressed) are read through the
+/// parallel inflater. Readers (content streams) are usually limited by their
+/// consumer, and every chunk in flight holds its output, so only very large
+/// streams qualify; images use the parallel sink path from 4 MiB up.
+const PARALLEL_INFLATE_MIN: usize = 64 << 20;
+
 pub struct Document {
-    src: Source,
+    src: Arc<Source>,
     xref: RwLock<Xref>,
     pub trailer: Dict,
     cache: [RwLock<HashMap<u32, Object>>; SHARDS],
@@ -137,6 +194,7 @@ impl Document {
     }
 
     fn from_source(src: Source) -> Result<Arc<Document>> {
+        let src = Arc::new(src);
         let data = src.bytes();
         if data.is_empty() {
             return Err(Error::Syntax("empty file"));
@@ -151,7 +209,7 @@ impl Document {
         };
         crate::trace("xref chain", t0);
         let mut doc = Document {
-            src,
+            src: src.clone(),
             xref: RwLock::new(xref),
             trailer,
             cache: std::array::from_fn(|_| RwLock::new(HashMap::new())),
@@ -438,11 +496,39 @@ impl Document {
     /// image codec, the reader yields the codec's input and the spec is returned.
     pub fn stream_reader<'a>(&'a self, s: &'a Stream) -> (Box<dyn Read + Send + 'a>, Option<FilterSpec>) {
         let chain = self.filter_chain(&s.dict);
+        // Large Flate streams: parallel inflate over shared bytes.
+        if let Some(first) = chain.first() {
+            let big = match &s.data {
+                StreamData::File { len, .. } => *len as usize >= PARALLEL_INFLATE_MIN,
+                StreamData::Owned(v) => v.len() >= PARALLEL_INFLATE_MIN,
+            };
+            if first.filter == filters::Filter::Flate && big && std::env::var_os("CORPETI_NO_PINFLATE").is_none() {
+                let shared = match self.stream_raw(s) {
+                    Cow::Owned(v) => SharedBytes::Vec(v),
+                    Cow::Borrowed(_) => match &s.data {
+                        StreamData::File { offset, len } => {
+                            let n = self.src.bytes().len();
+                            let a = (*offset as usize).min(n);
+                            SharedBytes::File(self.src.clone(), a, (a + *len as usize).min(n))
+                        }
+                        StreamData::Owned(v) => SharedBytes::Owned(v.clone()),
+                    },
+                };
+                let r: Box<dyn Read + Send + 'a> = Box::new(crate::inflate::ParallelInflate::new(shared, 1 << 20));
+                let r = filters::with_predictor(r, &first.params);
+                return apply_chain(r, &chain[1..]);
+            }
+        }
         let src: Box<dyn Read + Send + 'a> = match self.stream_raw(s) {
             Cow::Borrowed(b) => Box::new(b),
             Cow::Owned(v) => Box::new(std::io::Cursor::new(v)),
         };
         apply_chain(src, &chain)
+    }
+
+    /// See [`Source::release`].
+    pub fn release(&self, part: &[u8]) {
+        self.src.release(part);
     }
 
     /// Fully decode a stream (stopping before any image codec).

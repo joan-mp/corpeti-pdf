@@ -155,6 +155,11 @@ pub fn decode_image(doc: &Document, src: ImageSource, resources: Option<&Dict>, 
             let (tw, th) = target(cw, ch, max);
             convert_rows(&p, &mut std::io::Cursor::new(samples), tw, th, comps)?
         }
+        _ if parallel_ok(doc, &src, &chain, tw, th, &p) => {
+            let ImageSource::Stream(s) = &src else { unreachable!() };
+            let raw = doc.stream_raw(s);
+            convert_parallel(&p, &raw, tw, th, if p.stencil { 1 } else { ncomp_cs }, &|part| doc.release(part))?
+        }
         _ => {
             let mut reader: Box<dyn Read + Send + '_> = match &src {
                 ImageSource::Stream(s) => doc.stream_reader(s).0,
@@ -180,6 +185,19 @@ pub fn decode_image(doc: &Document, src: ImageSource, resources: Option<&Dict>, 
         }
     }
     Some(img)
+}
+
+/// A single plain Flate filter on a large, downsampled stream image.
+fn parallel_ok(_doc: &Document, src: &ImageSource, chain: &[FilterSpec], tw: usize, th: usize, p: &Params) -> bool {
+    let ImageSource::Stream(s) = src else { return false };
+    let big = match &s.data {
+        crate::object::StreamData::File { len, .. } => *len >= 4 << 20,
+        crate::object::StreamData::Owned(v) => v.len() >= 4 << 20,
+    };
+    big && (tw != p.w || th != p.h)
+        && chain.len() == 1
+        && chain[0].filter == Filter::Flate
+        && chain[0].params.as_ref().and_then(|d| d.get("Predictor")).and_then(|o| o.as_i64()).unwrap_or(1) <= 1
 }
 
 fn read_codec_input(doc: &Document, src: &ImageSource, chain: &[FilterSpec]) -> Option<Vec<u8>> {
@@ -335,102 +353,88 @@ fn decode_codec(doc: &Document, codec: &FilterSpec, data: &[u8], p: &Params, dic
 }
 
 /// Read raw sample rows from `r`, convert to RGBA and box-downsample to (tw, th).
-fn convert_rows(p: &Params, r: &mut dyn Read, tw: usize, th: usize, ncomp: usize) -> Option<DecodedImage> {
-    let (w, h) = (p.w, p.h);
-    let bpc = p.bpc.clamp(1, 16) as usize;
-    let row_bytes = (w * ncomp * bpc).div_ceil(8);
-    let maxv = ((1u32 << bpc) - 1) as f64;
+/// Converts raw sample rows of an image to RGBA (straight alpha).
+struct RowConv<'p> {
+    p: &'p Params,
+    w: usize,
+    bpc: usize,
+    ncomp: usize,
+    row_bytes: usize,
+    single_lut: Option<Vec<[u8; 4]>>,
+    cs: ColorSpace,
+    fast_rgb: bool,
+    fast_cmyk: bool,
+    /// Every converted pixel is opaque.
+    opaque: bool,
+}
 
-    // Per-component lookup: raw sample -> decoded component value.
-    let lut_size = 1usize << bpc.min(8);
-    let decode_val = |c: usize, raw: u32| -> f64 {
+impl<'p> RowConv<'p> {
+    fn new(p: &'p Params, ncomp: usize) -> Self {
+        let bpc = p.bpc.clamp(1, 16) as usize;
+        let row_bytes = (p.w * ncomp * bpc).div_ceil(8);
+        let lut_size = 1usize << bpc.min(8);
+        let single_lut: Option<Vec<[u8; 4]>> = (ncomp == 1).then(|| {
+            let mut t = vec![[0u8; 4]; lut_size];
+            for (raw, e) in t.iter_mut().enumerate() {
+                let v = Self::decode_val(p, bpc, 0, raw as u32);
+                if p.stencil {
+                    // 0 = paint (alpha 255) unless Decode is [1 0].
+                    *e = [0, 0, 0, if v < 0.5 { 255 } else { 0 }];
+                } else {
+                    let cs = p.cs.as_ref().unwrap_or(&ColorSpace::Gray);
+                    let rgb = cs.to_rgb(&[v]);
+                    *e = [(rgb[0] * 255.0 + 0.5) as u8, (rgb[1] * 255.0 + 0.5) as u8, (rgb[2] * 255.0 + 0.5) as u8, 255];
+                }
+            }
+            t
+        });
+        let cs = p.cs.clone().unwrap_or(ColorSpace::Gray);
+        let identity_decode = p.decode.iter().all(|&(a, b)| a == 0.0 && b == 1.0);
+        let fast_rgb = bpc == 8 && matches!(cs, ColorSpace::Rgb) && identity_decode;
+        let fast_cmyk = bpc == 8 && matches!(cs, ColorSpace::Cmyk) && identity_decode;
+        let opaque = p.color_key.is_none() && !p.stencil;
+        RowConv { p, w: p.w, bpc, ncomp, row_bytes, single_lut, cs, fast_rgb, fast_cmyk, opaque }
+    }
+
+    fn decode_val(p: &Params, bpc: usize, c: usize, raw: u32) -> f64 {
+        let maxv = ((1u32 << bpc) - 1) as f64;
         let (d0, d1) = p.decode.get(c).copied().unwrap_or((0.0, 1.0));
         let v = if bpc > 8 { raw as f64 / 255.0 * maxv } else { raw as f64 };
         d0 + v * (d1 - d0) / maxv
-    };
+    }
 
-    // Fast single-channel LUT (gray, indexed, separation, stencil): raw -> rgba.
-    let single_lut: Option<Vec<[u8; 4]>> = if ncomp == 1 {
-        let mut t = vec![[0u8; 4]; lut_size];
-        for (raw, e) in t.iter_mut().enumerate() {
-            let raw_v = raw as u32;
-            if p.stencil {
-                // 0 = paint (alpha 255) unless Decode is [1 0].
-                let v = decode_val(0, raw_v);
-                let a = if v < 0.5 { 255 } else { 0 };
-                *e = [0, 0, 0, a];
-            } else {
-                let cs = p.cs.as_ref().unwrap_or(&ColorSpace::Gray);
-                let rgb = cs.to_rgb(&[decode_val(0, raw_v)]);
-                *e = [(rgb[0] * 255.0 + 0.5) as u8, (rgb[1] * 255.0 + 0.5) as u8, (rgb[2] * 255.0 + 0.5) as u8, 255];
+    fn raw_at(&self, row: &[u8], idx: usize) -> u32 {
+        match self.bpc {
+            8 => row[idx] as u32,
+            16 => row[idx * 2] as u32,
+            bpc => {
+                let bit = idx * bpc;
+                let mut v = 0u32;
+                for k in 0..bpc {
+                    let b = bit + k;
+                    v = v << 1 | ((row[b / 8] >> (7 - b % 8)) & 1) as u32;
+                }
+                v
             }
         }
-        Some(t)
-    } else {
-        None
-    };
-    let cs = p.cs.clone().unwrap_or(ColorSpace::Gray);
-    let identity_decode = p.decode.iter().all(|&(a, b)| a == 0.0 && b == 1.0);
-    let fast_rgb = bpc == 8 && matches!(cs, ColorSpace::Rgb) && identity_decode;
-    let fast_cmyk = bpc == 8 && matches!(cs, ColorSpace::Cmyk) && identity_decode;
+    }
 
-    let mut row = vec![0u8; row_bytes];
-    let mut rgba_row = vec![0u8; w * 4];
-    // Accumulators for the current output row.
-    let downsample = tw != w || th != h;
-    let mut acc: Vec<u32> = if downsample { vec![0; tw * 5] } else { Vec::new() };
-    let mut out = vec![0u8; tw * th * 4];
-    let mut cur_out_y = 0usize;
-    let xmap: Vec<u32> = (0..w).map(|x| ((x * tw) / w) as u32).collect();
-    let mut comps = [0f64; 32];
-
-    let flush = |acc: &mut Vec<u32>, out: &mut Vec<u8>, oy: usize| {
-        for ox in 0..tw {
-            let a = &mut acc[ox * 5..ox * 5 + 5];
-            let n = a[4].max(1);
-            let o = (oy * tw + ox) * 4;
-            out[o] = (a[0] / n) as u8;
-            out[o + 1] = (a[1] / n) as u8;
-            out[o + 2] = (a[2] / n) as u8;
-            out[o + 3] = (a[3] / n) as u8;
-            a.fill(0);
-        }
-    };
-
-    for y in 0..h {
-        // Read one row (short reads at EOF leave zeros).
-        let mut got = 0;
-        while got < row_bytes {
-            match r.read(&mut row[got..]) {
-                Ok(0) => break,
-                Ok(n) => got += n,
-                Err(_) => break,
+    fn convert(&self, row: &[u8], rgba_row: &mut [u8]) {
+        let (w, bpc, ncomp) = (self.w, self.bpc, self.ncomp);
+        if self.fast_rgb {
+            for (d, s) in rgba_row.chunks_exact_mut(4).zip(row.chunks_exact(3)).take(w) {
+                d[..3].copy_from_slice(s);
+                d[3] = 255;
             }
-        }
-        if got == 0 {
-            // Truncated image: keep what we have.
-            if y == 0 {
-                return None;
-            }
-            break;
-        }
-        row[got..].fill(0);
-        // Convert to RGBA (premultiplied; colors are opaque so far).
-        if fast_rgb {
-            for x in 0..w {
-                rgba_row[x * 4..x * 4 + 3].copy_from_slice(&row[x * 3..x * 3 + 3]);
-                rgba_row[x * 4 + 3] = 255;
-            }
-        } else if fast_cmyk {
-            for x in 0..w {
-                let c = &row[x * 4..x * 4 + 4];
+        } else if self.fast_cmyk {
+            for (d, c) in rgba_row.chunks_exact_mut(4).zip(row.chunks_exact(4)).take(w) {
                 let k = 255 - c[3] as u32;
-                rgba_row[x * 4] = ((255 - c[0] as u32) * k / 255) as u8;
-                rgba_row[x * 4 + 1] = ((255 - c[1] as u32) * k / 255) as u8;
-                rgba_row[x * 4 + 2] = ((255 - c[2] as u32) * k / 255) as u8;
-                rgba_row[x * 4 + 3] = 255;
+                d[0] = ((255 - c[0] as u32) * k / 255) as u8;
+                d[1] = ((255 - c[1] as u32) * k / 255) as u8;
+                d[2] = ((255 - c[2] as u32) * k / 255) as u8;
+                d[3] = 255;
             }
-        } else if let Some(lut) = &single_lut {
+        } else if let Some(lut) = &self.single_lut {
             if bpc == 8 {
                 for x in 0..w {
                     rgba_row[x * 4..x * 4 + 4].copy_from_slice(&lut[row[x] as usize]);
@@ -449,73 +453,51 @@ fn convert_rows(p: &Params, r: &mut dyn Read, tw: usize, th: usize, ncomp: usize
                 }
             }
         } else {
+            let mut comps = [0f64; 32];
             for x in 0..w {
-                let mut raws = [0u32; 32];
                 for c in 0..ncomp.min(32) {
-                    let idx = x * ncomp + c;
-                    let raw = match bpc {
-                        8 => row[idx] as u32,
-                        16 => row[idx * 2] as u32,
-                        _ => {
-                            let bit = idx * bpc;
-                            let mut v = 0u32;
-                            for k in 0..bpc {
-                                let b = bit + k;
-                                v = v << 1 | ((row[b / 8] >> (7 - b % 8)) & 1) as u32;
-                            }
-                            v
-                        }
-                    };
-                    raws[c] = raw;
-                    comps[c] = decode_val(c, raw);
+                    comps[c] = Self::decode_val(self.p, bpc, c, self.raw_at(row, x * ncomp + c));
                 }
-                let rgb = cs.to_rgb(&comps[..ncomp.min(32)]);
+                let rgb = self.cs.to_rgb(&comps[..ncomp.min(32)]);
                 let o = x * 4;
                 rgba_row[o] = (rgb[0] * 255.0 + 0.5) as u8;
                 rgba_row[o + 1] = (rgb[1] * 255.0 + 0.5) as u8;
                 rgba_row[o + 2] = (rgb[2] * 255.0 + 0.5) as u8;
                 rgba_row[o + 3] = 255;
-                if let Some(ck) = &p.color_key {
-                    if ck.len() >= ncomp && (0..ncomp).all(|c| raws[c] >= ck[c].0 && raws[c] <= ck[c].1) {
-                        rgba_row[o..o + 4].fill(0);
-                    }
-                }
             }
         }
-        if p.color_key.is_some() && (single_lut.is_some() || fast_rgb || fast_cmyk) {
-            // Color key on the fast paths: re-check raw samples.
-            let ck = p.color_key.as_ref().unwrap();
+        if let Some(ck) = &self.p.color_key {
             for x in 0..w {
-                let ok = (0..ncomp).all(|c| {
-                    let idx = x * ncomp + c;
-                    let raw = if bpc == 8 { row[idx] as u32 } else {
-                        let bit = idx * bpc;
-                        let mut v = 0u32;
-                        for k in 0..bpc { let b = bit + k; v = v << 1 | ((row[b / 8] >> (7 - b % 8)) & 1) as u32; }
-                        v
-                    };
-                    ck.get(c).map(|r| raw >= r.0 && raw <= r.1).unwrap_or(false)
-                });
+                let ok = ck.len() >= ncomp
+                    && (0..ncomp).all(|c| {
+                        let raw = self.raw_at(row, x * ncomp + c);
+                        raw >= ck[c].0 && raw <= ck[c].1
+                    });
                 if ok {
                     rgba_row[x * 4..x * 4 + 4].fill(0);
                 }
             }
         }
-        if !downsample {
-            out[y * w * 4..(y + 1) * w * 4].copy_from_slice(&rgba_row);
-            continue;
+    }
+}
+
+/// Box-filter accumulation of one source row into `acc` (5 u32 per output
+/// pixel: premultiplied r, g, b, alpha, count).
+#[inline]
+fn accumulate(rgba_row: &[u8], xmap: &[u32], acc: &mut [u32], opaque: bool) {
+    if opaque {
+        for (s, &ox) in rgba_row.chunks_exact(4).zip(xmap) {
+            let a = &mut acc[ox as usize * 5..ox as usize * 5 + 5];
+            a[0] += s[0] as u32;
+            a[1] += s[1] as u32;
+            a[2] += s[2] as u32;
+            a[3] += 255;
+            a[4] += 1;
         }
-        let oy = (y * th) / h;
-        if oy != cur_out_y {
-            flush(&mut acc, &mut out, cur_out_y);
-            cur_out_y = oy;
-        }
-        for x in 0..w {
-            let ox = xmap[x] as usize;
-            let a = &mut acc[ox * 5..ox * 5 + 5];
-            let s = &rgba_row[x * 4..x * 4 + 4];
+    } else {
+        for (s, &ox) in rgba_row.chunks_exact(4).zip(xmap) {
+            let a = &mut acc[ox as usize * 5..ox as usize * 5 + 5];
             let al = s[3] as u32;
-            // Accumulate premultiplied.
             a[0] += s[0] as u32 * al / 255;
             a[1] += s[1] as u32 * al / 255;
             a[2] += s[2] as u32 * al / 255;
@@ -523,8 +505,62 @@ fn convert_rows(p: &Params, r: &mut dyn Read, tw: usize, th: usize, ncomp: usize
             a[4] += 1;
         }
     }
+}
+
+fn flush_row(acc: &[u32], out: &mut [u8]) {
+    for (o, a) in out.chunks_exact_mut(4).zip(acc.chunks_exact(5)) {
+        let n = a[4].max(1);
+        o[0] = (a[0] / n) as u8;
+        o[1] = (a[1] / n) as u8;
+        o[2] = (a[2] / n) as u8;
+        o[3] = (a[3] / n) as u8;
+    }
+}
+
+fn convert_rows(p: &Params, r: &mut dyn Read, tw: usize, th: usize, ncomp: usize) -> Option<DecodedImage> {
+    let (w, h) = (p.w, p.h);
+    let conv = RowConv::new(p, ncomp);
+    let row_bytes = conv.row_bytes;
+    let mut row = vec![0u8; row_bytes];
+    let mut rgba_row = vec![0u8; w * 4];
+    let downsample = tw != w || th != h;
+    let mut acc: Vec<u32> = if downsample { vec![0; tw * 5] } else { Vec::new() };
+    let mut out = vec![0u8; tw * th * 4];
+    let mut cur_out_y = 0usize;
+    let xmap: Vec<u32> = (0..w).map(|x| ((x * tw) / w) as u32).collect();
+    for y in 0..h {
+        // Read one row (short reads at EOF leave zeros).
+        let mut got = 0;
+        while got < row_bytes {
+            match r.read(&mut row[got..]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(_) => break,
+            }
+        }
+        if got == 0 {
+            // Truncated image: keep what we have.
+            if y == 0 {
+                return None;
+            }
+            break;
+        }
+        row[got..].fill(0);
+        conv.convert(&row, &mut rgba_row);
+        if !downsample {
+            out[y * w * 4..(y + 1) * w * 4].copy_from_slice(&rgba_row);
+            continue;
+        }
+        let oy = (y * th) / h;
+        if oy != cur_out_y {
+            flush_row(&acc, &mut out[cur_out_y * tw * 4..(cur_out_y + 1) * tw * 4]);
+            acc.fill(0);
+            cur_out_y = oy;
+        }
+        accumulate(&rgba_row, &xmap, &mut acc, conv.opaque);
+    }
     if downsample {
-        flush(&mut acc, &mut out, cur_out_y);
+        flush_row(&acc, &mut out[cur_out_y * tw * 4..(cur_out_y + 1) * tw * 4]);
     } else {
         // Premultiply.
         for px in out.chunks_exact_mut(4) {
@@ -535,6 +571,101 @@ fn convert_rows(p: &Params, r: &mut dyn Read, tw: usize, th: usize, ncomp: usize
                 px[2] = (px[2] as u32 * a / 255) as u8;
             }
         }
+    }
+    Some(DecodedImage { width: tw as u32, height: th as u32, rgba: out, stencil: p.stencil })
+}
+
+/// Huge Flate images being downsampled: inflate in parallel and box-filter
+/// each piece of output on the worker that produced it.
+fn convert_parallel(p: &Params, data: &[u8], tw: usize, th: usize, ncomp: usize, release: &(dyn Fn(&[u8]) + Sync)) -> Option<DecodedImage> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    let (w, h) = (p.w, p.h);
+    let conv = RowConv::new(p, ncomp);
+    let rb = conv.row_bytes;
+    if rb == 0 {
+        return None;
+    }
+    let xmap: Vec<u32> = (0..w).map(|x| ((x * tw) / w) as u32).collect();
+    let acc = Mutex::new(vec![0u32; tw * th * 5]);
+    // Rows split across pieces: assembled here.
+    let partial: Mutex<HashMap<usize, (Vec<u8>, usize)>> = Mutex::new(HashMap::new());
+    let total_rows_bytes = (rb * h) as u64;
+    let process = |rows: &mut dyn Iterator<Item = (usize, &[u8])>| {
+        let mut rgba_row = vec![0u8; w * 4];
+        let mut local: Vec<u32> = Vec::new();
+        let mut lo = usize::MAX;
+        let mut flush_local = |local: &mut Vec<u32>, lo: usize| {
+            if lo != usize::MAX {
+                let mut g = acc.lock().unwrap();
+                for (d, s) in g[lo * tw * 5..lo * tw * 5 + local.len()].iter_mut().zip(local.iter()) {
+                    *d += *s;
+                }
+            }
+            local.clear();
+        };
+        for (y, row) in rows {
+            let oy = (y * th) / h;
+            if lo == usize::MAX || oy < lo || oy >= lo + local.len() / (tw * 5) {
+                // New output-row window.
+                if oy != lo + local.len() / (tw * 5).max(1) || lo == usize::MAX {
+                    flush_local(&mut local, lo);
+                    lo = oy;
+                }
+                local.resize(local.len() + tw * 5, 0);
+            }
+            conv.convert(row, &mut rgba_row);
+            let k = (oy - lo) * tw * 5;
+            accumulate(&rgba_row, &xmap, &mut local[k..k + tw * 5], conv.opaque);
+        }
+        flush_local(&mut local, lo);
+    };
+    let sink = |off: u64, bytes: &[u8]| {
+        if off >= total_rows_bytes {
+            return;
+        }
+        let bytes = &bytes[..bytes.len().min((total_rows_bytes - off) as usize)];
+        let off = off as usize;
+        let end = off + bytes.len();
+        let first_full = off.div_ceil(rb);
+        let last_full = end / rb; // exclusive
+        // Fragments at both ends.
+        let mut frag = |y: usize, from: usize, to: usize| {
+            let piece = &bytes[from - off..to - off];
+            let mut g = partial.lock().unwrap();
+            let e = g.entry(y).or_insert_with(|| (vec![0u8; rb], 0));
+            e.0[from - y * rb..to - y * rb].copy_from_slice(piece);
+            e.1 += piece.len();
+            if e.1 == rb {
+                let (row, _) = g.remove(&y).unwrap();
+                drop(g);
+                process(&mut std::iter::once((y, &row[..])));
+            }
+        };
+        if first_full > last_full {
+            // Entirely inside one row.
+            frag(off / rb, off, end);
+            return;
+        }
+        if off % rb != 0 {
+            frag(off / rb, off, first_full * rb);
+        }
+        if end % rb != 0 && last_full < h {
+            frag(last_full, last_full * rb, end);
+        }
+        let mut it = (first_full..last_full).map(|y| (y, &bytes[y * rb - off..(y + 1) * rb - off]));
+        process(&mut it);
+    };
+    let chunk = std::env::var("CORPETI_INFLATE_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(2usize << 20);
+    crate::inflate::inflate_parallel_each(data, chunk, &sink, release);
+    // Truncated streams: incomplete rows still count with what arrived.
+    for (y, (row, _)) in partial.into_inner().unwrap() {
+        process(&mut std::iter::once((y, &row[..])));
+    }
+    let acc = acc.into_inner().unwrap();
+    let mut out = vec![0u8; tw * th * 4];
+    for oy in 0..th {
+        flush_row(&acc[oy * tw * 5..(oy + 1) * tw * 5], &mut out[oy * tw * 4..(oy + 1) * tw * 4]);
     }
     Some(DecodedImage { width: tw as u32, height: th as u32, rgba: out, stencil: p.stencil })
 }

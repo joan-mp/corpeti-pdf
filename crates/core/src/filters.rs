@@ -108,7 +108,7 @@ pub fn apply_chain<'a>(
     (src, None)
 }
 
-fn with_predictor<'a>(r: Box<dyn Read + Send + 'a>, params: &Option<Dict>) -> Box<dyn Read + Send + 'a> {
+pub fn with_predictor<'a>(r: Box<dyn Read + Send + 'a>, params: &Option<Dict>) -> Box<dyn Read + Send + 'a> {
     let pred = param_i(params, "Predictor", 1);
     if pred <= 1 {
         return r;

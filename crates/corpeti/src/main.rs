@@ -139,6 +139,17 @@ fn main() {
             for r in &raws { out2 += corpeti_core::filters::inflate_all(r, 0).len(); }
             let b = t.elapsed().as_secs_f64();
             println!("{} streams, {} MB in, reader {} MB {:.1} MB/s, oneshot {} MB {:.1} MB/s", raws.len(), total_in>>20, out1>>20, out1 as f64/a/1e6, out2>>20, out2 as f64/b/1e6);
+            let t = Instant::now();
+            let mut out3 = 0;
+            for r in &raws { out3 += corpeti_core::inflate::inflate_seq(r).len(); }
+            let c = t.elapsed().as_secs_f64();
+            println!("own sequential {} MB {:.1} MB/s", out3>>20, out3 as f64/c/1e6);
+            let t = Instant::now();
+            let mut out4 = 0;
+            let mut buf = vec![0u8; 1 << 20];
+            for r in raws { use std::io::Read; let mut rd = corpeti_core::inflate::ParallelInflate::new(r, 2 << 20); loop { let n = rd.read(&mut buf).unwrap(); if n == 0 { break; } out4 += n; } }
+            let d = t.elapsed().as_secs_f64();
+            println!("own parallel {} MB {:.1} MB/s", out4>>20, out4 as f64/d/1e6);
         }
         Some("arena") if args.len() >= 6 => arena(&args[2..]),
         Some("render") if args.len() >= 5 => {
