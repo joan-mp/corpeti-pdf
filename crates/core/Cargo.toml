@@ -1,0 +1,23 @@
+[package]
+name = "corpeti-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Corpeti PDF engine: lazy parser, interpreter and renderer"
+
+[dependencies]
+memmap2 = "0.9"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+zune-jpeg = "0.5"
+ttf-parser = "0.25"
+tiny-skia = "0.12"
+rayon = "1.12"
+hayro-jpeg2000 = "0.6"
+hayro-jbig2 = "0.5"
+fax = "0.3"
+aes = "0.8"
+cbc = "0.1"
+md-5 = "0.10"
+sha2 = "0.10"
+parking_lot = "0.12"
+memchr = "2"

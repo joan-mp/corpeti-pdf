@@ -1,0 +1,740 @@
+//! The document: a memory-mapped file plus a lazy object loader.
+//!
+//! Opening reads only the trailer chain. Objects are parsed on first use and
+//! cached; object streams are decoded on demand into a byte-bounded cache.
+
+use crate::crypt::Decryptor;
+use crate::error::{Error, Result};
+use crate::filters::{self, apply_chain, FilterSpec};
+use crate::object::{Dict, ObjRef, Object, Stream, StreamData};
+use crate::pages::PageTree;
+use crate::parse::{find, is_ws, rfind, Parser};
+use crate::xref::{self, Entry, Section, StreamSub, Xref};
+use parking_lot::{Mutex, RwLock};
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+pub enum Source {
+    Mmap(memmap2::Mmap),
+    Vec(Vec<u8>),
+}
+
+impl Source {
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Source::Mmap(m) => m,
+            Source::Vec(v) => v,
+        }
+    }
+}
+
+pub struct ObjStm {
+    pub data: Vec<u8>,
+    pub first: usize,
+    pub index: Vec<(u32, u32)>,
+}
+
+impl ObjStm {
+    pub fn parse(data: Vec<u8>, n: usize, first: usize) -> ObjStm {
+        let mut index = Vec::with_capacity(n.min(1 << 20));
+        let mut p = Parser::new(&data[..first.min(data.len())], 0);
+        for _ in 0..n {
+            let (Some(num), Some(off)) = (p.read_uint(), p.read_uint()) else { break };
+            index.push((num as u32, off as u32));
+        }
+        ObjStm { data, first, index }
+    }
+
+    pub fn object_bytes_at(&self, i: usize) -> Option<(u32, usize)> {
+        let (num, off) = *self.index.get(i)?;
+        Some((num, self.first + off as usize))
+    }
+
+    pub fn find(&self, num: u32, hint: u32) -> Option<usize> {
+        if let Some(&(n, off)) = self.index.get(hint as usize) {
+            if n == num {
+                return Some(self.first + off as usize);
+            }
+        }
+        self.index.iter().find(|(n, _)| *n == num).map(|&(_, off)| self.first + off as usize)
+    }
+
+    pub fn parse_at(&self, pos: usize) -> Object {
+        if pos >= self.data.len() {
+            return Object::Null;
+        }
+        Parser::new(&self.data, pos).parse_object(0).unwrap_or(Object::Null)
+    }
+}
+
+struct ObjStmCache {
+    map: HashMap<u32, (Arc<ObjStm>, u64)>,
+    bytes: usize,
+    tick: u64,
+    budget: usize,
+}
+
+impl ObjStmCache {
+    fn get(&mut self, n: u32) -> Option<Arc<ObjStm>> {
+        self.tick += 1;
+        let t = self.tick;
+        self.map.get_mut(&n).map(|e| {
+            e.1 = t;
+            e.0.clone()
+        })
+    }
+    fn put(&mut self, n: u32, s: Arc<ObjStm>) {
+        self.tick += 1;
+        self.bytes += s.data.len();
+        self.map.insert(n, (s, self.tick));
+        while self.bytes > self.budget && self.map.len() > 1 {
+            let (&k, _) = self.map.iter().min_by_key(|(_, v)| v.1).unwrap();
+            let (v, _) = self.map.remove(&k).unwrap();
+            self.bytes -= v.data.len();
+        }
+    }
+}
+
+const SHARDS: usize = 16;
+
+thread_local! {
+    static LOAD_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+pub struct Document {
+    src: Source,
+    xref: RwLock<Xref>,
+    pub trailer: Dict,
+    cache: [RwLock<HashMap<u32, Object>>; SHARDS],
+    objstms: Mutex<ObjStmCache>,
+    crypt: Option<Decryptor>,
+    repaired: AtomicBool,
+    pub pages: PageTree,
+}
+
+impl Document {
+    pub fn open(path: impl AsRef<Path>) -> Result<Arc<Document>> {
+        let f = std::fs::File::open(path)?;
+        let len = f.metadata()?.len();
+        let src = if len == 0 {
+            Source::Vec(Vec::new())
+        } else {
+            // SAFETY: the file is opened read-only; if it changes under us we may
+            // read garbage, which the parser tolerates.
+            Source::Mmap(unsafe { memmap2::Mmap::map(&f)? })
+        };
+        Self::from_source(src)
+    }
+
+    pub fn from_bytes(data: Vec<u8>) -> Result<Arc<Document>> {
+        Self::from_source(Source::Vec(data))
+    }
+
+    fn from_source(src: Source) -> Result<Arc<Document>> {
+        let data = src.bytes();
+        if data.is_empty() {
+            return Err(Error::Syntax("empty file"));
+        }
+        let t0 = std::time::Instant::now();
+        let (xref, trailer, repaired) = match load_xref_chain(data) {
+            Some((x, t)) if t.get("Root").is_some() => (x, t, false),
+            _ => {
+                let (x, t) = repair(data);
+                (x, t, true)
+            }
+        };
+        crate::trace("xref chain", t0);
+        let mut doc = Document {
+            src,
+            xref: RwLock::new(xref),
+            trailer,
+            cache: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            objstms: Mutex::new(ObjStmCache { map: HashMap::new(), bytes: 0, tick: 0, budget: 64 << 20 }),
+            crypt: None,
+            repaired: AtomicBool::new(repaired),
+            pages: PageTree::default(),
+        };
+        // A catalog that doesn't resolve means a lying xref: repair.
+        if !doc.catalog().map(|c| c.get("Pages").is_some()).unwrap_or(false) && !repaired {
+            doc.do_repair();
+        }
+        if let Some(enc) = doc.trailer.get("Encrypt").cloned() {
+            let enc = doc.resolve(&enc);
+            if let Some(ed) = enc.as_dict() {
+                let id0 = doc
+                    .trailer
+                    .get("ID")
+                    .map(|o| doc.resolve(o))
+                    .and_then(|o| o.as_array().and_then(|a| a.first().cloned()))
+                    .and_then(|o| o.as_str_bytes().map(|s| s.to_vec()))
+                    .unwrap_or_default();
+                match Decryptor::new(ed, &id0, &|o| doc.resolve(o)) {
+                    Ok(d) => {
+                        doc.crypt = Some(d);
+                        // Objects loaded before decryption was set up hold ciphertext.
+                        for s in &doc.cache {
+                            s.write().clear();
+                        }
+                    }
+                    Err(e) => return Err(Error::Encrypted(e)),
+                }
+            }
+        }
+        let doc = Arc::new(doc);
+        let t1 = std::time::Instant::now();
+        doc.pages.init(&doc);
+        crate::trace("page tree init", t1);
+        Ok(doc)
+    }
+
+    #[inline]
+    pub fn data(&self) -> &[u8] {
+        self.src.bytes()
+    }
+
+    pub fn is_encrypted(&self) -> bool {
+        self.crypt.is_some()
+    }
+
+    pub fn catalog(&self) -> Option<Arc<Dict>> {
+        match self.resolve(self.trailer.get("Root")?) {
+            Object::Dict(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    pub fn max_object_number(&self) -> u32 {
+        self.xref.read().max_num()
+    }
+
+    pub fn xref_entry(&self, num: u32) -> Option<Entry> {
+        self.xref.read().get(self.data(), num)
+    }
+
+    /// Run `f` with the xref locked once (bulk lookups).
+    pub fn with_xref<R>(&self, f: impl FnOnce(&Xref, &[u8]) -> R) -> R {
+        let x = self.xref.read();
+        f(&x, self.data())
+    }
+
+    /// Resolve a reference (once); other objects are returned as is.
+    #[inline]
+    pub fn resolve(&self, o: &Object) -> Object {
+        match o {
+            Object::Ref(r) => self.get(*r),
+            _ => o.clone(),
+        }
+    }
+
+    /// Resolve chains of references.
+    pub fn resolve_deep(&self, o: &Object) -> Object {
+        let mut cur = o.clone();
+        for _ in 0..32 {
+            match cur {
+                Object::Ref(r) => cur = self.get(r),
+                _ => return cur,
+            }
+        }
+        Object::Null
+    }
+
+    pub fn get(&self, r: ObjRef) -> Object {
+        let shard = &self.cache[r.num as usize % SHARDS];
+        if let Some(o) = shard.read().get(&r.num) {
+            return o.clone();
+        }
+        let depth = LOAD_DEPTH.with(|d| {
+            d.set(d.get() + 1);
+            d.get()
+        });
+        let o = if depth > 64 { Object::Null } else { self.load(r.num).unwrap_or(Object::Null) };
+        LOAD_DEPTH.with(|d| d.set(d.get() - 1));
+        // Chains of references are collapsed here.
+        let o = if let Object::Ref(r2) = o { if r2 != r { self.get(r2) } else { Object::Null } } else { o };
+        if depth <= 64 {
+            shard.write().insert(r.num, o.clone());
+        }
+        o
+    }
+
+    /// Load without touching the cache (bulk scans).
+    pub fn load_uncached(&self, num: u32) -> Object {
+        self.load(num).unwrap_or(Object::Null)
+    }
+
+    fn load(&self, num: u32) -> Result<Object> {
+        let entry = self.xref.read().get(self.data(), num);
+        match entry {
+            None | Some(Entry::Free) => Ok(Object::Null),
+            Some(Entry::Offset { offset, .. }) => match self.parse_indirect_at(offset as usize, num) {
+                Ok(o) => Ok(o),
+                Err(_) => {
+                    if self.do_repair() {
+                        return self.load(num);
+                    }
+                    Ok(Object::Null)
+                }
+            },
+            Some(Entry::InStream { stream, index }) => {
+                let Some(stm) = self.objstm(stream) else { return Ok(Object::Null) };
+                match stm.find(num, index) {
+                    Some(pos) => Ok(stm.parse_at(pos)),
+                    None => Ok(Object::Null),
+                }
+            }
+        }
+    }
+
+    pub fn objstm(&self, stream: u32) -> Option<Arc<ObjStm>> {
+        if let Some(s) = self.objstms.lock().get(stream) {
+            return Some(s);
+        }
+        let s = Arc::new(self.decode_objstm(stream)?);
+        self.objstms.lock().put(stream, s.clone());
+        Some(s)
+    }
+
+    /// Decode an object stream without caching it.
+    pub fn decode_objstm(&self, stream: u32) -> Option<ObjStm> {
+        let o = self.get(ObjRef::new(stream, 0));
+        let s = o.as_stream()?;
+        let n = s.dict.get("N").and_then(|o| o.as_i64()).unwrap_or(0).max(0) as usize;
+        let first = s.dict.get("First").and_then(|o| o.as_i64()).unwrap_or(0).max(0) as usize;
+        let data = self.decode_stream(s).ok()?;
+        Some(ObjStm::parse(data, n, first))
+    }
+
+    /// Parse `N G obj ...` at `off`.
+    pub fn parse_indirect_at(&self, off: usize, expect: u32) -> Result<Object> {
+        let data = self.data();
+        let mut p = Parser::new(data, off);
+        let (num, gen) = p.obj_header().ok_or(Error::Syntax("no object header at offset"))?;
+        if num != expect {
+            return Err(Error::Syntax("object number mismatch"));
+        }
+        let obj = p.parse_object(0).unwrap_or(Object::Null);
+        let id = ObjRef::new(num, gen);
+        let obj = match obj {
+            Object::Dict(d) => {
+                let save = p.pos;
+                if p.expect_keyword(b"stream") {
+                    let mut s = p.pos;
+                    // EOL after the keyword: CRLF, LF, or (broken) CR.
+                    while s < data.len() && data[s] == b' ' {
+                        s += 1;
+                    }
+                    if data.get(s) == Some(&b'\r') {
+                        s += 1;
+                    }
+                    if data.get(s) == Some(&b'\n') {
+                        s += 1;
+                    }
+                    let len = self.stream_length(&d, data, s);
+                    Object::Stream(Arc::new(Stream {
+                        dict: (*d).clone(),
+                        data: StreamData::File { offset: s as u64, len: len as u64 },
+                        id: Some(id),
+                    }))
+                } else {
+                    p.pos = save;
+                    Object::Dict(d)
+                }
+            }
+            o => o,
+        };
+        Ok(match &self.crypt {
+            Some(c) => decrypt_strings(obj, c, id),
+            None => obj,
+        })
+    }
+
+    fn stream_length(&self, d: &Dict, data: &[u8], start: usize) -> usize {
+        let declared = match d.get("Length") {
+            Some(Object::Int(n)) => Some(*n),
+            Some(Object::Ref(r)) => self.get(*r).as_i64(),
+            Some(o) => o.as_i64(),
+            None => None,
+        };
+        if let Some(n) = declared {
+            if n >= 0 && start + n as usize <= data.len() {
+                let mut q = start + n as usize;
+                while q < data.len() && is_ws(data[q]) {
+                    q += 1;
+                }
+                if data[q..].starts_with(b"endstream") || data[q..].starts_with(b"endobj") {
+                    return n as usize;
+                }
+            }
+        }
+        // Search for the end marker.
+        match find(data, b"endstream", start) {
+            Some(e) => {
+                let mut e2 = e;
+                if e2 > start && data[e2 - 1] == b'\n' {
+                    e2 -= 1;
+                }
+                if e2 > start && data[e2 - 1] == b'\r' {
+                    e2 -= 1;
+                }
+                e2 - start
+            }
+            None => declared.map(|n| n.max(0) as usize).unwrap_or(0).min(data.len() - start),
+        }
+    }
+
+    /// Run the repair scan once. Returns true if it ran now.
+    fn do_repair(&self) -> bool {
+        if self.repaired.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let (x, _t) = repair(self.data());
+        let mut xr = self.xref.write();
+        let mut secs = x.sections;
+        secs.append(&mut xr.sections);
+        xr.sections = secs;
+        drop(xr);
+        for s in &self.cache {
+            s.write().clear();
+        }
+        true
+    }
+
+    // ------------------------------------------------------------ streams
+
+    /// Raw stream bytes (after decryption, before filters).
+    pub fn stream_raw<'a>(&'a self, s: &'a Stream) -> Cow<'a, [u8]> {
+        let raw: &[u8] = match &s.data {
+            StreamData::File { offset, len } => {
+                let d = self.data();
+                let a = (*offset as usize).min(d.len());
+                let b = (a + *len as usize).min(d.len());
+                &d[a..b]
+            }
+            StreamData::Owned(v) => return Cow::Borrowed(&v[..]),
+        };
+        if let (Some(c), Some(id)) = (&self.crypt, s.id) {
+            if c.streams_encrypted() && !s.dict.is_type("XRef") {
+                let is_meta = s.dict.is_type("Metadata");
+                let identity = self.filter_chain(&s.dict).iter().any(|f| f.filter == filters::Filter::Crypt);
+                if !(is_meta && !c.encrypt_metadata) && !identity {
+                    return Cow::Owned(c.decrypt_stream(id, raw));
+                }
+            }
+        }
+        Cow::Borrowed(raw)
+    }
+
+    pub fn filter_chain(&self, d: &Dict) -> Vec<FilterSpec> {
+        filters::filter_chain(d, &|o| self.resolve(o))
+    }
+
+    /// A streaming reader over the decoded stream. If the chain ends with an
+    /// image codec, the reader yields the codec's input and the spec is returned.
+    pub fn stream_reader<'a>(&'a self, s: &'a Stream) -> (Box<dyn Read + Send + 'a>, Option<FilterSpec>) {
+        let chain = self.filter_chain(&s.dict);
+        let src: Box<dyn Read + Send + 'a> = match self.stream_raw(s) {
+            Cow::Borrowed(b) => Box::new(b),
+            Cow::Owned(v) => Box::new(std::io::Cursor::new(v)),
+        };
+        apply_chain(src, &chain)
+    }
+
+    /// Fully decode a stream (stopping before any image codec).
+    pub fn decode_stream(&self, s: &Stream) -> Result<Vec<u8>> {
+        let chain = self.filter_chain(&s.dict);
+        let raw = self.stream_raw(s);
+        Ok(filters::decode_bytes(&raw, &chain))
+    }
+}
+
+fn decrypt_strings(o: Object, c: &Decryptor, id: ObjRef) -> Object {
+    match o {
+        Object::String(s) => Object::String(Arc::from(c.decrypt_string(id, &s))),
+        Object::Array(a) => Object::Array(Arc::new(a.iter().map(|x| decrypt_strings(x.clone(), c, id)).collect())),
+        Object::Dict(d) => {
+            let mut nd = Dict::new();
+            nd.entries = d.entries.iter().map(|(k, v)| (k.clone(), decrypt_strings(v.clone(), c, id))).collect();
+            Object::Dict(Arc::new(nd))
+        }
+        Object::Stream(s) => {
+            let mut ns = (*s).clone();
+            ns.dict.entries =
+                s.dict.entries.iter().map(|(k, v)| (k.clone(), decrypt_strings(v.clone(), c, id))).collect();
+            Object::Stream(Arc::new(ns))
+        }
+        o => o,
+    }
+}
+
+// ---------------------------------------------------------------- xref loading
+
+fn find_startxref(data: &[u8]) -> Option<usize> {
+    let tail_start = data.len().saturating_sub(4096);
+    let pos = rfind(&data[tail_start..], b"startxref").map(|p| p + tail_start).or_else(|| {
+        let s = data.len().saturating_sub(1 << 20);
+        rfind(&data[s..], b"startxref").map(|p| p + s)
+    })?;
+    let mut p = Parser::new(data, pos + 9);
+    p.read_uint().map(|v| v as usize)
+}
+
+fn load_xref_chain(data: &[u8]) -> Option<(Xref, Dict)> {
+    let start = find_startxref(data)?;
+    let mut x = Xref::default();
+    let mut trailer = Dict::new();
+    let mut next = Some(start);
+    let mut seen = std::collections::HashSet::new();
+    let merge = |trailer: &mut Dict, t: &Dict| {
+        for (k, v) in t.iter() {
+            if trailer.get(k.as_str()).is_none() {
+                trailer.entries.push((k.clone(), v.clone()));
+            }
+        }
+    };
+    while let Some(off) = next.take() {
+        if off >= data.len() || !seen.insert(off) || seen.len() > 10_000 {
+            break;
+        }
+        let mut p = Parser::new(data, off);
+        p.skip_ws();
+        let pos = p.pos;
+        if data[pos..].starts_with(b"xref") {
+            let (subs, t) = xref::parse_table(data, pos)?;
+            x.sections.push(Section::Table(subs));
+            if let Some(xs) = t.get("XRefStm").and_then(|o| o.as_i64()) {
+                if let Some((sec, _)) = parse_xref_stream(data, xs as usize) {
+                    x.sections.push(sec);
+                }
+            }
+            merge(&mut trailer, &t);
+            next = t.get("Prev").and_then(|o| o.as_i64()).map(|v| v as usize);
+        } else if let Some((sec, d)) = parse_xref_stream(data, pos) {
+            x.sections.push(sec);
+            merge(&mut trailer, &d);
+            next = d.get("Prev").and_then(|o| o.as_i64()).map(|v| v as usize);
+        } else {
+            // Offset is off: look for a nearby "xref".
+            let lo = off.saturating_sub(1024);
+            let hi = (off + 1024).min(data.len());
+            if let Some(q) = find(&data[lo..hi], b"xref", 0) {
+                let q = lo + q;
+                if q != off && !data[q.saturating_sub(5)..q].ends_with(b"start") {
+                    next = Some(q);
+                    continue;
+                }
+            }
+            if x.sections.is_empty() {
+                return None;
+            }
+        }
+    }
+    if x.sections.is_empty() {
+        return None;
+    }
+    trailer.entries.retain(|(k, _)| k.as_bytes() != b"Prev" && k.as_bytes() != b"XRefStm");
+    Some((x, trailer))
+}
+
+fn parse_xref_stream(data: &[u8], off: usize) -> Option<(Section, Dict)> {
+    let mut p = Parser::new(data, off);
+    let _ = p.obj_header()?;
+    let d = match p.parse_object(0).ok()? {
+        Object::Dict(d) => d,
+        _ => return None,
+    };
+    if !d.is_type("XRef") && d.get("W").is_none() {
+        return None;
+    }
+    if !p.expect_keyword(b"stream") {
+        return None;
+    }
+    let mut s = p.pos;
+    if data.get(s) == Some(&b'\r') {
+        s += 1;
+    }
+    if data.get(s) == Some(&b'\n') {
+        s += 1;
+    }
+    let len = match d.get("Length") {
+        Some(Object::Int(n)) if *n >= 0 && s + (*n as usize) <= data.len() => *n as usize,
+        _ => find(data, b"endstream", s)? - s,
+    };
+    let stream = Stream { dict: (*d).clone(), data: StreamData::File { offset: s as u64, len: len as u64 }, id: None };
+    // Xref streams are never encrypted and use no indirect filter params in practice.
+    let chain = filters::filter_chain(&stream.dict, &|o| o.clone());
+    let dec = filters::decode_bytes(&data[s..s + len], &chain);
+    let w: Vec<usize> = d.get("W")?.as_array()?.iter().map(|o| o.as_i64().unwrap_or(0).clamp(0, 8) as usize).collect();
+    if w.len() < 3 {
+        return None;
+    }
+    let w = [w[0], w[1], w[2]];
+    let size = d.get("Size").and_then(|o| o.as_i64()).unwrap_or(0).max(0) as u32;
+    let index: Vec<i64> = match d.get("Index").and_then(|o| o.as_array()) {
+        Some(a) => a.iter().filter_map(|o| o.as_i64()).collect(),
+        None => vec![0, size as i64],
+    };
+    let esize = w[0] + w[1] + w[2];
+    let mut subs = Vec::new();
+    let mut doff = 0usize;
+    for pair in index.chunks(2) {
+        if pair.len() < 2 {
+            break;
+        }
+        let (first, count) = (pair[0].max(0) as u32, pair[1].max(0) as u32);
+        subs.push(StreamSub { first, count, data_off: doff });
+        doff += count as usize * esize;
+    }
+    subs.sort_by_key(|s| s.first);
+    Some((Section::Stream { w, subs, data: Arc::from(dec) }, (*d).clone()))
+}
+
+/// Rebuild the xref by scanning the whole file for `N G obj`.
+pub fn repair(data: &[u8]) -> (Xref, Dict) {
+    let mut map: HashMap<u32, Entry> = HashMap::new();
+    let mut objstms = Vec::new();
+    let mut trailer = Dict::new();
+    let mut i = 0;
+    while let Some(p) = find(data, b"obj", i) {
+        i = p + 3;
+        // Must be followed by a delimiter/whitespace.
+        if let Some(&c) = data.get(p + 3) {
+            if crate::parse::is_regular(c) {
+                continue;
+            }
+        }
+        // Walk back: ws gen ws num.
+        let mut q = p;
+        while q > 0 && is_ws(data[q - 1]) {
+            q -= 1;
+        }
+        let ge = q;
+        while q > 0 && data[q - 1].is_ascii_digit() {
+            q -= 1;
+        }
+        if q == ge || ge - q > 5 {
+            continue;
+        }
+        let gs = q;
+        while q > 0 && is_ws(data[q - 1]) {
+            q -= 1;
+        }
+        if q == gs {
+            continue;
+        }
+        let ne = q;
+        while q > 0 && data[q - 1].is_ascii_digit() {
+            q -= 1;
+        }
+        if q == ne || ne - q > 10 {
+            continue;
+        }
+        if q > 0 && crate::parse::is_regular(data[q - 1]) {
+            continue;
+        }
+        let num: u64 = std::str::from_utf8(&data[q..ne]).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let gen: u64 = std::str::from_utf8(&data[gs..ge]).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        if num == 0 || num > u32::MAX as u64 {
+            continue;
+        }
+        map.insert(num as u32, Entry::Offset { offset: q as u64, gen: gen as u16 });
+        // Peek at the object: object streams and xref-stream trailers matter.
+        let mut pp = Parser::new(data, p + 3);
+        pp.skip_ws();
+        if data[pp.pos..].starts_with(b"<<") {
+            if let Ok(Object::Dict(d)) = pp.parse_object(0) {
+                if d.is_type("ObjStm") {
+                    objstms.push(num as u32);
+                }
+                if d.get("Root").is_some() {
+                    for (k, v) in d.iter() {
+                        trailer.insert(k.as_str(), v.clone());
+                    }
+                }
+            }
+        }
+    }
+    // Classic trailers.
+    let mut i = 0;
+    while let Some(p) = find(data, b"trailer", i) {
+        i = p + 7;
+        let mut pp = Parser::new(data, p + 7);
+        if let Ok(Object::Dict(d)) = pp.parse_object(0) {
+            if d.get("Root").is_some() {
+                for (k, v) in d.iter() {
+                    trailer.insert(k.as_str(), v.clone());
+                }
+            }
+        }
+    }
+    trailer.entries.retain(|(k, _)| k.as_bytes() != b"Prev" && k.as_bytes() != b"XRefStm");
+    let mut x = Xref { sections: vec![Section::Map(map)] };
+    // Register objects living inside object streams.
+    if !objstms.is_empty() {
+        let mut extra = HashMap::new();
+        if let Section::Map(m) = &x.sections[0] {
+            for &sn in &objstms {
+                if let Some(Entry::Offset { offset, .. }) = m.get(&sn) {
+                    // Parse the stream object directly from the file.
+                    let mut pp = Parser::new(data, *offset as usize);
+                    if pp.obj_header().is_none() {
+                        continue;
+                    }
+                    let Ok(Object::Dict(d)) = pp.parse_object(0) else { continue };
+                    if !pp.expect_keyword(b"stream") {
+                        continue;
+                    }
+                    let mut s = pp.pos;
+                    if data.get(s) == Some(&b'\r') {
+                        s += 1;
+                    }
+                    if data.get(s) == Some(&b'\n') {
+                        s += 1;
+                    }
+                    let Some(e) = find(data, b"endstream", s) else { continue };
+                    let chain = filters::filter_chain(&d, &|o| o.clone());
+                    let (mut r, _) = apply_chain(Box::new(&data[s..e]), &chain);
+                    let mut dec = Vec::new();
+                    let _ = r.read_to_end(&mut dec);
+                    let n = d.get("N").and_then(|o| o.as_i64()).unwrap_or(0).max(0) as usize;
+                    let first = d.get("First").and_then(|o| o.as_i64()).unwrap_or(0).max(0) as usize;
+                    let stm = ObjStm::parse(dec, n, first);
+                    for (idx, &(num, _)) in stm.index.iter().enumerate() {
+                        if !m.contains_key(&num) {
+                            extra.insert(num, Entry::InStream { stream: sn, index: idx as u32 });
+                        }
+                    }
+                }
+            }
+        }
+        if let Section::Map(m) = &mut x.sections[0] {
+            m.extend(extra);
+        }
+    }
+    if trailer.get("Root").is_none() {
+        // Find a catalog.
+        if let Section::Map(m) = &x.sections[0] {
+            let mut nums: Vec<_> = m.iter().filter_map(|(k, e)| matches!(e, Entry::Offset { .. }).then_some(*k)).collect();
+            nums.sort();
+            for n in nums {
+                if let Some(Entry::Offset { offset, .. }) = m.get(&n) {
+                    let mut pp = Parser::new(data, *offset as usize);
+                    if pp.obj_header().is_some() {
+                        if let Ok(Object::Dict(d)) = pp.parse_object(0) {
+                            if d.is_type("Catalog") {
+                                trailer.insert("Root", Object::Ref(ObjRef::new(n, 0)));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (x, trailer)
+}

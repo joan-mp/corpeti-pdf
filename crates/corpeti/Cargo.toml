@@ -1,0 +1,13 @@
+[package]
+name = "corpeti"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Corpeti PDF reader"
+
+[dependencies]
+corpeti-core = { path = "../core" }
+#winit = "0.30"
+#softbuffer = "0.4"
+tiny-skia = "0.12"
+#png = "0.18"
