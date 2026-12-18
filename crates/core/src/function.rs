@@ -32,6 +32,8 @@ pub enum Function {
         domain: Vec<(f64, f64)>,
         range: Vec<(f64, f64)>,
         prog: Arc<PsProgram>,
+        /// Compiled form for bulk evaluation (None if not statically analysable).
+        fast: Option<Arc<crate::psc::Compiled>>,
     },
     /// An array of 1-output functions acting as one n-output function.
     Array(Vec<Arc<Function>>),
@@ -129,7 +131,10 @@ impl Function {
                 let range = pairs(r("Range").as_ref())?;
                 let code = doc.decode_stream(s).ok()?;
                 let prog = PsProgram::compile(&code, domain.len(), range.len())?;
-                Some(Function::PostScript { domain, range, prog: Arc::new(prog) })
+                let t = std::time::Instant::now();
+                let fast = crate::psc::Compiled::compile(&code, domain.len(), range.len()).map(Arc::new);
+                crate::trace("postscript compile", t);
+                Some(Function::PostScript { domain, range, prog: Arc::new(prog), fast })
             }
             _ => None,
         }
@@ -150,6 +155,31 @@ impl Function {
             Function::Sampled { domain, .. } | Function::PostScript { domain, .. } => domain.len(),
             Function::Array(fs) => fs.first().map(|f| f.n_in()).unwrap_or(1),
             _ => 1,
+        }
+    }
+
+    /// Evaluate `pts` points at once: `inp` is pts x n_in, `out` is pts x n_out.
+    pub fn eval_many(&self, inp: &[f64], out: &mut [f64], pts: usize) {
+        let (ni, no) = (self.n_in(), self.n_out());
+        if let Function::PostScript { domain, range, fast: Some(c), .. } = self {
+            let mut clamped = inp[..pts * ni].to_vec();
+            for p in 0..pts {
+                for i in 0..ni {
+                    let v = &mut clamped[p * ni + i];
+                    *v = v.clamp(domain[i].0, domain[i].1);
+                }
+            }
+            c.eval_many(&clamped, out, pts);
+            for p in 0..pts {
+                for j in 0..no {
+                    let v = &mut out[p * no + j];
+                    *v = v.clamp(range[j].0, range[j].1);
+                }
+            }
+            return;
+        }
+        for p in 0..pts {
+            self.eval(&inp[p * ni..p * ni + ni], &mut out[p * no..p * no + no]);
         }
     }
 
@@ -215,7 +245,7 @@ impl Function {
                     *o = (d0 + acc * (d1 - d0)).clamp(range[j].0, range[j].1);
                 }
             }
-            Function::PostScript { domain, range, prog } => {
+            Function::PostScript { domain, range, prog, .. } => {
                 let mut inp = [0f64; 16];
                 let m = domain.len().min(16);
                 for i in 0..m {

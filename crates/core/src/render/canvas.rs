@@ -140,6 +140,11 @@ impl Canvas {
 
     /// Intersect the clip with a device-space path.
     pub fn clip_path(&mut self, path: &Path, rule: FillRule, bounds: IRect) {
+        self.clip_path_aa(path, rule, bounds, true)
+    }
+
+    /// Clip; `aa = false` gives a hard-edged clip (tiles that abut leave no seams).
+    pub fn clip_path_aa(&mut self, path: &Path, rule: FillRule, bounds: IRect, aa: bool) {
         let id = self.new_id();
         let l = self.layers.last_mut().unwrap();
         let cur = l.clips.last().unwrap().clone();
@@ -167,7 +172,7 @@ impl Canvas {
         let mask = match &cur.mask {
             Some(m) => {
                 let mut m2 = (**m).clone();
-                m2.intersect_path(path, rule, true, ts);
+                m2.intersect_path(path, rule, aa, ts);
                 m2
             }
             None => {
@@ -180,7 +185,7 @@ impl Canvas {
                         m.fill_path(&p, FillRule::Winding, false, Transform::identity());
                     }
                 }
-                m.intersect_path(path, rule, true, ts);
+                m.intersect_path(path, rule, aa, ts);
                 m
             }
         };

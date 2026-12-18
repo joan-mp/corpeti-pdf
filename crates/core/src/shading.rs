@@ -126,12 +126,15 @@ impl Shading {
                 // Device -> shading -> function domain.
                 let Some(finv) = matrix.invert() else { return false };
                 let full = inv.then(&finv);
+                let ncs = self.cs.n_comps().clamp(1, 16);
                 out.par_chunks_mut(w * 4).enumerate().for_each(|(row, line)| {
                     if cancel() {
                         return;
                     }
                     let py = rect.y as f64 + row as f64 + 0.5;
-                    let mut comps = [0f64; 2];
+                    // Gather the row's points inside the domain, evaluate them in bulk.
+                    let mut cols: Vec<usize> = Vec::with_capacity(w);
+                    let mut inp: Vec<f64> = Vec::with_capacity(w * 2);
                     for col in 0..w {
                         let px = rect.x as f64 + col as f64 + 0.5;
                         let (sx, sy) = inv.apply(px, py);
@@ -139,9 +142,29 @@ impl Shading {
                         if u < domain[0] || u > domain[1] || v < domain[2] || v > domain[3] || !inside_bbox(sx, sy) {
                             continue;
                         }
-                        comps[0] = u;
-                        comps[1] = v;
-                        let c = self.color(&comps);
+                        cols.push(col);
+                        inp.push(u);
+                        inp.push(v);
+                    }
+                    if cols.is_empty() {
+                        return;
+                    }
+                    let n = cols.len();
+                    let comps: Vec<f64> = match &self.func {
+                        Some(f) => {
+                            let no = f.n_out().max(1);
+                            let mut o = vec![0.0; n * no];
+                            f.eval_many(&inp, &mut o, n);
+                            if no == ncs {
+                                o
+                            } else {
+                                (0..n * ncs).map(|i| if i % ncs < no { o[(i / ncs) * no + i % ncs] } else { 0.0 }).collect()
+                            }
+                        }
+                        None => (0..n).flat_map(|_| std::iter::repeat(0.0).take(ncs)).collect(),
+                    };
+                    for (p, &col) in cols.iter().enumerate() {
+                        let c = self.cs.to_rgb(&comps[p * ncs..p * ncs + ncs]);
                         let o = col * 4;
                         line[o] = (c[0] * 255.0 + 0.5) as u8;
                         line[o + 1] = (c[1] * 255.0 + 0.5) as u8;

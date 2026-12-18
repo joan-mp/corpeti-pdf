@@ -56,7 +56,7 @@ pub struct PsProgram {
     pub n_out: usize,
 }
 
-enum Node {
+pub(crate) enum Node {
     V(V),
     Op(OpCode),
     If,
@@ -109,7 +109,7 @@ fn opcode(t: &[u8]) -> Option<OpCode> {
     })
 }
 
-fn parse_block(src: &[u8], pos: &mut usize, depth: u32) -> Option<Vec<Node>> {
+pub(crate) fn parse_block(src: &[u8], pos: &mut usize, depth: u32) -> Option<Vec<Node>> {
     if depth > 100 {
         return None;
     }

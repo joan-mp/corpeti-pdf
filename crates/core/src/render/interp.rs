@@ -648,15 +648,19 @@ impl<'a> Interp<'a> {
             || (ctm.a + ctm.d).abs() <= 1e-6 * scale.max(1e-9) && (ctm.b - ctm.c).abs() <= 1e-6 * scale.max(1e-9);
         let paint = self.solid_paint(self.gs.stroke.rgb, alpha);
         let sm = self.gs.smask.clone();
-        if conformal || lw * scale < 1.0 {
+        const LIM: f64 = 3.0e4;
+        let huge = b.x0 < -LIM || b.y0 < -LIM || b.x1 > LIM || b.y1 > LIM || dev_w > 1.0e4;
+        if (conformal || lw * scale < 1.0) && !huge {
             let Some(dp) = path.to_device(&ctm, &self.device_rect) else { return };
             let mut st = tiny_skia::Stroke { width: dev_w as f32, miter_limit: self.gs.miter as f32, line_cap: self.gs.cap, line_join: self.gs.join, dash: None };
             st.dash = dash;
             self.canvas.stroke_path(&dp, &paint, &st, sm.as_ref(), Transform::identity());
         } else {
-            // Non-uniform transform: stroke in user space.
+            // Stroke in user space (small numbers), then fill the outline
+            // through the f64 transform and clipper.
             let Some(up) = path.to_device(&Matrix::IDENTITY, &Rect::INFINITE) else { return };
-            let mut st = tiny_skia::Stroke { width: lw as f32, miter_limit: self.gs.miter as f32, line_cap: self.gs.cap, line_join: self.gs.join, dash: None };
+            let uw = if lw * scale < 1.0 { dev_w / scale.max(1e-300) } else { lw };
+            let mut st = tiny_skia::Stroke { width: uw as f32, miter_limit: self.gs.miter as f32, line_cap: self.gs.cap, line_join: self.gs.join, dash: None };
             if !self.gs.dash.is_empty() && dash.is_some() {
                 let mut pat: Vec<f32> = self.gs.dash.iter().map(|&v| v as f32).collect();
                 if pat.len() % 2 == 1 {
@@ -664,7 +668,10 @@ impl<'a> Interp<'a> {
                 }
                 st.dash = tiny_skia::StrokeDash::new(pat, self.gs.dash_phase as f32);
             }
-            self.canvas.stroke_path(&up, &paint, &st, sm.as_ref(), ts_of(&ctm));
+            let Some(outline) = up.stroke(&st, (scale as f32).clamp(1e-3, 1e4)) else { return };
+            let u = super::path::UPath::from_skia(&outline);
+            let Some(dp) = u.to_device(&ctm, &self.device_rect) else { return };
+            self.canvas.fill_path(&dp, FillRule::Winding, &paint, sm.as_ref(), Transform::identity());
         }
     }
 
@@ -1086,6 +1093,9 @@ impl<'a> Interp<'a> {
         let cw = (vx * vx + vy * vy).sqrt();
         let ch = (ux * ux + uy * uy).sqrt();
         let mut out = vec![0u8; (area.w as usize) * (area.h as usize) * 4];
+        if std::env::var_os("CORPETI_DEBUG_PAT").is_some() {
+            eprintln!("[pat] depth {} cell {:.3e}x{:.3e} area {:?} m {:?}", self.depth, cw, ch, area, m);
+        }
         if cw < 1.5 || ch < 1.5 {
             // Sub-pixel cells: the pattern is seen as its average color.
             let avg = self.pattern_average(&s, pid, paint_type)?;
@@ -1095,7 +1105,23 @@ impl<'a> Interp<'a> {
             }
             return Some(out);
         }
-        // Render one cell (XStep x YStep in pattern space) into a tile pixmap.
+        // Few large cells over the area: paint the visible copies directly, at
+        // their true transform (keeps nested patterns exact at any zoom).
+        let local = m.then(&Matrix::translate(-area.x as f64, -area.y as f64));
+        let window = Rect::new(0.0, 0.0, area.w as f64, area.h as f64);
+        let copies = pattern_copies(&local, bbox, xstep, ystep, &window);
+        if let Some(c) = &copies {
+            if c.len() <= 16 || (cw * ch) as f64 >= (area.w as f64 * area.h as f64) / 4.0 {
+                let mut canvas = Canvas::new(area.w as u32, area.h as u32, None)?;
+                self.paint_pattern_copies(&s, paint_type, &mut canvas, &local, bbox, xstep, ystep, c);
+                let data = canvas.into_pixmap().take();
+                if std::env::var_os("CORPETI_DEBUG_PAT").is_some() {
+                    eprintln!("[pat] depth {} direct {} copies -> {} opaque px", self.depth, c.len(), data.chunks(4).filter(|p| p[3] > 0).count());
+                }
+                return Some(data);
+            }
+        }
+        // Many cells: render one cell (XStep x YStep in pattern space) into a tile, repeat it.
         let tw = (cw.ceil() as u32).clamp(1, 4096);
         let th = (ch.ceil() as u32).clamp(1, 4096);
         let tile = self.render_cell(&s, paint_type, bbox, xstep, ystep, tw, th)?;
@@ -1126,13 +1152,23 @@ impl<'a> Interp<'a> {
         let mut canvas = Canvas::new(tw, th, None)?;
         // Pattern space -> tile pixels (no flip: the tile is sampled in pattern orientation).
         let m = Matrix::new(tw as f64 / xstep, 0.0, 0.0, th as f64 / ystep, -bbox.x0 * tw as f64 / xstep, -bbox.y0 * th as f64 / ystep);
+        let window = Rect::new(0.0, 0.0, tw as f64, th as f64);
+        let copies = pattern_copies(&m, bbox, xstep, ystep, &window).unwrap_or_else(|| vec![(0, 0)]);
+        self.paint_pattern_copies(s, paint_type, &mut canvas, &m, bbox, xstep, ystep, &copies);
+        Some(canvas.into_pixmap())
+    }
+
+    /// Paint the given copies of a pattern cell, each clipped to the pattern BBox.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_pattern_copies(&mut self, s: &Arc<Stream>, paint_type: i64, canvas: &mut Canvas, m: &Matrix, bbox: Rect, xstep: f64, ystep: f64, copies: &[(i64, i64)]) {
         let res = s.dict.get("Resources").map(|r| self.doc.resolve(r)).and_then(|r| match r {
             Object::Dict(d) => Some(d),
             _ => None,
         });
-        {
+        for &(i, j) in copies {
+            let ctm = Matrix::translate(i as f64 * xstep, j as f64 * ystep).then(m);
             let cancel = self.cancel;
-            let mut sub = Interp::new(self.doc, self.cache, &mut canvas, m, cancel);
+            let mut sub = Interp::new(self.doc, self.cache, canvas, ctm, cancel);
             sub.depth = self.depth + 1;
             if paint_type == 2 {
                 sub.gs.fill = self.gs.fill.clone();
@@ -1141,16 +1177,31 @@ impl<'a> Interp<'a> {
                 sub.gs.stroke = sub.gs.fill.clone();
                 sub.no_color = true;
             }
-            if let Some(r) = res {
-                sub.res.push(r);
+            if let Some(r) = &res {
+                sub.res.push(r.clone());
             } else if let Some(r) = self.res.last() {
                 sub.res.push(r.clone());
             }
-            let (reader, _) = self.doc.stream_reader(s);
-            let mut lex = ContentLexer::new(reader);
-            sub.run(&mut lex);
+            // Clip to the cell's BBox (for this copy only).
+            let base_depth = sub.canvas.clip_depth();
+            sub.canvas.save();
+            let mut p = UPath::default();
+            p.rect(bbox.x0, bbox.y0, bbox.width(), bbox.height());
+            if let Some(dp) = p.to_device(&ctm, &sub.device_rect) {
+                let b = p.device_bounds(&ctm);
+                sub.canvas.clip_path_aa(&dp, FillRule::Winding, IRect::from_rect(&b), copies.len() == 1);
+            }
+            if !sub.canvas.clip_is_empty() {
+                let (reader, _) = self.doc.stream_reader(s);
+                let mut lex = ContentLexer::new(reader);
+                sub.run(&mut lex);
+            }
+            sub.canvas.restore_to(base_depth);
+            if sub.cancelled {
+                self.cancelled = true;
+                return;
+            }
         }
-        Some(canvas.into_pixmap())
     }
 
     /// Average premultiplied color of one pattern cell.
@@ -1281,6 +1332,35 @@ impl<'a> Interp<'a> {
         }
         self.canvas.restore();
     }
+}
+
+/// Cell copies (i, j) whose BBox, placed at (i*xstep, j*ystep) and mapped by
+/// `m`, intersects `window`. None if there are too many to enumerate.
+fn pattern_copies(m: &Matrix, bbox: Rect, xstep: f64, ystep: f64, window: &Rect) -> Option<Vec<(i64, i64)>> {
+    let inv = m.invert()?;
+    let w = inv.transform_rect(window);
+    let (xs, ys) = (xstep.abs(), ystep.abs());
+    if !(xs > 0.0 && ys > 0.0) {
+        return None;
+    }
+    // Copy i covers [bbox.x0 + i*xs, bbox.x1 + i*xs].
+    let i0 = ((w.x0 - bbox.x1) / xs).floor();
+    let i1 = ((w.x1 - bbox.x0) / xs).ceil();
+    let j0 = ((w.y0 - bbox.y1) / ys).floor();
+    let j1 = ((w.y1 - bbox.y0) / ys).ceil();
+    if !(i0.is_finite() && i1.is_finite() && j0.is_finite() && j1.is_finite()) || (i1 - i0 + 1.0) * (j1 - j0 + 1.0) > 4096.0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for j in j0 as i64..=j1 as i64 {
+        for i in i0 as i64..=i1 as i64 {
+            let cell = Rect::new(bbox.x0 + i as f64 * xs, bbox.y0 + j as f64 * ys, bbox.x1 + i as f64 * xs, bbox.y1 + j as f64 * ys);
+            if m.transform_rect(&cell).intersects(window) {
+                out.push((if xstep < 0.0 { -i } else { i }, if ystep < 0.0 { -j } else { j }));
+            }
+        }
+    }
+    Some(out)
 }
 
 fn path_length(p: &UPath) -> f64 {

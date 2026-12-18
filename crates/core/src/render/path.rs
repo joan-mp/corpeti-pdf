@@ -67,6 +67,26 @@ impl UPath {
         self.close();
     }
 
+    /// Convert a tiny-skia path (e.g. a stroke outline) to an f64 path.
+    pub fn from_skia(p: &tiny_skia::Path) -> UPath {
+        use tiny_skia::PathSegment as S;
+        let mut u = UPath::default();
+        for seg in p.segments() {
+            match seg {
+                S::MoveTo(a) => u.move_to(a.x as f64, a.y as f64),
+                S::LineTo(a) => u.line_to(a.x as f64, a.y as f64),
+                S::QuadTo(c, a) => {
+                    let (x0, y0) = u.current().unwrap_or((c.x as f64, c.y as f64));
+                    let (cx, cy, x, y) = (c.x as f64, c.y as f64, a.x as f64, a.y as f64);
+                    u.curve_to(x0 + 2.0 / 3.0 * (cx - x0), y0 + 2.0 / 3.0 * (cy - y0), x + 2.0 / 3.0 * (cx - x), y + 2.0 / 3.0 * (cy - y), x, y);
+                }
+                S::CubicTo(a, b, c) => u.curve_to(a.x as f64, a.y as f64, b.x as f64, b.y as f64, c.x as f64, c.y as f64),
+                S::Close => u.close(),
+            }
+        }
+        u
+    }
+
     /// Bounding box of the control points in device space.
     pub fn device_bounds(&self, m: &Matrix) -> Rect {
         let mut r = Rect::EMPTY;
@@ -96,7 +116,8 @@ impl UPath {
         if !b.x0.is_finite() || !b.x1.is_finite() || !b.y0.is_finite() || !b.y1.is_finite() {
             return None;
         }
-        const LIMIT: f64 = 1.0e6;
+        // tiny-skia rasterizes in fixed point: keep coordinates well inside its range.
+        const LIMIT: f64 = 3.0e4;
         if b.x0 < -LIMIT || b.y0 < -LIMIT || b.x1 > LIMIT || b.y1 > LIMIT {
             return self.to_device_clipped(m, clip);
         }

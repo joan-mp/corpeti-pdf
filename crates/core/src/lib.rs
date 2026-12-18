@@ -14,6 +14,7 @@ pub mod object;
 pub mod pages;
 pub mod parse;
 pub mod ps;
+pub mod psc;
 pub mod render;
 pub mod shading;
 pub mod xref;
