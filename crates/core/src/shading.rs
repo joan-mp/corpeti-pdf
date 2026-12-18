@@ -292,37 +292,34 @@ impl Shading {
         let mut count = 0u64;
         match ty {
             4 => {
-                let mut prev: Option<(Vertex, Vertex)> = None;
-                loop {
-                    let Some(flag) = br.read(*bpflag) else { break };
-                    let Some(v) = read_vertex(&mut br) else { break };
-                    match (flag, prev) {
-                        (0, _) => {
-                            let Some(b) = ({
-                                br.read(*bpflag);
-                                read_vertex(&mut br)
-                            }) else { break };
-                            let Some(c) = ({
-                                br.read(*bpflag);
-                                read_vertex(&mut br)
-                            }) else { break };
-                            tri.draw(&v, &b, &c);
-                            prev = Some((b, c));
-                        }
-                        (1, Some((_a, b))) => {
-                            let (_, c) = prev.unwrap();
-                            tri.draw(&b, &c, &v);
-                            prev = Some((c, v));
-                            let _ = _a;
-                        }
-                        (2, Some((a, _))) => {
-                            let (_, c) = prev.unwrap();
-                            tri.draw(&a, &c, &v);
-                            prev = Some((c, v));
-                        }
-                        _ => {}
-                    }
+                // Every vertex (flag + coordinates + color) starts on a byte boundary.
+                let mut next = |br: &mut BitReader| -> Option<(u64, Vertex)> {
+                    let f = br.read(*bpflag)?;
+                    let v = read_vertex(br)?;
                     br.align();
+                    Some((f, v))
+                };
+                // Previous triangle (a, b, c): flag 1 continues with (b, c, new),
+                // flag 2 with (a, c, new).
+                let mut prev: Option<(Vertex, Vertex, Vertex)> = None;
+                while let Some((flag, v)) = next(&mut br) {
+                    match (flag, prev) {
+                        (1, Some((_, b, c))) => {
+                            tri.draw(&b, &c, &v);
+                            prev = Some((b, c, v));
+                        }
+                        (2, Some((a, _, c))) => {
+                            tri.draw(&a, &c, &v);
+                            prev = Some((a, c, v));
+                        }
+                        _ => {
+                            // Flag 0 (or a continuation with nothing to continue).
+                            let Some((_, b)) = next(&mut br) else { break };
+                            let Some((_, c)) = next(&mut br) else { break };
+                            tri.draw(&v, &b, &c);
+                            prev = Some((v, b, c));
+                        }
+                    }
                     count += 1;
                     if count % 65536 == 0 && cancel() {
                         return true;
