@@ -80,6 +80,71 @@ impl Xref {
         }
     }
 
+    /// Fold contiguous runs of small sections (incremental updates) into one
+    /// map each, newest entry winning, so lookups don't scan thousands of
+    /// sections. Large sections are left as they are (enumerating them would
+    /// cost more than it saves).
+    pub fn compact(&mut self, file: &[u8]) {
+        const SMALL: u64 = 4096;
+        if self.sections.len() <= 8 {
+            return;
+        }
+        let size = |s: &Section| -> u64 {
+            match s {
+                Section::Table(subs) => subs.iter().map(|t| t.count as u64).sum(),
+                Section::Stream { subs, .. } => subs.iter().map(|t| t.count as u64).sum(),
+                Section::Map(h) => h.len() as u64,
+            }
+        };
+        let old = std::mem::take(&mut self.sections);
+        let mut run: Option<HashMap<u32, Entry>> = None;
+        for sec in old {
+            if size(&sec) <= SMALL {
+                let m = run.get_or_insert_with(HashMap::new);
+                let mut add = |num: u32, e: Entry| {
+                    m.entry(num).or_insert(e);
+                };
+                match &sec {
+                    Section::Table(subs) => {
+                        for t in subs {
+                            for i in 0..t.count {
+                                let off = t.offset + i as u64 * t.stride as u64;
+                                if let Some(e) = parse_table_entry(file, off as usize) {
+                                    add(t.first + i, e);
+                                }
+                            }
+                        }
+                    }
+                    Section::Stream { w, subs, data } => {
+                        let esize = w[0] + w[1] + w[2];
+                        for t in subs {
+                            for i in 0..t.count {
+                                let p = t.data_off + i as usize * esize;
+                                if p + esize > data.len() {
+                                    break;
+                                }
+                                add(t.first + i, decode_stream_entry(w, &data[p..p + esize]));
+                            }
+                        }
+                    }
+                    Section::Map(h) => {
+                        for (&k, &v) in h {
+                            add(k, v);
+                        }
+                    }
+                }
+            } else {
+                if let Some(m) = run.take() {
+                    self.sections.push(Section::Map(m));
+                }
+                self.sections.push(sec);
+            }
+        }
+        if let Some(m) = run.take() {
+            self.sections.push(Section::Map(m));
+        }
+    }
+
     /// Upper bound of object numbers.
     pub fn max_num(&self) -> u32 {
         let mut m = 0;

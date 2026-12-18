@@ -273,9 +273,41 @@ impl Canvas {
         let lw = l.pix.width() as i32;
         let cm = clip.mask.as_deref().map(|m| m.data());
         let px = l.pix.data_mut();
+        let solid = u32::from_ne_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8]);
         for y in r.y..r.y + r.h {
             let crow = ((y - rect.y) * rect.w) as usize;
             let lrow = ((y - l.rect.y) * lw) as usize;
+            let covrow = &cov[crow + (r.x - rect.x) as usize..crow + (r.x - rect.x + r.w) as usize];
+            if a == 255 && cm.is_none() {
+                // Opaque color: fully covered runs are plain stores.
+                let base = (lrow + (r.x - l.rect.x) as usize) * 4;
+                let row = &mut px[base..base + r.w as usize * 4];
+                let mut i = 0;
+                while i < covrow.len() {
+                    if covrow[i] == 255 {
+                        let mut j = i + 1;
+                        while j < covrow.len() && covrow[j] == 255 {
+                            j += 1;
+                        }
+                        for d in row[i * 4..j * 4].chunks_exact_mut(4) {
+                            d.copy_from_slice(&solid.to_ne_bytes());
+                        }
+                        i = j;
+                        continue;
+                    }
+                    let k = covrow[i] as u32;
+                    if k != 0 {
+                        let d = &mut row[i * 4..i * 4 + 4];
+                        let inv = 255 - k;
+                        for ch in 0..4 {
+                            let sv = (c[ch] * k + 127) / 255;
+                            d[ch] = (sv + (d[ch] as u32 * inv + 127) / 255).min(255) as u8;
+                        }
+                    }
+                    i += 1;
+                }
+                continue;
+            }
             for x in r.x..r.x + r.w {
                 let mut k = cov[crow + (x - rect.x) as usize] as u32;
                 if k == 0 {

@@ -553,6 +553,15 @@ pub fn inflate_seq(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Decode a small stream with no window prefill (back-references past the
+/// start are errors, as in zlib). Output may be truncated on error.
+pub fn inflate_small(data: &[u8], hint: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(hint.max(data.len() * 4).max(64));
+    let mut br = Bits::new(data, deflate_start(data));
+    decode_blocks(&mut br, &mut out, u64::MAX, None);
+    out
+}
+
 // --------------------------------------------------------------- parallel
 
 /// Bytes shared with worker threads.

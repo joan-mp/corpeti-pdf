@@ -628,6 +628,10 @@ mod tests {
 /// One-shot inflate of a whole buffer (zlib or raw deflate), tolerant of
 /// truncation and bad checksums. Much faster than going through `Read`.
 pub fn inflate_all(data: &[u8], size_hint: usize) -> Vec<u8> {
+    // Small streams: our decoder needs no per-call state allocation.
+    if data.len() < (64 << 10) {
+        return crate::inflate::inflate_small(data, size_hint);
+    }
     let zlib = data.len() >= 2 && (data[0] & 0x0F) == 8 && ((data[0] as u16) << 8 | data[1] as u16) % 31 == 0;
     let mut d = Decompress::new(zlib);
     let mut out: Vec<u8> = Vec::with_capacity(size_hint.max(data.len() * 4).max(4096));

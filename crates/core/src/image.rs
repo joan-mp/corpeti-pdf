@@ -595,7 +595,7 @@ fn convert_parallel(p: &Params, data: &[u8], tw: usize, th: usize, ncomp: usize,
         let mut rgba_row = vec![0u8; w * 4];
         let mut local: Vec<u32> = Vec::new();
         let mut lo = usize::MAX;
-        let mut flush_local = |local: &mut Vec<u32>, lo: usize| {
+        let flush_local = |local: &mut Vec<u32>, lo: usize| {
             if lo != usize::MAX {
                 let mut g = acc.lock().unwrap();
                 for (d, s) in g[lo * tw * 5..lo * tw * 5 + local.len()].iter_mut().zip(local.iter()) {
@@ -630,7 +630,7 @@ fn convert_parallel(p: &Params, data: &[u8], tw: usize, th: usize, ncomp: usize,
         let first_full = off.div_ceil(rb);
         let last_full = end / rb; // exclusive
         // Fragments at both ends.
-        let mut frag = |y: usize, from: usize, to: usize| {
+        let frag = |y: usize, from: usize, to: usize| {
             let piece = &bytes[from - off..to - off];
             let mut g = partial.lock().unwrap();
             let e = g.entry(y).or_insert_with(|| (vec![0u8; rb], 0));

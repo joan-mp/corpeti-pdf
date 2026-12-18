@@ -293,7 +293,7 @@ impl Shading {
         match ty {
             4 => {
                 // Every vertex (flag + coordinates + color) starts on a byte boundary.
-                let mut next = |br: &mut BitReader| -> Option<(u64, Vertex)> {
+                let next = |br: &mut BitReader| -> Option<(u64, Vertex)> {
                     let f = br.read(*bpflag)?;
                     let v = read_vertex(br)?;
                     br.align();

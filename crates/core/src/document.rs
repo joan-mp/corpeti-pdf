@@ -200,10 +200,10 @@ impl Document {
             return Err(Error::Syntax("empty file"));
         }
         let t0 = std::time::Instant::now();
-        let (xref, trailer, repaired) = match load_xref_chain(data) {
+        let (xref, trailer, repaired) = match load_xref_chain(data, &|part| src.release(part)) {
             Some((x, t)) if t.get("Root").is_some() => (x, t, false),
             _ => {
-                let (x, t) = repair(data);
+                let (x, t) = repair_with(data, &|part| src.release(part));
                 (x, t, true)
             }
         };
@@ -451,7 +451,7 @@ impl Document {
         if self.repaired.swap(true, Ordering::SeqCst) {
             return false;
         }
-        let (x, _t) = repair(self.data());
+        let (x, _t) = repair_with(self.data(), &|part| self.src.release(part));
         let mut xr = self.xref.write();
         let mut secs = x.sections;
         secs.append(&mut xr.sections);
@@ -570,12 +570,16 @@ fn find_startxref(data: &[u8]) -> Option<usize> {
     p.read_uint().map(|v| v as usize)
 }
 
-fn load_xref_chain(data: &[u8]) -> Option<(Xref, Dict)> {
+fn load_xref_chain(data: &[u8], release: &dyn Fn(&[u8])) -> Option<(Xref, Dict)> {
     let start = find_startxref(data)?;
-    let mut x = Xref::default();
+    let mut sections: Vec<Section> = Vec::new();
     let mut trailer = Dict::new();
     let mut next = Some(start);
     let mut seen = std::collections::HashSet::new();
+    // Long update chains walk backwards through the whole file: pages behind
+    // the walk are released as it goes.
+    let mut low = data.len();
+    let mut released_from = data.len();
     let merge = |trailer: &mut Dict, t: &Dict| {
         for (k, v) in t.iter() {
             if trailer.get(k.as_str()).is_none() {
@@ -584,26 +588,36 @@ fn load_xref_chain(data: &[u8]) -> Option<(Xref, Dict)> {
         }
     };
     while let Some(off) = next.take() {
-        if off >= data.len() || !seen.insert(off) || seen.len() > 10_000 {
+        if off >= data.len() || !seen.insert(off) || seen.len() > 50_000_000 {
             break;
+        }
+        low = low.min(off);
+        if released_from > low + (64 << 20) {
+            let from = low + (1 << 20);
+            release(&data[from..released_from]);
+            released_from = from;
         }
         let mut p = Parser::new(data, off);
         p.skip_ws();
         let pos = p.pos;
         if data[pos..].starts_with(b"xref") {
             let (subs, t) = xref::parse_table(data, pos)?;
-            x.sections.push(Section::Table(subs));
+            sections.push(Section::Table(subs));
             if let Some(xs) = t.get("XRefStm").and_then(|o| o.as_i64()) {
-                if let Some((sec, _)) = parse_xref_stream(data, xs as usize) {
-                    x.sections.push(sec);
+                if let Some((d, s, len)) = xref_stream_head(data, xs as usize) {
+                    if let Some(sec) = xref_stream_section(data, &d, s, len) {
+                        sections.push(sec);
+                    }
                 }
             }
             merge(&mut trailer, &t);
             next = t.get("Prev").and_then(|o| o.as_i64()).map(|v| v as usize);
-        } else if let Some((sec, d)) = parse_xref_stream(data, pos) {
-            x.sections.push(sec);
+        } else if let Some((d, s, len)) = xref_stream_head(data, pos) {
             merge(&mut trailer, &d);
             next = d.get("Prev").and_then(|o| o.as_i64()).map(|v| v as usize);
+            if let Some(sec) = xref_stream_section(data, &d, s, len) {
+                sections.push(sec);
+            }
         } else {
             // Offset is off: look for a nearby "xref".
             let lo = off.saturating_sub(1024);
@@ -615,19 +629,28 @@ fn load_xref_chain(data: &[u8]) -> Option<(Xref, Dict)> {
                     continue;
                 }
             }
-            if x.sections.is_empty() {
+            if sections.is_empty() {
                 return None;
             }
         }
+        // Keep lookups fast on very long chains.
+        if sections.len() >= 4096 {
+            let mut x = Xref { sections: std::mem::take(&mut sections) };
+            x.compact(data);
+            sections = x.sections;
+        }
     }
-    if x.sections.is_empty() {
+    if sections.is_empty() {
         return None;
     }
+    let mut x = Xref { sections };
     trailer.entries.retain(|(k, _)| k.as_bytes() != b"Prev" && k.as_bytes() != b"XRefStm");
+    x.compact(data);
     Some((x, trailer))
 }
 
-fn parse_xref_stream(data: &[u8], off: usize) -> Option<(Section, Dict)> {
+/// The dictionary and body range of an xref stream at `off` (no decoding).
+fn xref_stream_head(data: &[u8], off: usize) -> Option<(Dict, usize, usize)> {
     let mut p = Parser::new(data, off);
     let _ = p.obj_header()?;
     let d = match p.parse_object(0).ok()? {
@@ -651,9 +674,12 @@ fn parse_xref_stream(data: &[u8], off: usize) -> Option<(Section, Dict)> {
         Some(Object::Int(n)) if *n >= 0 && s + (*n as usize) <= data.len() => *n as usize,
         _ => find(data, b"endstream", s)? - s,
     };
-    let stream = Stream { dict: (*d).clone(), data: StreamData::File { offset: s as u64, len: len as u64 }, id: None };
+    Some(((*d).clone(), s, len))
+}
+
+fn xref_stream_section(data: &[u8], d: &Dict, s: usize, len: usize) -> Option<Section> {
     // Xref streams are never encrypted and use no indirect filter params in practice.
-    let chain = filters::filter_chain(&stream.dict, &|o| o.clone());
+    let chain = filters::filter_chain(d, &|o| o.clone());
     let dec = filters::decode_bytes(&data[s..s + len], &chain);
     let w: Vec<usize> = d.get("W")?.as_array()?.iter().map(|o| o.as_i64().unwrap_or(0).clamp(0, 8) as usize).collect();
     if w.len() < 3 {
@@ -677,16 +703,49 @@ fn parse_xref_stream(data: &[u8], off: usize) -> Option<(Section, Dict)> {
         doff += count as usize * esize;
     }
     subs.sort_by_key(|s| s.first);
-    Some((Section::Stream { w, subs, data: Arc::from(dec) }, (*d).clone()))
+    Some(Section::Stream { w, subs, data: Arc::from(dec) })
 }
 
 /// Rebuild the xref by scanning the whole file for `N G obj`.
 pub fn repair(data: &[u8]) -> (Xref, Dict) {
+    repair_with(data, &|_| {})
+}
+
+/// Rebuild the object map by scanning the file. Stream bodies with a direct,
+/// verifiable /Length are jumped over (never read), so binary data neither
+/// costs time nor produces false "N G obj" matches; `release` is told about
+/// ranges the scan is done with.
+pub fn repair_with(data: &[u8], release: &dyn Fn(&[u8])) -> (Xref, Dict) {
     let mut map: HashMap<u32, Entry> = HashMap::new();
     let mut objstms = Vec::new();
     let mut trailer = Dict::new();
+    let take_trailers = |from: usize, to: usize, trailer: &mut Dict| {
+        let mut j = from;
+        while let Some(t) = find(&data[..to], b"trailer", j) {
+            j = t + 7;
+            let mut pp = Parser::new(data, t + 7);
+            if let Ok(Object::Dict(d)) = pp.parse_object(0) {
+                if d.get("Root").is_some() {
+                    for (k, v) in d.iter() {
+                        trailer.insert(k.as_str(), v.clone());
+                    }
+                }
+            }
+        }
+    };
+    let mut released = 0usize;
     let mut i = 0;
-    while let Some(p) = find(data, b"obj", i) {
+    loop {
+        let next = find(data, b"obj", i);
+        let gap_end = next.unwrap_or(data.len());
+        if gap_end > i {
+            take_trailers(i, gap_end, &mut trailer);
+        }
+        let Some(p) = next else { break };
+        if p >= released + (64 << 20) {
+            release(&data[released..p]);
+            released = p;
+        }
         i = p + 3;
         // Must be followed by a delimiter/whitespace.
         if let Some(&c) = data.get(p + 3) {
@@ -729,7 +788,8 @@ pub fn repair(data: &[u8]) -> (Xref, Dict) {
             continue;
         }
         map.insert(num as u32, Entry::Offset { offset: q as u64, gen: gen as u16 });
-        // Peek at the object: object streams and xref-stream trailers matter.
+        // Peek at the object: object streams and xref-stream trailers matter,
+        // and stream bodies are skipped.
         let mut pp = Parser::new(data, p + 3);
         pp.skip_ws();
         if data[pp.pos..].starts_with(b"<<") {
@@ -742,18 +802,26 @@ pub fn repair(data: &[u8]) -> (Xref, Dict) {
                         trailer.insert(k.as_str(), v.clone());
                     }
                 }
-            }
-        }
-    }
-    // Classic trailers.
-    let mut i = 0;
-    while let Some(p) = find(data, b"trailer", i) {
-        i = p + 7;
-        let mut pp = Parser::new(data, p + 7);
-        if let Ok(Object::Dict(d)) = pp.parse_object(0) {
-            if d.get("Root").is_some() {
-                for (k, v) in d.iter() {
-                    trailer.insert(k.as_str(), v.clone());
+                if pp.expect_keyword(b"stream") {
+                    let mut st = pp.pos;
+                    if data.get(st) == Some(&b'\r') {
+                        st += 1;
+                    }
+                    if data.get(st) == Some(&b'\n') {
+                        st += 1;
+                    }
+                    if let Some(Object::Int(len)) = d.get("Length") {
+                        let e = st.saturating_add((*len).max(0) as usize);
+                        if e < data.len() {
+                            let mut k = e;
+                            while k < data.len() && k < e + 4 && is_ws(data[k]) {
+                                k += 1;
+                            }
+                            if data[k..].starts_with(b"endstream") {
+                                i = k + 9;
+                            }
+                        }
+                    }
                 }
             }
         }
