@@ -62,6 +62,18 @@ fn target(w: usize, h: usize, max: Option<(u32, u32)>) -> (usize, usize) {
 }
 
 pub fn decode_image(doc: &Document, src: ImageSource, resources: Option<&Dict>, max: Option<(u32, u32)>) -> Option<DecodedImage> {
+    decode_image_cancellable(doc, src, resources, max, &|| false)
+}
+
+/// As [`decode_image`]; `cancel` is polled during long decodes, which then
+/// return None (a cancelled decode never yields a partial image).
+pub fn decode_image_cancellable(
+    doc: &Document,
+    src: ImageSource,
+    resources: Option<&Dict>,
+    max: Option<(u32, u32)>,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Option<DecodedImage> {
     let (dict, inline) = match &src {
         ImageSource::Stream(s) => (&s.dict, false),
         ImageSource::Inline(d, _) => (*d, true),
@@ -158,7 +170,7 @@ pub fn decode_image(doc: &Document, src: ImageSource, resources: Option<&Dict>, 
         _ if parallel_ok(doc, &src, &chain, tw, th, &p) => {
             let ImageSource::Stream(s) = &src else { unreachable!() };
             let raw = doc.stream_raw(s);
-            convert_parallel(&p, &raw, tw, th, if p.stencil { 1 } else { ncomp_cs }, &|part| doc.release(part))?
+            convert_parallel(&p, &raw, tw, th, if p.stencil { 1 } else { ncomp_cs }, &|part| doc.release(part), cancel)?
         }
         _ => {
             let mut reader: Box<dyn Read + Send + '_> = match &src {
@@ -174,11 +186,11 @@ pub fn decode_image(doc: &Document, src: ImageSource, resources: Option<&Dict>, 
     // Soft mask / stencil mask.
     if !p.stencil {
         if let Some(sm) = r(dict.get("SMask")).and_then(|o| o.as_stream().cloned()) {
-            if let Some(m) = decode_image(doc, ImageSource::Stream(&sm), resources, Some((img.width, img.height))) {
+            if let Some(m) = decode_image_cancellable(doc, ImageSource::Stream(&sm), resources, Some((img.width, img.height)), cancel) {
                 apply_alpha(&mut img, &m, false);
             }
         } else if let Some(Object::Stream(ms)) = r(dict.get("Mask")) {
-            if let Some(m) = decode_image(doc, ImageSource::Stream(&ms), resources, Some((img.width, img.height))) {
+            if let Some(m) = decode_image_cancellable(doc, ImageSource::Stream(&ms), resources, Some((img.width, img.height)), cancel) {
                 // Stencil mask: alpha = painted where sample says so.
                 apply_alpha(&mut img, &m, true);
             }
@@ -577,7 +589,15 @@ fn convert_rows(p: &Params, r: &mut dyn Read, tw: usize, th: usize, ncomp: usize
 
 /// Huge Flate images being downsampled: inflate in parallel and box-filter
 /// each piece of output on the worker that produced it.
-fn convert_parallel(p: &Params, data: &[u8], tw: usize, th: usize, ncomp: usize, release: &(dyn Fn(&[u8]) + Sync)) -> Option<DecodedImage> {
+fn convert_parallel(
+    p: &Params,
+    data: &[u8],
+    tw: usize,
+    th: usize,
+    ncomp: usize,
+    release: &(dyn Fn(&[u8]) + Sync),
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Option<DecodedImage> {
     use std::collections::HashMap;
     use std::sync::Mutex;
     let (w, h) = (p.w, p.h);
@@ -657,7 +677,10 @@ fn convert_parallel(p: &Params, data: &[u8], tw: usize, th: usize, ncomp: usize,
         process(&mut it);
     };
     let chunk = std::env::var("CORPETI_INFLATE_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(2usize << 20);
-    crate::inflate::inflate_parallel_each(data, chunk, &sink, release);
+    crate::inflate::inflate_parallel_each(data, chunk, &sink, release, cancel);
+    if cancel() {
+        return None;
+    }
     // Truncated streams: incomplete rows still count with what arrived.
     for (y, (row, _)) in partial.into_inner().unwrap() {
         process(&mut std::iter::once((y, &row[..])));

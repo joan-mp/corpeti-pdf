@@ -9,7 +9,7 @@ use crate::document::Document;
 use crate::font::{Font, Kind as FontKind};
 use crate::function::Function;
 use crate::geom::{Matrix, Rect};
-use crate::image::{decode_image, DecodedImage, ImageSource};
+use crate::image::{decode_image, decode_image_cancellable, DecodedImage, ImageSource};
 use crate::object::{Dict, ObjRef, Object, Stream};
 use crate::pages::Page;
 use crate::shading::{self, Shading};
@@ -1178,7 +1178,7 @@ impl<'a> Interp<'a> {
                     Some(i) => Some(i),
                     None => {
                         let res = self.res.last().cloned();
-                        let i = decode_image(self.doc, ImageSource::Stream(s), res.as_deref(), Some((tw, th))).map(Arc::new);
+                        let i = decode_image_cancellable(self.doc, ImageSource::Stream(s), res.as_deref(), Some((tw, th)), self.cancel).map(Arc::new);
                         if let Some(i) = &i {
                             self.cache.images.lock().put(key, i.clone());
                         }
@@ -1188,7 +1188,7 @@ impl<'a> Interp<'a> {
             }
             None => {
                 let res = self.res.last().cloned();
-                decode_image(self.doc, ImageSource::Stream(s), res.as_deref(), Some((tw, th))).map(Arc::new)
+                decode_image_cancellable(self.doc, ImageSource::Stream(s), res.as_deref(), Some((tw, th)), self.cancel).map(Arc::new)
             }
         };
         if let Some(img) = img {

@@ -680,7 +680,14 @@ fn next_window(c: &ChunkOut, window: &[u8]) -> Vec<u8> {
 }
 
 /// Decode `data` with a pool of scoped workers; returns the output size.
-fn coordinate(data: &[u8], chunk_bytes: usize, cancel: &AtomicBool, dest: Dest<'_>, release: &(dyn Fn(&[u8]) + Sync)) -> u64 {
+fn coordinate(
+    data: &[u8],
+    chunk_bytes: usize,
+    cancel: &AtomicBool,
+    dest: Dest<'_>,
+    release: &(dyn Fn(&[u8]) + Sync),
+    stop: &(dyn Fn() -> bool + Sync),
+) -> u64 {
     let mut released = 0usize;
     let total_bits = data.len() as u64 * 8;
     let start = deflate_start(data);
@@ -753,6 +760,9 @@ fn coordinate(data: &[u8], chunk_bytes: usize, cancel: &AtomicBool, dest: Dest<'
         let mut expected = start;
         while let Some((i, crx)) = pending.pop_front() {
             let res = crx.recv().ok().flatten();
+            if stop() {
+                cancel.store(true, Ordering::Relaxed);
+            }
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
@@ -814,9 +824,16 @@ fn coordinate(data: &[u8], chunk_bytes: usize, cancel: &AtomicBool, dest: Dest<'
 /// Decode a whole stream in parallel, calling `sink(offset, bytes)` for each
 /// piece of output, from worker threads and in no particular order. Returns
 /// the total output size.
-pub fn inflate_parallel_each(data: &[u8], chunk_bytes: usize, sink: &(dyn Fn(u64, &[u8]) + Sync), release: &(dyn Fn(&[u8]) + Sync)) -> u64 {
+/// `stop` is polled between chunks; when it returns true, decoding ends early.
+pub fn inflate_parallel_each(
+    data: &[u8],
+    chunk_bytes: usize,
+    sink: &(dyn Fn(u64, &[u8]) + Sync),
+    release: &(dyn Fn(&[u8]) + Sync),
+    stop: &(dyn Fn() -> bool + Sync),
+) -> u64 {
     let cancel = AtomicBool::new(false);
-    coordinate(data, chunk_bytes, &cancel, Dest::Sink(sink), release)
+    coordinate(data, chunk_bytes, &cancel, Dest::Sink(sink), release, stop)
 }
 
 impl ParallelInflate {
@@ -826,7 +843,7 @@ impl ParallelInflate {
         let (tx, rx) = sync_channel::<Receiver<(Vec<u8>, usize)>>(2);
         let cancel2 = cancel.clone();
         let handle = std::thread::spawn(move || {
-            coordinate(src.as_ref(), chunk_bytes, &cancel2, Dest::Reader(tx), &|part| src.release(part));
+            coordinate(src.as_ref(), chunk_bytes, &cancel2, Dest::Reader(tx), &|part| src.release(part), &|| false);
         });
         ParallelInflate { rx: Some(rx), cur: Vec::new(), pos: 0, cancel, handle: Some(handle) }
     }
@@ -944,6 +961,7 @@ mod tests {
                 out.lock().unwrap()[off as usize..off as usize + b.len()].copy_from_slice(b);
             },
             &|_| {},
+            &|| false,
         );
         assert_eq!(n as usize, d.len());
         assert!(*out.lock().unwrap() == d);
