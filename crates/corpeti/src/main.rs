@@ -1,5 +1,94 @@
+use corpeti_core::render::{Cancel, Renderer};
 use corpeti_core::Document;
+use std::io::Write;
 use std::time::Instant;
+
+/// Pixel size with the long side at `side` (same rounding as the arena).
+fn fit(w: f64, h: f64, side: u32) -> (u32, u32) {
+    let s = side as f64;
+    let (a, b) = if w >= h { (side, (s * h / w + 0.5) as u32) } else { ((s * w / h + 0.5) as u32, side) };
+    (a.max(1), b.max(1))
+}
+
+fn write_ppm(path: &str, pm: &tiny_skia::Pixmap) -> std::io::Result<()> {
+    let mut out = Vec::with_capacity(pm.width() as usize * pm.height() as usize * 3 + 32);
+    write!(out, "P6\n{} {}\n255\n", pm.width(), pm.height())?;
+    for px in pm.data().chunks_exact(4) {
+        // Page background is opaque white, so pixels are opaque.
+        out.extend_from_slice(&px[..3]);
+    }
+    std::fs::write(path, out)
+}
+
+fn json_str(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// Arena adapter: FILE SIDE PREFIX PAGE... -> JSON lines + PREFIX_pN.ppm
+fn arena(args: &[String]) {
+    let (file, side, prefix) = (&args[0], args[1].parse::<u32>().unwrap_or(1000), &args[2]);
+    let pages: Vec<i64> = args[3..].iter().filter_map(|a| a.parse().ok()).collect();
+    let mut so = std::io::stdout().lock();
+    let _ = writeln!(so, "{{\"paso\":\"motor\",\"nombre\":\"Corpeti\",\"version\":{}}}", json_str(env!("CARGO_PKG_VERSION")));
+    let _ = so.flush();
+    let t = Instant::now();
+    let doc = match Document::open(file) {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = writeln!(so, "{{\"paso\":\"abrir\",\"error\":{}}}", json_str(&e.to_string()));
+            return;
+        }
+    };
+    let n = doc.pages.count();
+    let _ = writeln!(so, "{{\"paso\":\"abrir\",\"s\":{:.6},\"paginas\":{}}}", t.elapsed().as_secs_f64(), n);
+    let _ = so.flush();
+    let r = Renderer::new(doc.clone());
+    let cancel = Cancel::default();
+    for pn in pages {
+        let t = Instant::now();
+        if pn < 1 || pn as usize > n {
+            let _ = writeln!(so, "{{\"paso\":\"pagina\",\"n\":{pn},\"error\":\"no existe la pagina\"}}");
+            let _ = so.flush();
+            continue;
+        }
+        let page = match doc.pages.page(&doc, pn as usize - 1) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = writeln!(so, "{{\"paso\":\"pagina\",\"n\":{pn},\"error\":{}}}", json_str(&e.to_string()));
+                let _ = so.flush();
+                continue;
+            }
+        };
+        let (wpt, hpt) = page.size();
+        let (wpx, hpx) = fit(wpt, hpt, side);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.render(&page, wpx, hpx, &cancel)));
+        let s = t.elapsed().as_secs_f64();
+        match res {
+            Ok(Some(img)) => {
+                let _ = writeln!(so, "{{\"paso\":\"pagina\",\"n\":{pn},\"s\":{s:.6},\"pt\":[{wpt:.3},{hpt:.3}],\"px\":[{wpx},{hpx}]}}");
+                let _ = so.flush();
+                let _ = write_ppm(&format!("{prefix}_p{pn}.ppm"), &img.pixmap);
+            }
+            Ok(None) => {
+                let _ = writeln!(so, "{{\"paso\":\"pagina\",\"n\":{pn},\"error\":\"render failed\"}}");
+            }
+            Err(_) => {
+                let _ = writeln!(so, "{{\"paso\":\"pagina\",\"n\":{pn},\"error\":\"panic\"}}");
+            }
+        }
+        let _ = so.flush();
+    }
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -51,6 +140,20 @@ fn main() {
             let b = t.elapsed().as_secs_f64();
             println!("{} streams, {} MB in, reader {} MB {:.1} MB/s, oneshot {} MB {:.1} MB/s", raws.len(), total_in>>20, out1>>20, out1 as f64/a/1e6, out2>>20, out2 as f64/b/1e6);
         }
-        _ => eprintln!("usage: corpeti info FILE..."),
+        Some("arena") if args.len() >= 6 => arena(&args[2..]),
+        Some("render") if args.len() >= 5 => {
+            // render FILE PAGE(1-based) OUT.ppm [SIDE]
+            let side = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(1000);
+            let t = Instant::now();
+            let doc = Document::open(&args[2]).expect("open");
+            let page = doc.pages.page(&doc, args[3].parse::<usize>().unwrap().saturating_sub(1)).expect("page");
+            let (wpt, hpt) = page.size();
+            let (w, h) = fit(wpt, hpt, side);
+            let r = Renderer::new(doc.clone());
+            let img = r.render(&page, w, h, &Cancel::default()).expect("render");
+            eprintln!("{}x{} in {:.1} ms", w, h, t.elapsed().as_secs_f64() * 1e3);
+            write_ppm(&args[4], &img.pixmap).unwrap();
+        }
+        _ => eprintln!("usage: corpeti info FILE... | render FILE PAGE OUT.ppm [SIDE] | arena FILE SIDE PREFIX PAGE..."),
     }
 }

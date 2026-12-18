@@ -1,0 +1,14 @@
+/usr/share/doc/embree/readme.pdf:1,5
+/usr/share/doc/fluid-soundfont-common/Fluid_R3_Readme.pdf:1
+/usr/share/doc/fontconfig/fontconfig-user.pdf:1,3
+/usr/share/doc/gdouros-symbola-fonts/Symbola.pdf:1,10
+/usr/share/doc/hwloc/hwloc-a4.pdf:1,20
+/usr/share/doc/jxrlib/JPEGXR_DPK_Spec_1.0.pdf:1,10
+/usr/share/doc/metis/manual.pdf:1,8
+/usr/share/doc/MUMPS-common/userguide_5.7.3.pdf:1,30
+/usr/share/doc/paktype-naskh-basic-fonts/PakTypeNaskhBasicFeatures.pdf:1,4
+/usr/share/doc/potrace/placement.pdf:1
+/usr/share/doc/sil-padauk-fonts/documentation/Padauk-features.pdf:1,3
+/usr/share/doc/sil-padauk-fonts/documentation/Padauk-typesample.pdf:1
+/usr/share/doc/speexdsp/manual.pdf:1,10
+/usr/share/cups/data/form_english.pdf:1

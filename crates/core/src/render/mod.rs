@@ -1,0 +1,124 @@
+//! Page rendering.
+
+pub mod canvas;
+mod interp;
+pub mod path;
+
+use crate::document::Document;
+use crate::font::Font;
+use crate::geom::Matrix;
+use crate::image::DecodedImage;
+use crate::object::ObjRef;
+use crate::pages::Page;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+/// Caches shared by all renders of one document.
+#[derive(Default)]
+pub struct ResourceCache {
+    pub(crate) fonts: Mutex<HashMap<ObjRef, Option<Arc<Font>>>>,
+    pub(crate) images: Mutex<ImageCache>,
+}
+
+#[derive(Default)]
+pub(crate) struct ImageCache {
+    map: HashMap<(ObjRef, u32, u32), (Arc<DecodedImage>, u64)>,
+    bytes: usize,
+    tick: u64,
+}
+
+const IMAGE_BUDGET: usize = 256 << 20;
+
+impl ImageCache {
+    pub(crate) fn get(&mut self, k: &(ObjRef, u32, u32)) -> Option<Arc<DecodedImage>> {
+        self.tick += 1;
+        let t = self.tick;
+        self.map.get_mut(k).map(|e| {
+            e.1 = t;
+            e.0.clone()
+        })
+    }
+    pub(crate) fn put(&mut self, k: (ObjRef, u32, u32), v: Arc<DecodedImage>) {
+        self.tick += 1;
+        self.bytes += v.rgba.len();
+        self.map.insert(k, (v, self.tick));
+        while self.bytes > IMAGE_BUDGET && self.map.len() > 1 {
+            let (&key, _) = self.map.iter().min_by_key(|(_, v)| v.1).unwrap();
+            let (v, _) = self.map.remove(&key).unwrap();
+            self.bytes -= v.rgba.len();
+        }
+    }
+}
+
+/// A cancellation flag checked during rendering.
+#[derive(Clone, Default)]
+pub struct Cancel(pub Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+    pub fn set(&self) {
+        self.0.store(true, Ordering::Relaxed)
+    }
+}
+
+pub struct RenderedPage {
+    pub width: u32,
+    pub height: u32,
+    /// Premultiplied RGBA (opaque: the page background is white).
+    pub pixmap: tiny_skia::Pixmap,
+}
+
+/// Device matrix for a page rendered at `scale` pixels per point.
+pub fn page_matrix(page: &Page, scale: f64) -> (Matrix, u32, u32) {
+    let cb = page.crop_box;
+    let uu = page.user_unit;
+    let (w, h) = (cb.width(), cb.height());
+    // User space -> y-down, origin at the crop box's top-left.
+    let base = Matrix::new(1.0, 0.0, 0.0, -1.0, -cb.x0, cb.y1);
+    let rot = match page.rotate {
+        90 => Matrix::new(0.0, 1.0, -1.0, 0.0, h, 0.0),
+        180 => Matrix::new(-1.0, 0.0, 0.0, -1.0, w, h),
+        270 => Matrix::new(0.0, -1.0, 1.0, 0.0, 0.0, w),
+        _ => Matrix::IDENTITY,
+    };
+    let s = scale * uu;
+    let m = base.then(&rot).then(&Matrix::scale(s, s));
+    let (pw, ph) = if page.rotate % 180 == 0 { (w, h) } else { (h, w) };
+    let wpx = (pw * s).round().clamp(1.0, 1.0e6) as u32;
+    let hpx = (ph * s).round().clamp(1.0, 1.0e6) as u32;
+    (m, wpx, hpx)
+}
+
+pub struct Renderer {
+    pub doc: Arc<Document>,
+    pub cache: ResourceCache,
+}
+
+impl Renderer {
+    pub fn new(doc: Arc<Document>) -> Self {
+        Renderer { doc, cache: ResourceCache::default() }
+    }
+
+    /// Render a page so that it fits `w` x `h` pixels exactly.
+    pub fn render(&self, page: &Page, w: u32, h: u32, cancel: &Cancel) -> Option<RenderedPage> {
+        let (pw, ph) = page.size();
+        let scale = (w as f64 / pw).min(h as f64 / ph);
+        let (m, _, _) = page_matrix(page, scale);
+        self.render_with(page, m, w, h, cancel)
+    }
+
+    /// Render with an explicit user->device matrix into a `w` x `h` canvas.
+    pub fn render_with(&self, page: &Page, m: Matrix, w: u32, h: u32, cancel: &Cancel) -> Option<RenderedPage> {
+        let mut canvas = canvas::Canvas::new(w, h, Some([255, 255, 255, 255]))?;
+        {
+            let check = || cancel.is_set();
+            let mut it = interp::Interp::new(&self.doc, &self.cache, &mut canvas, m, &check);
+            it.run_page(page);
+        }
+        Some(RenderedPage { width: w, height: h, pixmap: canvas.into_pixmap() })
+    }
+}

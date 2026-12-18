@@ -1,13 +1,21 @@
 //! Corpeti: a PDF engine built for constant-time open and minimal work per frame.
 
+pub mod color;
+pub mod content;
 pub mod crypt;
 pub mod document;
 pub mod error;
 pub mod filters;
+pub mod font;
+pub mod function;
 pub mod geom;
+pub mod image;
 pub mod object;
 pub mod pages;
 pub mod parse;
+pub mod ps;
+pub mod render;
+pub mod shading;
 pub mod xref;
 
 pub use document::Document;

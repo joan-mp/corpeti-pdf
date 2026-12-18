@@ -1,0 +1,407 @@
+//! Raster device: a stack of layers (transparency groups, soft-mask builds)
+//! over tiny-skia, with clip masks and soft masks combined lazily.
+
+use std::sync::Arc;
+use tiny_skia::{BlendMode, FillRule, Mask, Paint, Path, Pixmap, PixmapPaint, Transform};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl IRect {
+    pub fn intersect(&self, o: &IRect) -> IRect {
+        let x0 = self.x.max(o.x);
+        let y0 = self.y.max(o.y);
+        let x1 = (self.x + self.w).min(o.x + o.w);
+        let y1 = (self.y + self.h).min(o.y + o.h);
+        IRect { x: x0, y: y0, w: (x1 - x0).max(0), h: (y1 - y0).max(0) }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.w <= 0 || self.h <= 0
+    }
+    pub fn from_rect(r: &crate::geom::Rect) -> IRect {
+        let clampf = |v: f64| v.clamp(-1e8, 1e8);
+        let x0 = clampf(r.x0).floor() as i32;
+        let y0 = clampf(r.y0).floor() as i32;
+        let x1 = clampf(r.x1).ceil() as i32;
+        let y1 = clampf(r.y1).ceil() as i32;
+        IRect { x: x0, y: y0, w: (x1 - x0).max(0), h: (y1 - y0).max(0) }
+    }
+}
+
+/// A soft mask in device space: coverage values for `rect`, `outside` elsewhere.
+pub struct SoftMask {
+    pub rect: IRect,
+    pub data: Vec<u8>,
+    pub outside: u8,
+    pub id: u64,
+}
+
+#[derive(Clone)]
+struct ClipState {
+    /// Device-space bounds of the clip.
+    rect: IRect,
+    /// Coverage mask sized to the owning layer (None = rectangular clip).
+    mask: Option<Arc<Mask>>,
+    id: u64,
+}
+
+pub enum LayerKind {
+    Page,
+    Group { blend: BlendMode, alpha: f32, smask: Option<Arc<SoftMask>>, knockout: bool },
+    /// Rendering a soft mask's group.
+    MaskBuild { luminosity: bool, backdrop: [f32; 3], transfer: Option<Vec<u8>> },
+}
+
+struct Layer {
+    pix: Pixmap,
+    rect: IRect,
+    kind: LayerKind,
+    clips: Vec<ClipState>,
+    /// Clip-stack depth of the parent layer when this layer was pushed.
+    parent_clip_depth: usize,
+}
+
+pub struct Canvas {
+    layers: Vec<Layer>,
+    next_id: u64,
+    /// Cached combined mask: (layer index, clip id, smask id) -> mask.
+    combo: Option<((usize, u64, u64), Arc<Mask>)>,
+}
+
+impl Canvas {
+    pub fn new(w: u32, h: u32, background: Option<[u8; 4]>) -> Option<Canvas> {
+        let mut pix = Pixmap::new(w.max(1), h.max(1))?;
+        if let Some(bg) = background {
+            pix.fill(tiny_skia::Color::from_rgba8(bg[0], bg[1], bg[2], bg[3]));
+        }
+        let rect = IRect { x: 0, y: 0, w: w as i32, h: h as i32 };
+        Some(Canvas {
+            layers: vec![Layer { pix, rect, kind: LayerKind::Page, clips: vec![ClipState { rect, mask: None, id: 0 }], parent_clip_depth: 0 }],
+            next_id: 1,
+            combo: None,
+        })
+    }
+
+    pub fn into_pixmap(mut self) -> Pixmap {
+        self.layers.swap_remove(0).pix
+    }
+
+    pub fn page_rect(&self) -> IRect {
+        self.layers[0].rect
+    }
+
+    fn top(&self) -> &Layer {
+        self.layers.last().unwrap()
+    }
+
+    /// Device-space bounds of the current clip.
+    pub fn clip_rect(&self) -> IRect {
+        self.top().clips.last().unwrap().rect
+    }
+
+    pub fn clip_is_empty(&self) -> bool {
+        self.clip_rect().is_empty()
+    }
+
+    pub fn save(&mut self) {
+        let l = self.layers.last_mut().unwrap();
+        let c = l.clips.last().unwrap().clone();
+        l.clips.push(c);
+    }
+
+    pub fn restore(&mut self) {
+        let l = self.layers.last_mut().unwrap();
+        if l.clips.len() > 1 {
+            l.clips.pop();
+        }
+    }
+
+    pub fn clip_depth(&self) -> usize {
+        self.top().clips.len()
+    }
+
+    /// Restore the clip stack to a given depth (for unbalanced q/Q).
+    pub fn restore_to(&mut self, depth: usize) {
+        let l = self.layers.last_mut().unwrap();
+        while l.clips.len() > depth.max(1) {
+            l.clips.pop();
+        }
+    }
+
+    fn new_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    /// Intersect the clip with a device-space path.
+    pub fn clip_path(&mut self, path: &Path, rule: FillRule, bounds: IRect) {
+        let id = self.new_id();
+        let l = self.layers.last_mut().unwrap();
+        let cur = l.clips.last().unwrap().clone();
+        let rect = cur.rect.intersect(&bounds);
+        if rect.is_empty() {
+            *l.clips.last_mut().unwrap() = ClipState { rect, mask: None, id };
+            return;
+        }
+        // Rectangular axis-aligned clips need no mask.
+        if let Some(r) = path_as_rect(path) {
+            let pr = IRect::from_rect(&r);
+            let exact = (r.x0 - r.x0.round()).abs() < 1e-3
+                && (r.y0 - r.y0.round()).abs() < 1e-3
+                && (r.x1 - r.x1.round()).abs() < 1e-3
+                && (r.y1 - r.y1.round()).abs() < 1e-3;
+            if exact && cur.mask.is_none() {
+                let rect = cur.rect.intersect(&pr);
+                *l.clips.last_mut().unwrap() = ClipState { rect, mask: None, id };
+                return;
+            }
+        }
+        let lw = l.pix.width();
+        let lh = l.pix.height();
+        let ts = Transform::from_translate(-l.rect.x as f32, -l.rect.y as f32);
+        let mask = match &cur.mask {
+            Some(m) => {
+                let mut m2 = (**m).clone();
+                m2.intersect_path(path, rule, true, ts);
+                m2
+            }
+            None => {
+                let mut m = Mask::new(lw, lh).unwrap();
+                // Start with the rectangular clip.
+                let r = cur.rect.intersect(&l.rect);
+                if !r.is_empty() {
+                    if let Some(rr) = tiny_skia::Rect::from_xywh((r.x - l.rect.x) as f32, (r.y - l.rect.y) as f32, r.w as f32, r.h as f32) {
+                        let p = tiny_skia::PathBuilder::from_rect(rr);
+                        m.fill_path(&p, FillRule::Winding, false, Transform::identity());
+                    }
+                }
+                m.intersect_path(path, rule, true, ts);
+                m
+            }
+        };
+        *l.clips.last_mut().unwrap() = ClipState { rect, mask: Some(Arc::new(mask)), id };
+    }
+
+    /// The mask to use for drawing into the top layer: clip ∩ soft mask.
+    fn draw_mask(&mut self, smask: Option<&Arc<SoftMask>>) -> Option<Arc<Mask>> {
+        let li = self.layers.len() - 1;
+        let clip = self.layers[li].clips.last().unwrap().clone();
+        let need_rect_mask = {
+            let l = &self.layers[li];
+            let full = clip.rect.intersect(&l.rect) == l.rect;
+            !full && clip.mask.is_none()
+        };
+        if smask.is_none() && !need_rect_mask {
+            return clip.mask;
+        }
+        let sid = smask.map(|s| s.id).unwrap_or(0);
+        let key = (li, clip.id, sid);
+        if let Some((k, m)) = &self.combo {
+            if *k == key {
+                return Some(m.clone());
+            }
+        }
+        let l = &self.layers[li];
+        let (lw, lh) = (l.pix.width() as i32, l.pix.height() as i32);
+        let mut data: Vec<u8> = match &clip.mask {
+            Some(m) => m.data().to_vec(),
+            None => {
+                let mut d = vec![0u8; (lw * lh) as usize];
+                let r = clip.rect.intersect(&l.rect);
+                for y in r.y..r.y + r.h {
+                    let row = ((y - l.rect.y) * lw) as usize;
+                    let a = row + (r.x - l.rect.x) as usize;
+                    d[a..a + r.w as usize].fill(255);
+                }
+                d
+            }
+        };
+        if let Some(sm) = smask {
+            for y in 0..lh {
+                let dy = y + l.rect.y;
+                for x in 0..lw {
+                    let dx = x + l.rect.x;
+                    let v = if dx >= sm.rect.x && dx < sm.rect.x + sm.rect.w && dy >= sm.rect.y && dy < sm.rect.y + sm.rect.h {
+                        sm.data[((dy - sm.rect.y) * sm.rect.w + (dx - sm.rect.x)) as usize]
+                    } else {
+                        sm.outside
+                    };
+                    let o = (y * lw + x) as usize;
+                    data[o] = ((data[o] as u32 * v as u32 + 127) / 255) as u8;
+                }
+            }
+        }
+        let m = Arc::new(Mask::from_vec(data, tiny_skia::IntSize::from_wh(lw as u32, lh as u32).unwrap()).unwrap());
+        self.combo = Some((key, m.clone()));
+        Some(m)
+    }
+
+    /// Transform from device space to the top layer's pixel space.
+    pub fn layer_offset(&self) -> Transform {
+        let r = self.top().rect;
+        Transform::from_translate(-r.x as f32, -r.y as f32)
+    }
+
+    pub fn fill_path(&mut self, path: &Path, rule: FillRule, paint: &Paint, smask: Option<&Arc<SoftMask>>, ts: Transform) {
+        if self.clip_is_empty() {
+            return;
+        }
+        let mask = self.draw_mask(smask);
+        let off = self.layer_offset();
+        let l = self.layers.last_mut().unwrap();
+        l.pix.fill_path(path, paint, rule, ts.post_concat(off), mask.as_deref());
+    }
+
+    pub fn stroke_path(&mut self, path: &Path, paint: &Paint, stroke: &tiny_skia::Stroke, smask: Option<&Arc<SoftMask>>, ts: Transform) {
+        if self.clip_is_empty() {
+            return;
+        }
+        let mask = self.draw_mask(smask);
+        let off = self.layer_offset();
+        let l = self.layers.last_mut().unwrap();
+        l.pix.stroke_path(path, paint, stroke, ts.post_concat(off), mask.as_deref());
+    }
+
+    /// Composite a premultiplied RGBA buffer covering device rect `r`.
+    pub fn draw_buffer(&mut self, r: IRect, data: Vec<u8>, alpha: f32, blend: BlendMode, smask: Option<&Arc<SoftMask>>) {
+        if r.is_empty() || self.clip_is_empty() {
+            return;
+        }
+        let Some(size) = tiny_skia::IntSize::from_wh(r.w as u32, r.h as u32) else { return };
+        let Some(pm) = Pixmap::from_vec(data, size) else { return };
+        let mask = self.draw_mask(smask);
+        let l = self.layers.last_mut().unwrap();
+        let paint = PixmapPaint { opacity: alpha, blend_mode: blend, quality: tiny_skia::FilterQuality::Nearest };
+        l.pix.draw_pixmap(r.x - l.rect.x, r.y - l.rect.y, pm.as_ref(), &paint, Transform::identity(), mask.as_deref());
+    }
+
+    /// Begin a transparency group (or a soft-mask build) covering `bounds`.
+    pub fn push_layer(&mut self, bounds: IRect, kind: LayerKind) {
+        let clip = self.clip_rect();
+        let rect = bounds.intersect(&clip).intersect(&self.layers[0].rect);
+        let rect = if rect.is_empty() { IRect { x: 0, y: 0, w: 1, h: 1 } } else { rect };
+        let mut pix = Pixmap::new(rect.w as u32, rect.h as u32).unwrap();
+        if let LayerKind::MaskBuild { luminosity: true, backdrop, .. } = &kind {
+            pix.fill(tiny_skia::Color::from_rgba(backdrop[0], backdrop[1], backdrop[2], 1.0).unwrap_or(tiny_skia::Color::BLACK));
+        }
+        // The new layer's clip: parent clip cropped to the layer.
+        let parent = self.layers.last().unwrap();
+        let pc = parent.clips.last().unwrap().clone();
+        let mask = pc.mask.as_ref().map(|m| {
+            let mut d = vec![0u8; (rect.w * rect.h) as usize];
+            let pw = parent.pix.width() as i32;
+            for y in 0..rect.h {
+                let py = rect.y + y - parent.rect.y;
+                if py < 0 || py >= parent.pix.height() as i32 {
+                    continue;
+                }
+                for x in 0..rect.w {
+                    let px = rect.x + x - parent.rect.x;
+                    if px >= 0 && px < pw {
+                        d[(y * rect.w + x) as usize] = m.data()[(py * pw + px) as usize];
+                    }
+                }
+            }
+            Arc::new(Mask::from_vec(d, tiny_skia::IntSize::from_wh(rect.w as u32, rect.h as u32).unwrap()).unwrap())
+        });
+        let depth = parent.clips.len();
+        let id = self.new_id();
+        self.layers.push(Layer { pix, rect, kind, clips: vec![ClipState { rect: pc.rect.intersect(&rect), mask, id }], parent_clip_depth: depth });
+    }
+
+    /// End a group: composite it onto the layer below.
+    pub fn pop_group(&mut self) {
+        if self.layers.len() < 2 {
+            return;
+        }
+        let l = self.layers.pop().unwrap();
+        let LayerKind::Group { blend, alpha, smask, .. } = l.kind else { return };
+        let below = self.layers.last_mut().unwrap();
+        below.clips.truncate(l.parent_clip_depth.max(1));
+        let mask = self.draw_mask(smask.as_ref());
+        let below = self.layers.last_mut().unwrap();
+        let paint = PixmapPaint { opacity: alpha, blend_mode: blend, quality: tiny_skia::FilterQuality::Nearest };
+        below.pix.draw_pixmap(l.rect.x - below.rect.x, l.rect.y - below.rect.y, l.pix.as_ref(), &paint, Transform::identity(), mask.as_deref());
+    }
+
+    /// End a soft-mask build and return the mask.
+    pub fn pop_mask(&mut self) -> Option<SoftMask> {
+        if self.layers.len() < 2 {
+            return None;
+        }
+        let l = self.layers.pop().unwrap();
+        let LayerKind::MaskBuild { luminosity, backdrop, transfer } = l.kind else { return None };
+        let below = self.layers.last_mut().unwrap();
+        below.clips.truncate(l.parent_clip_depth.max(1));
+        let px = l.pix.data();
+        let mut data = Vec::with_capacity((l.rect.w * l.rect.h) as usize);
+        for p in px.chunks_exact(4) {
+            let v = if luminosity {
+                // Composite over the backdrop is already in the pixels (layer was filled).
+                let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
+                (0.3 * r + 0.59 * g + 0.11 * b + 0.5) as u8
+            } else {
+                p[3]
+            };
+            data.push(v);
+        }
+        let mut outside = if luminosity {
+            ((0.3 * backdrop[0] + 0.59 * backdrop[1] + 0.11 * backdrop[2]) * 255.0 + 0.5) as u8
+        } else {
+            0
+        };
+        if let Some(tr) = &transfer {
+            for v in data.iter_mut() {
+                *v = tr[*v as usize];
+            }
+            outside = tr[outside as usize];
+        }
+        self.next_id += 1;
+        Some(SoftMask { rect: l.rect, data, outside, id: self.next_id })
+    }
+
+    pub fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+}
+
+/// If `path` is a single axis-aligned rectangle, return it.
+pub fn path_as_rect(path: &Path) -> Option<crate::geom::Rect> {
+    use tiny_skia::PathSegment;
+    let mut pts: Vec<(f32, f32)> = Vec::with_capacity(5);
+    for seg in path.segments() {
+        match seg {
+            PathSegment::MoveTo(p) => {
+                if !pts.is_empty() {
+                    return None;
+                }
+                pts.push((p.x, p.y));
+            }
+            PathSegment::LineTo(p) => pts.push((p.x, p.y)),
+            PathSegment::Close => {}
+            _ => return None,
+        }
+    }
+    if pts.len() == 5 && pts[4] == pts[0] {
+        pts.pop();
+    }
+    if pts.len() != 4 {
+        return None;
+    }
+    let axis = |a: (f32, f32), b: (f32, f32)| a.0 == b.0 || a.1 == b.1;
+    if !(axis(pts[0], pts[1]) && axis(pts[1], pts[2]) && axis(pts[2], pts[3]) && axis(pts[3], pts[0])) {
+        return None;
+    }
+    let xs = pts.iter().map(|p| p.0 as f64);
+    let ys = pts.iter().map(|p| p.1 as f64);
+    let x0 = xs.clone().fold(f64::INFINITY, f64::min);
+    let x1 = xs.fold(f64::NEG_INFINITY, f64::max);
+    let y0 = ys.clone().fold(f64::INFINITY, f64::min);
+    let y1 = ys.fold(f64::NEG_INFINITY, f64::max);
+    Some(crate::geom::Rect::new(x0, y0, x1, y1))
+}

@@ -112,8 +112,8 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "cbc",
- "fax",
  "flate2",
+ "hayro-ccitt",
  "hayro-jbig2",
  "hayro-jpeg2000",
  "md-5",
@@ -124,6 +124,7 @@ dependencies = [
  "sha2",
  "tiny-skia",
  "ttf-parser",
+ "zune-core",
  "zune-jpeg",
 ]
 
@@ -195,12 +196,6 @@ name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
-
-[[package]]
-name = "fax"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70ed8646f3993cad0585c6669ffba6f7e5440a0bfb0a1f16600cae33ce7cf307"
 
 [[package]]
 name = "fdeflate"

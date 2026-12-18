@@ -1,0 +1,8 @@
+/home/joan/projects/chip8-book/src/chip8.pdf:1,5
+/home/joan/projects/gameboy/docs/GameBoyProgManVer1.1.pdf:1,30
+/home/joan/projects/gameboy/docs/GameBoy CPU Manual.pdf:1,10
+/home/joan/Applications/dlib/docs/docs/quadratic_image_models_IGARSS2013.pdf:1,2
+/home/joan/android-sdk/ndk/27.2.12479018/simpleperf/doc/introduction.pdf:1,5
+/home/joan/.local/share/Steam/steamapps/common/Worms Armageddon/WA_Manual.pdf:1,5
+/home/joan/.local/share/Steam/steamapps/common/AoE2DE/Docs/es/AoK Manual.pdf:1,7
+/home/joan/.local/share/Steam/steamapps/common/AoE2DE/Docs/es/TC Tech Tree.pdf:1
