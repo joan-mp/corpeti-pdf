@@ -64,6 +64,15 @@ struct Layer {
     clips: Vec<ClipState>,
     /// Clip-stack depth of the parent layer when this layer was pushed.
     parent_clip_depth: usize,
+    /// Knockout group: each element composites with the group's initial
+    /// backdrop (transparent) instead of the elements before it.
+    knockout: bool,
+}
+
+/// Pixels under an element about to be drawn into a knockout layer.
+struct KoSave {
+    r: IRect,
+    old: Vec<u8>,
 }
 
 pub struct Canvas {
@@ -81,7 +90,7 @@ impl Canvas {
         }
         let rect = IRect { x: 0, y: 0, w: w as i32, h: h as i32 };
         Some(Canvas {
-            layers: vec![Layer { pix, rect, kind: LayerKind::Page, clips: vec![ClipState { rect, mask: None, id: 0 }], parent_clip_depth: 0 }],
+            layers: vec![Layer { pix, rect, kind: LayerKind::Page, clips: vec![ClipState { rect, mask: None, id: 0 }], parent_clip_depth: 0, knockout: false }],
             next_id: 1,
             combo: None,
         })
@@ -256,6 +265,12 @@ impl Canvas {
     /// through a small coverage buffer over `rect` (device space). Honors the
     /// clip; the caller guarantees normal blending and no soft mask.
     pub fn blend_solid_coverage(&mut self, rect: IRect, cov: &[u8], rgb: [f32; 3], alpha: f32) {
+        let ko = self.ko_begin(rect);
+        self.blend_solid_coverage_raw(rect, cov, rgb, alpha);
+        self.ko_end(ko, alpha);
+    }
+
+    fn blend_solid_coverage_raw(&mut self, rect: IRect, cov: &[u8], rgb: [f32; 3], alpha: f32) {
         let li = self.layers.len() - 1;
         let clip = self.layers[li].clips.last().unwrap().clone();
         let l = &mut self.layers[li];
@@ -335,6 +350,12 @@ impl Canvas {
     /// Fill `rect` (device space) with `paint`, modulated by a coverage
     /// buffer of rect.w x rect.h (and the clip and soft mask).
     pub fn fill_coverage(&mut self, rect: IRect, cov: &[u8], paint: &Paint, smask: Option<&Arc<SoftMask>>) {
+        let ko = self.ko_begin(rect);
+        self.fill_coverage_raw(rect, cov, paint, smask);
+        self.ko_end(ko, paint_opacity(paint));
+    }
+
+    fn fill_coverage_raw(&mut self, rect: IRect, cov: &[u8], paint: &Paint, smask: Option<&Arc<SoftMask>>) {
         let r = rect.intersect(&self.clip_rect()).intersect(&self.top().rect);
         if r.is_empty() {
             return;
@@ -367,20 +388,29 @@ impl Canvas {
         if self.clip_is_empty() {
             return;
         }
+        let ko = if self.top().knockout { self.ko_begin(device_bounds(path, ts, 1.0)) } else { None };
         let mask = self.draw_mask(smask);
         let off = self.layer_offset();
         let l = self.layers.last_mut().unwrap();
         l.pix.fill_path(path, paint, rule, ts.post_concat(off), mask.as_deref());
+        self.ko_end(ko, paint_opacity(paint));
     }
 
     pub fn stroke_path(&mut self, path: &Path, paint: &Paint, stroke: &tiny_skia::Stroke, smask: Option<&Arc<SoftMask>>, ts: Transform) {
         if self.clip_is_empty() {
             return;
         }
+        let ko = if self.top().knockout {
+            let sc = (ts.sx.abs() + ts.kx.abs()).max(ts.sy.abs() + ts.ky.abs());
+            self.ko_begin(device_bounds(path, ts, stroke.width * sc * stroke.miter_limit.max(1.0) + 2.0))
+        } else {
+            None
+        };
         let mask = self.draw_mask(smask);
         let off = self.layer_offset();
         let l = self.layers.last_mut().unwrap();
         l.pix.stroke_path(path, paint, stroke, ts.post_concat(off), mask.as_deref());
+        self.ko_end(ko, paint_opacity(paint));
     }
 
     /// Composite a premultiplied RGBA buffer covering device rect `r`.
@@ -390,10 +420,12 @@ impl Canvas {
         }
         let Some(size) = tiny_skia::IntSize::from_wh(r.w as u32, r.h as u32) else { return };
         let Some(pm) = Pixmap::from_vec(data, size) else { return };
+        let ko = self.ko_begin(r);
         let mask = self.draw_mask(smask);
         let l = self.layers.last_mut().unwrap();
         let paint = PixmapPaint { opacity: alpha, blend_mode: blend, quality: tiny_skia::FilterQuality::Nearest };
         l.pix.draw_pixmap(r.x - l.rect.x, r.y - l.rect.y, pm.as_ref(), &paint, Transform::identity(), mask.as_deref());
+        self.ko_end(ko, alpha);
     }
 
     /// Begin a transparency group (or a soft-mask build) covering `bounds`.
@@ -427,7 +459,8 @@ impl Canvas {
         });
         let depth = parent.clips.len();
         let id = self.new_id();
-        self.layers.push(Layer { pix, rect, kind, clips: vec![ClipState { rect: pc.rect.intersect(&rect), mask, id }], parent_clip_depth: depth });
+        let knockout = matches!(kind, LayerKind::Group { knockout: true, .. });
+        self.layers.push(Layer { pix, rect, kind, clips: vec![ClipState { rect: pc.rect.intersect(&rect), mask, id }], parent_clip_depth: depth, knockout });
     }
 
     /// End a group: composite it onto the layer below.
@@ -439,10 +472,12 @@ impl Canvas {
         let LayerKind::Group { blend, alpha, smask, .. } = l.kind else { return };
         let below = self.layers.last_mut().unwrap();
         below.clips.truncate(l.parent_clip_depth.max(1));
+        let ko = self.ko_begin(l.rect);
         let mask = self.draw_mask(smask.as_ref());
         let below = self.layers.last_mut().unwrap();
         let paint = PixmapPaint { opacity: alpha, blend_mode: blend, quality: tiny_skia::FilterQuality::Nearest };
         below.pix.draw_pixmap(l.rect.x - below.rect.x, l.rect.y - below.rect.y, l.pix.as_ref(), &paint, Transform::identity(), mask.as_deref());
+        self.ko_end(ko, alpha);
     }
 
     /// End a soft-mask build and return the mask.
@@ -481,9 +516,99 @@ impl Canvas {
         Some(SoftMask { rect: l.rect, data, outside, id: self.next_id })
     }
 
+    /// Make the current layer a knockout group (for a group rendered on a
+    /// canvas of its own).
+    pub fn set_knockout(&mut self, on: bool) {
+        self.layers.last_mut().unwrap().knockout = on;
+    }
+
+    /// Before drawing an element bounded by `region` into a knockout layer:
+    /// save the pixels it may touch and reset them to the initial backdrop.
+    fn ko_begin(&mut self, region: IRect) -> Option<KoSave> {
+        let clip = self.clip_rect();
+        let l = self.layers.last_mut().unwrap();
+        if !l.knockout {
+            return None;
+        }
+        let r = region.intersect(&clip).intersect(&l.rect);
+        let lw = l.pix.width() as usize;
+        let mut old = Vec::with_capacity((r.w.max(0) * r.h.max(0) * 4) as usize);
+        if !r.is_empty() {
+            let px = l.pix.data_mut();
+            for y in r.y..r.y + r.h {
+                let a = (((y - l.rect.y) as usize) * lw + (r.x - l.rect.x) as usize) * 4;
+                let row = &mut px[a..a + r.w as usize * 4];
+                old.extend_from_slice(row);
+                row.fill(0);
+            }
+        }
+        Some(KoSave { r, old })
+    }
+
+    /// After the element is drawn: where it has shape, it replaces what was
+    /// there. Shape is recovered from alpha over the element's constant
+    /// opacity; at anti-aliased edges the two blend in proportion.
+    fn ko_end(&mut self, save: Option<KoSave>, opacity: f32) {
+        let Some(KoSave { r, old }) = save else { return };
+        if r.is_empty() {
+            return;
+        }
+        let l = self.layers.last_mut().unwrap();
+        let lw = l.pix.width() as usize;
+        let px = l.pix.data_mut();
+        let op = opacity.clamp(0.0, 1.0);
+        let inv_op = if op > 0.0 { 1.0 / op } else { 0.0 };
+        let mut k = 0;
+        for y in r.y..r.y + r.h {
+            let a = (((y - l.rect.y) as usize) * lw + (r.x - l.rect.x) as usize) * 4;
+            for (d, o) in px[a..a + r.w as usize * 4].chunks_exact_mut(4).zip(old[k..k + r.w as usize * 4].chunks_exact(4)) {
+                let f = if op >= 1.0 { d[3] as u32 } else { ((d[3] as f32 * inv_op + 0.5) as u32).min(255) };
+                if f >= 255 {
+                    continue;
+                }
+                for c in 0..4 {
+                    // d = o + (d - o) * f  (premultiplied lerp)
+                    let v = o[c] as i32 + ((d[c] as i32 - o[c] as i32) * f as i32 + 127) / 255;
+                    d[c] = v.clamp(0, 255) as u8;
+                }
+            }
+            k += r.w as usize * 4;
+        }
+    }
+
     pub fn layer_count(&self) -> usize {
         self.layers.len()
     }
+}
+
+/// Constant opacity of a paint (solid colours; 1 for shaders).
+fn paint_opacity(paint: &Paint) -> f32 {
+    match &paint.shader {
+        tiny_skia::Shader::SolidColor(c) => c.alpha(),
+        _ => 1.0,
+    }
+}
+
+/// Device-space bounds of `path` under `ts`, grown by `pad` pixels.
+fn device_bounds(path: &Path, ts: Transform, pad: f32) -> IRect {
+    let b = path.bounds();
+    let pts = [(b.left(), b.top()), (b.right(), b.top()), (b.left(), b.bottom()), (b.right(), b.bottom())];
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for (x, y) in pts {
+        let px = ts.sx * x + ts.kx * y + ts.tx;
+        let py = ts.ky * x + ts.sy * y + ts.ty;
+        x0 = x0.min(px);
+        y0 = y0.min(py);
+        x1 = x1.max(px);
+        y1 = y1.max(py);
+    }
+    let (x0, y0) = ((x0 - pad).floor(), (y0 - pad).floor());
+    let (x1, y1) = ((x1 + pad).ceil(), (y1 + pad).ceil());
+    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+        return IRect { x: i32::MIN / 4, y: i32::MIN / 4, w: i32::MAX / 2, h: i32::MAX / 2 };
+    }
+    let c = |v: f32| v.clamp(i32::MIN as f32 / 4.0, i32::MAX as f32 / 4.0) as i32;
+    IRect { x: c(x0), y: c(y0), w: c(x1) - c(x0), h: c(y1) - c(y0) }
 }
 
 /// If `path` is a single axis-aligned rectangle, return it.

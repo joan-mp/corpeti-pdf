@@ -585,7 +585,8 @@ def jbig2_generic(bits):
         return struct.pack(">IBBBI", num, typ, 0, 1, len(payload)) + payload
     pageinfo = struct.pack(">IIIIBH", w, h, 0, 0, 0, 0)
     region = struct.pack(">IIIIB", w, h, 0, 0, 0) + bytes([0]) + struct.pack(">bbbbbbbb", 3, -1, -3, -1, 2, -2, -2, -2) + data
-    return seg(0, 48, pageinfo) + seg(1, 38, region) + seg(2, 49, b"")
+    # PDF 32000 7.4.7: embedded streams carry no end-of-page or end-of-file segments.
+    return seg(0, 48, pageinfo) + seg(1, 38, region)
 
 
 def gen_images(out, rng, scale):

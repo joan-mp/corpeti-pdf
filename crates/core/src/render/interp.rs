@@ -1014,11 +1014,12 @@ impl<'a> Interp<'a> {
         let saved_base = self.base_ctm;
         self.base_ctm = ctm;
         let mut pushed_group = false;
-        if is_group && (self.gs.blend != BlendMode::SourceOver || self.gs.fill_alpha < 1.0 || self.gs.smask.is_some()) {
+        let knockout = is_group && group_knockout(self.doc, group.as_ref());
+        if is_group && (knockout || self.gs.blend != BlendMode::SourceOver || self.gs.fill_alpha < 1.0 || self.gs.smask.is_some()) {
             let b = bbox.map(|bb| ctm.transform_rect(&bb)).unwrap_or(self.device_rect);
             self.canvas.push_layer(
                 IRect::from_rect(&b),
-                LayerKind::Group { blend: self.gs.blend, alpha: self.gs.fill_alpha, smask: self.gs.smask.clone(), knockout: false },
+                LayerKind::Group { blend: self.gs.blend, alpha: self.gs.fill_alpha, smask: self.gs.smask.clone(), knockout },
             );
             pushed_group = true;
             // Inside the group, the group's own alpha/blend/mask are already applied at composite time.
@@ -1114,6 +1115,8 @@ impl<'a> Interp<'a> {
     #[allow(clippy::too_many_arguments)]
     fn render_impostor(&mut self, s: &Arc<Stream>, fid: ObjRef, bb: Rect, r: f64, iw: u32, ih: u32, resources: Option<Arc<Dict>>) -> Option<Pixmap> {
         let mut canvas = Canvas::new(iw, ih, None)?;
+        let group = s.dict.get("Group").map(|g| self.doc.resolve(g));
+        canvas.set_knockout(group_knockout(self.doc, group.as_ref()));
         // Form space -> image pixels (y down).
         let m = Matrix::new(r, 0.0, 0.0, -r, -bb.x0 * r, bb.y1 * r);
         {
@@ -1617,4 +1620,9 @@ fn path_length(p: &UPath) -> f64 {
         }
     }
     len
+}
+
+/// Whether a transparency group dictionary asks for knockout (/K true).
+fn group_knockout(doc: &Document, group: Option<&Object>) -> bool {
+    group.and_then(|g| g.as_dict()).and_then(|g| g.get("K")).map(|o| doc.resolve(o).as_bool().unwrap_or(false)).unwrap_or(false)
 }
