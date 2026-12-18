@@ -252,6 +252,85 @@ impl Canvas {
         Transform::from_translate(-r.x as f32, -r.y as f32)
     }
 
+    /// Source-over blend of a solid color (straight RGB 0..1, alpha 0..1)
+    /// through a small coverage buffer over `rect` (device space). Honors the
+    /// clip; the caller guarantees normal blending and no soft mask.
+    pub fn blend_solid_coverage(&mut self, rect: IRect, cov: &[u8], rgb: [f32; 3], alpha: f32) {
+        let li = self.layers.len() - 1;
+        let clip = self.layers[li].clips.last().unwrap().clone();
+        let l = &mut self.layers[li];
+        let r = rect.intersect(&clip.rect).intersect(&l.rect);
+        if r.is_empty() {
+            return;
+        }
+        let a = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let c = [
+            (rgb[0].clamp(0.0, 1.0) * a as f32 + 0.5) as u32,
+            (rgb[1].clamp(0.0, 1.0) * a as f32 + 0.5) as u32,
+            (rgb[2].clamp(0.0, 1.0) * a as f32 + 0.5) as u32,
+            a,
+        ];
+        let lw = l.pix.width() as i32;
+        let cm = clip.mask.as_deref().map(|m| m.data());
+        let px = l.pix.data_mut();
+        for y in r.y..r.y + r.h {
+            let crow = ((y - rect.y) * rect.w) as usize;
+            let lrow = ((y - l.rect.y) * lw) as usize;
+            for x in r.x..r.x + r.w {
+                let mut k = cov[crow + (x - rect.x) as usize] as u32;
+                if k == 0 {
+                    continue;
+                }
+                let li = lrow + (x - l.rect.x) as usize;
+                if let Some(m) = cm {
+                    k = (k * m[li] as u32 + 127) / 255;
+                    if k == 0 {
+                        continue;
+                    }
+                }
+                let d = &mut px[li * 4..li * 4 + 4];
+                // src' = c * k; out = src' + dst * (1 - src'.a)
+                let sa = (c[3] * k + 127) / 255;
+                let inv = 255 - sa;
+                for ch in 0..4 {
+                    let sv = (c[ch] * k + 127) / 255;
+                    d[ch] = (sv + (d[ch] as u32 * inv + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+    }
+
+    /// Fill `rect` (device space) with `paint`, modulated by a coverage
+    /// buffer of rect.w x rect.h (and the clip and soft mask).
+    pub fn fill_coverage(&mut self, rect: IRect, cov: &[u8], paint: &Paint, smask: Option<&Arc<SoftMask>>) {
+        let r = rect.intersect(&self.clip_rect()).intersect(&self.top().rect);
+        if r.is_empty() {
+            return;
+        }
+        let base = self.draw_mask(smask);
+        let l = self.layers.last_mut().unwrap();
+        let (lw, lh) = (l.pix.width() as i32, l.pix.height() as i32);
+        let mut data = vec![0u8; (lw * lh) as usize];
+        for y in r.y..r.y + r.h {
+            let src = ((y - rect.y) * rect.w + (r.x - rect.x)) as usize;
+            let dst = ((y - l.rect.y) * lw + (r.x - l.rect.x)) as usize;
+            let n = r.w as usize;
+            match &base {
+                Some(b) => {
+                    let bm = &b.data()[dst..dst + n];
+                    for ((d, &c), &m) in data[dst..dst + n].iter_mut().zip(&cov[src..src + n]).zip(bm) {
+                        *d = ((c as u32 * m as u32 + 127) / 255) as u8;
+                    }
+                }
+                None => data[dst..dst + n].copy_from_slice(&cov[src..src + n]),
+            }
+        }
+        let mask = Mask::from_vec(data, tiny_skia::IntSize::from_wh(lw as u32, lh as u32).unwrap()).unwrap();
+        if let Some(rr) = tiny_skia::Rect::from_xywh((r.x - l.rect.x) as f32, (r.y - l.rect.y) as f32, r.w as f32, r.h as f32) {
+            l.pix.fill_rect(rr, paint, Transform::identity(), Some(&mask));
+        }
+    }
+
     pub fn fill_path(&mut self, path: &Path, rule: FillRule, paint: &Paint, smask: Option<&Arc<SoftMask>>, ts: Transform) {
         if self.clip_is_empty() {
             return;

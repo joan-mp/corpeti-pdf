@@ -4,7 +4,7 @@ use super::canvas::{Canvas, IRect, LayerKind, SoftMask};
 use super::path::{Seg, UPath};
 use super::ResourceCache;
 use crate::color::ColorSpace;
-use crate::content::ContentLexer;
+use crate::content::{ContentLexer, OpStream};
 use crate::document::Document;
 use crate::font::{Font, Kind as FontKind};
 use crate::function::Function;
@@ -207,8 +207,22 @@ impl<'a> Interp<'a> {
             use std::io::Read;
             Box::new(acc.chain(r))
         });
-        let mut lex = ContentLexer::new(chained);
-        self.run(&mut lex);
+        let lex = ContentLexer::new(chained);
+        // Large pages: decode and lex on another core while we interpret.
+        let big: usize = streams.iter().map(|s| s.dict.get("Length").and_then(|o| self.doc.resolve(o).as_f64()).unwrap_or(0.0) as usize).sum();
+        if big >= 256 * 1024 {
+            let (tx, rx) = std::sync::mpsc::sync_channel(4);
+            std::thread::scope(|sc| {
+                sc.spawn(move || crate::content::produce(lex, tx));
+                let mut piped = crate::content::PipedOps::new(rx);
+                self.run(&mut piped);
+                // Dropping the receiver stops the producer early on cancel.
+                drop(piped);
+            });
+        } else {
+            let mut lex = lex;
+            self.run(&mut lex);
+        }
     }
 
     fn lookup(&self, cat: &str, name: &[u8]) -> Option<Object> {
@@ -231,12 +245,14 @@ impl<'a> Interp<'a> {
         self.cancelled
     }
 
-    fn run(&mut self, lex: &mut ContentLexer) {
+    fn run<L: OpStream>(&mut self, lex: &mut L) {
         let mut args: Vec<Object> = Vec::with_capacity(16);
         let mut opb = [0u8; 16];
         let base_stack = self.stack.len();
         let base_clip = self.canvas.clip_depth();
-        while let Some(n) = lex.next(&mut args, &mut opb) {
+        let mut prof: Option<std::collections::HashMap<Vec<u8>, (u64, f64)>> =
+            if self.depth == 0 && std::env::var_os("CORPETI_OPPROF").is_some() { Some(Default::default()) } else { None };
+        while let Some(n) = lex.next_op(&mut args, &mut opb) {
             self.ops += 1;
             if self.check_cancel() {
                 break;
@@ -248,7 +264,22 @@ impl<'a> Interp<'a> {
                 }
                 continue;
             }
-            self.exec(op, &args);
+            if prof.is_some() {
+                let t = std::time::Instant::now();
+                self.exec(op, &args);
+                let e = prof.as_mut().unwrap().entry(op.to_vec()).or_insert((0u64, 0f64));
+                e.0 += 1;
+                e.1 += t.elapsed().as_secs_f64();
+            } else {
+                self.exec(op, &args);
+            }
+        }
+        if let Some(p) = prof {
+            let mut v: Vec<_> = p.into_iter().collect();
+            v.sort_by(|a, b| b.1 .1.partial_cmp(&a.1 .1).unwrap());
+            for (k, (n, t)) in v.iter().take(15) {
+                eprintln!("[op] {:>6} {:>10} {:>9.3} ms", String::from_utf8_lossy(k), n, t * 1e3);
+            }
         }
         // Unbalanced q: restore.
         while self.stack.len() > base_stack {
@@ -590,6 +621,39 @@ impl<'a> Interp<'a> {
         if !bounds.intersects(&cr) && !(bounds.width() == 0.0 || bounds.height() == 0.0) {
             return;
         }
+        // Tiny solid fills: exact-area coverage in a small buffer, blended
+        // directly (avoids the general rasterizer's per-call setup).
+        if self.gs.fill.pattern.is_none()
+            && self.gs.blend == BlendMode::SourceOver
+            && self.gs.smask.is_none()
+            && bounds.width() <= 24.0
+            && bounds.height() <= 24.0
+            && path.segs.len() <= 64
+            && super::raster::is_single_convex(path)
+        {
+            let area = IRect::from_rect(&bounds).intersect(&clip);
+            if area.is_empty() {
+                return;
+            }
+            let (cov, _) = super::raster::coverage(path, &self.gs.ctm, area, rule == FillRule::EvenOdd, Some(super::raster::Mode::Area));
+            self.canvas.blend_solid_coverage(area, &cov, self.gs.fill.rgb, self.gs.fill_alpha);
+            return;
+        }
+        // Very large paths: area-accumulation rasterizer (parallel, no edge
+        // sorting, density mode for sub-pixel overlapping geometry).
+        if path.segs.len() > 20_000 && self.gs.fill.pattern.is_none() {
+            let area = IRect::from_rect(&bounds).intersect(&clip);
+            if area.is_empty() {
+                return;
+            }
+            let t0 = std::time::Instant::now();
+            let (cov, mode) = super::raster::coverage(path, &self.gs.ctm, area, rule == FillRule::EvenOdd, None);
+            crate::trace(if mode == super::raster::Mode::Density { "accumulation raster (density)" } else { "accumulation raster" }, t0);
+            let paint = self.solid_paint(self.gs.fill.rgb, self.gs.fill_alpha);
+            let sm = self.gs.smask.clone();
+            self.canvas.fill_coverage(area, &cov, &paint, sm.as_ref());
+            return;
+        }
         let Some(dp) = path.to_device(&self.gs.ctm, &self.device_rect) else { return };
         if self.gs.fill.pattern.is_some() {
             self.fill_with_pattern(&dp, rule, false);
@@ -650,6 +714,25 @@ impl<'a> Interp<'a> {
         let sm = self.gs.smask.clone();
         const LIM: f64 = 3.0e4;
         let huge = b.x0 < -LIM || b.y0 < -LIM || b.x1 > LIM || b.y1 > LIM || dev_w > 1.0e4;
+        // Huge thin paths: quads into the accumulation rasterizer.
+        if path.segs.len() > 20_000 && lw * scale <= 2.0 && dash.is_none() {
+            let area = IRect::from_rect(&b).intersect(&clip);
+            if area.is_empty() {
+                return;
+            }
+            let t0 = std::time::Instant::now();
+            let square = self.gs.cap != tiny_skia::LineCap::Butt || self.gs.join != tiny_skia::LineJoin::Bevel;
+            let wpx = (lw * scale).max(0.0);
+            let cov = if wpx < 1.0 {
+                super::raster::thin_stroke_coverage(path, &ctm, area, wpx.max(1e-6))
+            } else {
+                super::raster::stroke_coverage(path, &ctm, area, wpx, square)
+            };
+            crate::trace("accumulation stroke", t0);
+            let paint = self.solid_paint(self.gs.stroke.rgb, self.gs.stroke_alpha);
+            self.canvas.fill_coverage(area, &cov, &paint, sm.as_ref());
+            return;
+        }
         if (conformal || lw * scale < 1.0) && !huge {
             let Some(dp) = path.to_device(&ctm, &self.device_rect) else { return };
             let mut st = tiny_skia::Stroke { width: dev_w as f32, miter_limit: self.gs.miter as f32, line_cap: self.gs.cap, line_join: self.gs.join, dash: None };
@@ -726,6 +809,48 @@ impl<'a> Interp<'a> {
         }
     }
 
+    fn draw_cached_glyph(&mut self, font: &Arc<Font>, g: u32, gm: &Matrix) -> bool {
+        // Quantize the linear part (1/256 relative to the em scale keeps the
+        // error below a 1/4 px at 256 px em sizes).
+        let q = |v: f64| (v * 65536.0).round();
+        let qm = [q(gm.a), q(gm.b), q(gm.c), q(gm.d)];
+        if qm.iter().any(|v| !v.is_finite() || v.abs() > 2.0e9) {
+            return false;
+        }
+        let (ox, oy) = (gm.e, gm.f);
+        let (fx, fy) = (ox.floor(), oy.floor());
+        let phase = ((((ox - fx) * 4.0) as u8).min(3), (((oy - fy) * 4.0) as u8).min(3));
+        let key = super::GlyphKey { font: font.uid, glyph: g, m: qm.map(|v| v as i32), phase };
+        let hit = self.cache.glyphs.lock().get(&key);
+        let mask = match hit {
+            Some(m) => m,
+            None => {
+                let Some(outline) = font.outline(g) else { return true };
+                let lin = Matrix::new(gm.a, gm.b, gm.c, gm.d, (phase.0 as f64 + 0.5) / 4.0, (phase.1 as f64 + 0.5) / 4.0);
+                let up = UPath::from_skia(&outline);
+                let b = up.device_bounds(&lin);
+                if !(b.x0.is_finite() && b.y0.is_finite() && b.x1.is_finite() && b.y1.is_finite()) {
+                    return true;
+                }
+                let r = IRect::from_rect(&b);
+                let m = if r.is_empty() {
+                    super::GlyphMask { dx: 0, dy: 0, w: 0, h: 0, cov: Vec::new() }
+                } else {
+                    let (cov, _) = super::raster::coverage(&up, &lin, r, false, Some(super::raster::Mode::Area));
+                    super::GlyphMask { dx: r.x, dy: r.y, w: r.w, h: r.h, cov }
+                };
+                let m = Arc::new(m);
+                self.cache.glyphs.lock().put(key, m.clone());
+                m
+            }
+        };
+        if mask.w > 0 {
+            let r = IRect { x: fx as i32 + mask.dx, y: fy as i32 + mask.dy, w: mask.w, h: mask.h };
+            self.canvas.blend_solid_coverage(r, &mask.cov, self.gs.fill.rgb, self.gs.fill_alpha);
+        }
+        true
+    }
+
     fn draw_glyph(&mut self, font: &Arc<Font>, glyph: u32, code: u32, trm: &Matrix, mode: u8) {
         if font.kind == FontKind::Type3 {
             self.draw_type3_glyph(font, code, trm);
@@ -745,6 +870,14 @@ impl<'a> Interp<'a> {
             return;
         }
         let g = if font.uses_code_as_glyph() { code } else { glyph };
+        // Common case: plain filled text, solid color, normal blending, a
+        // moderate size: cached coverage masks.
+        static NO_GC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if mode == 0 && em < 256.0 && !*NO_GC.get_or_init(|| std::env::var_os("CORPETI_NO_GLYPHCACHE").is_some()) && self.gs.fill.pattern.is_none() && self.gs.blend == BlendMode::SourceOver && self.gs.smask.is_none() {
+            if self.draw_cached_glyph(font, g, &gm) {
+                return;
+            }
+        }
         let Some(outline) = font.outline(g) else { return };
         let ts = ts_of(&gm);
         let fill = matches!(mode, 0 | 2 | 4 | 6);
@@ -858,6 +991,16 @@ impl<'a> Interp<'a> {
             _ => None,
         });
 
+        // Isolated groups do not depend on their backdrop: render once per
+        // resolution bucket and composite the cached image ("impostor").
+        let isolated = is_group
+            && group.as_ref().and_then(|g| g.as_dict()).and_then(|g| g.get("I")).and_then(|o| self.doc.resolve(o).as_bool()).unwrap_or(false);
+        if let (true, Some(bb), Some(fid)) = (isolated, bbox, id) {
+            if self.gs.fill.pattern.is_none() && self.gs.stroke.pattern.is_none() && self.draw_impostor(s, fid, bb, &ctm, resources.clone()) {
+                return;
+            }
+        }
+
         self.stack.push((self.gs.clone(), self.canvas.clip_depth()));
         self.canvas.save();
         self.gs.ctm = ctm;
@@ -910,6 +1053,99 @@ impl<'a> Interp<'a> {
             self.canvas.restore_to(d);
         }
         self.canvas.restore();
+    }
+
+    /// Draw an isolated group form through the impostor cache. Returns false
+    /// when the form is not suitable (too large on screen, degenerate).
+    fn draw_impostor(&mut self, s: &Arc<Stream>, fid: ObjRef, bb: Rect, ctm: &Matrix, resources: Option<Arc<Dict>>) -> bool {
+        let scale = ctm.max_scale();
+        if !(scale.is_finite() && scale > 0.0) || bb.width() <= 0.0 || bb.height() <= 0.0 {
+            return false;
+        }
+        // Only when the whole form is comparable to the page (zoomed-in forms
+        // are cheaper to draw clipped).
+        let dev = ctm.transform_rect(&bb);
+        let pr = self.canvas.page_rect();
+        if dev.width() * dev.height() > 4.0 * (pr.w as f64 * pr.h as f64).max(1.0) {
+            return false;
+        }
+        // Resolution bucket: powers of sqrt(2) at or above the device scale.
+        let r = 2f64.powf(((scale.log2() * 2.0).ceil() / 2.0).max(-60.0));
+        let iw = (bb.width() * r).ceil().max(1.0);
+        let ih = (bb.height() * r).ceil().max(1.0);
+        if iw * ih > (8192.0 * 8192.0) || iw > 16384.0 || ih > 16384.0 {
+            return false;
+        }
+        let rgb_bits = |c: [f32; 3]| (c[0].to_bits() as u64) << 32 ^ (c[1].to_bits() as u64) << 16 ^ c[2].to_bits() as u64;
+        let key = super::ImpostorKey {
+            form: fid,
+            res: r.to_bits(),
+            fill: rgb_bits(self.gs.fill.rgb),
+            stroke: rgb_bits(self.gs.stroke.rgb),
+            lw: self.gs.line_width.to_bits(),
+        };
+        let cached = self.cache.impostors.lock().get(&key);
+        let img = match cached {
+            Some(i) => i,
+            None => {
+                let Some(pm) = self.render_impostor(s, fid, bb, r, iw as u32, ih as u32, resources) else { return false };
+                let pm = Arc::new(pm);
+                self.cache.impostors.lock().put(key, pm.clone());
+                pm
+            }
+        };
+        if self.cancelled {
+            return true;
+        }
+        // Image pixels -> form space -> device.
+        let img_to_dev = Matrix::new(1.0 / r, 0.0, 0.0, -1.0 / r, bb.x0, bb.y1).then(ctm);
+        let mut paint = Paint::default();
+        paint.shader = tiny_skia::Pattern::new(img.as_ref().as_ref(), tiny_skia::SpreadMode::Pad, tiny_skia::FilterQuality::Bilinear, self.gs.fill_alpha, ts_of(&img_to_dev));
+        paint.anti_alias = true;
+        paint.blend_mode = self.gs.blend;
+        let mut p = UPath::default();
+        p.rect(bb.x0, bb.y0, bb.width(), bb.height());
+        let Some(dp) = p.to_device(ctm, &self.device_rect) else { return true };
+        let sm = self.gs.smask.clone();
+        self.canvas.fill_path(&dp, FillRule::Winding, &paint, sm.as_ref(), Transform::identity());
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_impostor(&mut self, s: &Arc<Stream>, fid: ObjRef, bb: Rect, r: f64, iw: u32, ih: u32, resources: Option<Arc<Dict>>) -> Option<Pixmap> {
+        let mut canvas = Canvas::new(iw, ih, None)?;
+        // Form space -> image pixels (y down).
+        let m = Matrix::new(r, 0.0, 0.0, -r, -bb.x0 * r, bb.y1 * r);
+        {
+            let cancel = self.cancel;
+            let mut sub = Interp::new(self.doc, self.cache, &mut canvas, m, cancel);
+            sub.depth = self.depth + 1;
+            sub.forms = self.forms.clone();
+            sub.forms.push(fid);
+            // Inherit the graphics state except what group compositing applies.
+            let mut g = self.gs.clone();
+            g.ctm = m;
+            g.blend = BlendMode::SourceOver;
+            g.fill_alpha = 1.0;
+            g.stroke_alpha = 1.0;
+            g.smask = None;
+            sub.gs = g;
+            match resources {
+                Some(r) => sub.res.push(r),
+                None => {
+                    if let Some(r) = self.res.last() {
+                        sub.res.push(r.clone());
+                    }
+                }
+            }
+            let (reader, _) = self.doc.stream_reader(s);
+            let mut lex = ContentLexer::new(reader);
+            sub.run(&mut lex);
+            if sub.cancelled {
+                self.cancelled = true;
+            }
+        }
+        Some(canvas.into_pixmap())
     }
 
     fn image_target(&self) -> (u32, u32) {
@@ -1093,9 +1329,6 @@ impl<'a> Interp<'a> {
         let cw = (vx * vx + vy * vy).sqrt();
         let ch = (ux * ux + uy * uy).sqrt();
         let mut out = vec![0u8; (area.w as usize) * (area.h as usize) * 4];
-        if std::env::var_os("CORPETI_DEBUG_PAT").is_some() {
-            eprintln!("[pat] depth {} cell {:.3e}x{:.3e} area {:?} m {:?}", self.depth, cw, ch, area, m);
-        }
         if cw < 1.5 || ch < 1.5 {
             // Sub-pixel cells: the pattern is seen as its average color.
             let avg = self.pattern_average(&s, pid, paint_type)?;
@@ -1114,11 +1347,7 @@ impl<'a> Interp<'a> {
             if c.len() <= 16 || (cw * ch) as f64 >= (area.w as f64 * area.h as f64) / 4.0 {
                 let mut canvas = Canvas::new(area.w as u32, area.h as u32, None)?;
                 self.paint_pattern_copies(&s, paint_type, &mut canvas, &local, bbox, xstep, ystep, c);
-                let data = canvas.into_pixmap().take();
-                if std::env::var_os("CORPETI_DEBUG_PAT").is_some() {
-                    eprintln!("[pat] depth {} direct {} copies -> {} opaque px", self.depth, c.len(), data.chunks(4).filter(|p| p[3] > 0).count());
-                }
-                return Some(data);
+                return Some(canvas.into_pixmap().take());
             }
         }
         // Many cells: render one cell (XStep x YStep in pattern space) into a tile, repeat it.

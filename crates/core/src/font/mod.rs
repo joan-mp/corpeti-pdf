@@ -44,6 +44,8 @@ pub struct Type3 {
 pub type GlyphId = u32;
 
 pub struct Font {
+    /// Process-unique id (cache keys).
+    pub uid: u64,
     pub name: String,
     pub kind: Kind,
     program: Program,
@@ -135,7 +137,9 @@ impl Font {
     }
 
     fn blank(name: String, kind: Kind) -> Font {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Font {
+            uid: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             name,
             kind,
             program: Program::None,

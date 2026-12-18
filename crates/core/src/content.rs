@@ -270,3 +270,92 @@ fn inline_len(d: &Dict) -> Option<usize> {
     };
     Some((w * n * bpc).div_ceil(8) * h)
 }
+
+/// A source of content-stream operations.
+pub trait OpStream {
+    fn next_op(&mut self, args: &mut Vec<Object>, op: &mut [u8; 16]) -> Option<usize>;
+    /// Called right after a `BI` operator.
+    fn inline_image(&mut self) -> Option<InlineImage>;
+}
+
+impl OpStream for ContentLexer<'_> {
+    fn next_op(&mut self, args: &mut Vec<Object>, op: &mut [u8; 16]) -> Option<usize> {
+        self.next(args, op)
+    }
+    fn inline_image(&mut self) -> Option<InlineImage> {
+        ContentLexer::inline_image(self)
+    }
+}
+
+/// A batch of lexed operations, produced on another thread.
+pub struct OpBatch {
+    ops: Vec<(u8, [u8; 16], u32)>,
+    args: Vec<Object>,
+    images: std::collections::VecDeque<Option<InlineImage>>,
+}
+
+const BATCH_OPS: usize = 8192;
+
+/// Lex `lex` to completion on the current thread, sending batches. Stops
+/// early when the receiver hangs up.
+pub fn produce(mut lex: ContentLexer<'_>, tx: std::sync::mpsc::SyncSender<OpBatch>) {
+    let mut args = Vec::with_capacity(16);
+    let mut opb = [0u8; 16];
+    loop {
+        let mut b = OpBatch { ops: Vec::with_capacity(BATCH_OPS), args: Vec::with_capacity(BATCH_OPS * 2), images: Default::default() };
+        let mut done = false;
+        while b.ops.len() < BATCH_OPS {
+            let Some(n) = lex.next(&mut args, &mut opb) else {
+                done = true;
+                break;
+            };
+            b.ops.push((n as u8, opb, args.len() as u32));
+            b.args.append(&mut args);
+            if &opb[..n] == b"BI" {
+                b.images.push_back(lex.inline_image());
+            }
+        }
+        if (!b.ops.is_empty() && tx.send(b).is_err()) || done {
+            return;
+        }
+    }
+}
+
+/// Consumer side of [`produce`].
+pub struct PipedOps {
+    rx: std::sync::mpsc::Receiver<OpBatch>,
+    cur: Option<OpBatch>,
+    i: usize,
+    a: usize,
+}
+
+impl PipedOps {
+    pub fn new(rx: std::sync::mpsc::Receiver<OpBatch>) -> Self {
+        PipedOps { rx, cur: None, i: 0, a: 0 }
+    }
+}
+
+impl OpStream for PipedOps {
+    fn next_op(&mut self, args: &mut Vec<Object>, op: &mut [u8; 16]) -> Option<usize> {
+        args.clear();
+        loop {
+            if let Some(b) = &mut self.cur {
+                if self.i < b.ops.len() {
+                    let (n, o, na) = b.ops[self.i];
+                    self.i += 1;
+                    *op = o;
+                    let na = na as usize;
+                    args.extend(b.args[self.a..self.a + na].iter_mut().map(std::mem::take));
+                    self.a += na;
+                    return Some(n as usize);
+                }
+            }
+            self.cur = Some(self.rx.recv().ok()?);
+            self.i = 0;
+            self.a = 0;
+        }
+    }
+    fn inline_image(&mut self) -> Option<InlineImage> {
+        self.cur.as_mut()?.images.pop_front().flatten()
+    }
+}

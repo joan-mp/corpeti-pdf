@@ -3,6 +3,7 @@
 pub mod canvas;
 mod interp;
 pub mod path;
+pub mod raster;
 
 use crate::document::Document;
 use crate::font::Font;
@@ -20,6 +21,91 @@ use std::sync::Arc;
 pub struct ResourceCache {
     pub(crate) fonts: Mutex<HashMap<ObjRef, Option<Arc<Font>>>>,
     pub(crate) images: Mutex<ImageCache>,
+    pub(crate) impostors: Mutex<ImpostorCache>,
+    pub(crate) glyphs: Mutex<GlyphCache>,
+}
+
+/// Rasterized glyph coverage, keyed by font, glyph, quantized device matrix
+/// (2x2 part) and quarter-pixel subpixel phase.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct GlyphKey {
+    pub font: u64,
+    pub glyph: u32,
+    pub m: [i32; 4],
+    pub phase: (u8, u8),
+}
+
+pub(crate) struct GlyphMask {
+    /// Offset of the mask's top-left from the glyph origin's integer pixel.
+    pub dx: i32,
+    pub dy: i32,
+    pub w: i32,
+    pub h: i32,
+    pub cov: Vec<u8>,
+}
+
+#[derive(Default)]
+pub(crate) struct GlyphCache {
+    map: HashMap<GlyphKey, Arc<GlyphMask>>,
+    bytes: usize,
+}
+
+const GLYPH_BUDGET: usize = 64 << 20;
+
+impl GlyphCache {
+    pub(crate) fn get(&self, k: &GlyphKey) -> Option<Arc<GlyphMask>> {
+        self.map.get(k).cloned()
+    }
+    pub(crate) fn put(&mut self, k: GlyphKey, v: Arc<GlyphMask>) {
+        self.bytes += v.cov.len() + 64;
+        if self.bytes > GLYPH_BUDGET {
+            self.map.clear();
+            self.bytes = v.cov.len() + 64;
+        }
+        self.map.insert(k, v);
+    }
+}
+
+/// Rendered isolated groups, keyed by form, resolution and inherited state.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ImpostorKey {
+    pub form: ObjRef,
+    pub res: u64,
+    pub fill: u64,
+    pub stroke: u64,
+    pub lw: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct ImpostorCache {
+    map: HashMap<ImpostorKey, (Arc<tiny_skia::Pixmap>, u64)>,
+    bytes: usize,
+    tick: u64,
+}
+
+const IMPOSTOR_BUDGET: usize = 256 << 20;
+
+impl ImpostorCache {
+    pub(crate) fn get(&mut self, k: &ImpostorKey) -> Option<Arc<tiny_skia::Pixmap>> {
+        self.tick += 1;
+        let t = self.tick;
+        self.map.get_mut(k).map(|e| {
+            e.1 = t;
+            e.0.clone()
+        })
+    }
+    pub(crate) fn put(&mut self, k: ImpostorKey, v: Arc<tiny_skia::Pixmap>) {
+        self.tick += 1;
+        self.bytes += v.data().len();
+        if let Some((old, _)) = self.map.insert(k, (v, self.tick)) {
+            self.bytes -= old.data().len();
+        }
+        while self.bytes > IMPOSTOR_BUDGET && self.map.len() > 1 {
+            let (&key, _) = self.map.iter().min_by_key(|(_, v)| v.1).unwrap();
+            let (v, _) = self.map.remove(&key).unwrap();
+            self.bytes -= v.data().len();
+        }
+    }
 }
 
 #[derive(Default)]
