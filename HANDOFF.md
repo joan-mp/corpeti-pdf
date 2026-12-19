@@ -339,11 +339,17 @@ Mozilla's bug tracker) to `../corpeti-bench/maps` and compares with Poppler.
 They showed what neither the arena nor the pdf.js corpus did; see
 `bench/LIMITS.md` for numbers and for what is and isn't proven about limits.
 
-- Everything with normal blending goes through the queue in
-  `render/surface.rs`: colors, pictures, images (`sample.rs`, read when drawn)
-  and groups. Clips (`clip.rs`, a tree) and soft masks are applied to what is
-  drawn, never to whole pages. Other blend modes still use tiny-skia and
-  `Canvas::draw_mask`.
+- Everything goes through the queue in `render/surface.rs`: colors, pictures,
+  images (`sample.rs`, read when drawn) and groups, in all blend modes
+  (`blends.rs`). Clips (`clip.rs`, a tree) and soft masks are applied to what
+  is drawn, never to whole pages. Left out: elements of knockout groups, and
+  blend modes in groups that are not isolated (`Canvas::element`).
+- `render/later.rs`: images, groups, impostors and soft masks are worked out
+  on other cores while the page is read on. Tasks never wait for each other:
+  rayon may give a waiting thread the work it waits for. What needs several is
+  started by the last of them (`after`).
+- After changing anything, look at times too (`bench/parallel.py`): the checks
+  of pictures did not notice cebolla going from 1.6 to 41 s.
 - The queue is drawn in the background while more is read.
 - A surface knows which part was drawn on (`Drawn.part`); `pool.rs` relies on
   that to hand out blank pictures: whoever writes pixels another way must go
@@ -399,10 +405,8 @@ They showed what neither the arena nor the pdf.js corpus did; see
    in a full-screen window (1.5 GB and 5 s at 2560x1600: nested group layers, each
    the size of what is drawn). Use the latest measurements in
    [the Arena comparison](bench/ARENA.md) for the first two.
-3. **Patterns and shadings still go through tiny-skia.** The tile is sampled
-   over the whole bounding box and then sampled again through the path (63% of
-   babel p2). Make them a paint of the fill engine so only covered pixels are
-   computed.
+3. **Patterns are put together for the whole bounding box** before they are
+   drawn, while reading the page waits (babel p2).
 4. **Non-isolated groups** with alpha or blend are rendered as isolated
    layers, which is an approximation.
 5. **Fallback fonts, CMaps and CID tables come from fixed system paths.** On a
