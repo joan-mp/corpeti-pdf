@@ -7,7 +7,7 @@
 //! can happen, the winding number is tracked at 16 samples per pixel instead.
 
 use super::canvas::IRect;
-use super::path::{Seg, UPath};
+use super::path::Seg;
 use crate::geom::{Matrix, Rect};
 
 #[derive(Clone, Copy)]
@@ -74,7 +74,7 @@ pub struct Shape {
 
 impl Shape {
     /// Flatten `path` through `m` over `rect`. None if nothing is covered.
-    pub fn new(path: &UPath, m: &Matrix, rect: IRect, even_odd: bool, lines: &mut Vec<Line>) -> Option<Shape> {
+    pub fn new(path: impl Iterator<Item = Seg>, m: &Matrix, rect: IRect, even_odd: bool, lines: &mut Vec<Line>) -> Option<Shape> {
         if rect.w <= 0 || rect.h <= 0 {
             return None;
         }
@@ -186,7 +186,7 @@ impl Shape {
 
 /// Transform, flatten and clip to the rectangle. What lies to the left
 /// is kept as vertical lines on the border, as it still winds.
-fn flatten(path: &UPath, m: &Matrix, rect: IRect, lines: &mut Vec<Line>) -> Vec<Sub> {
+fn flatten(path: impl Iterator<Item = Seg>, m: &Matrix, rect: IRect, lines: &mut Vec<Line>) -> Vec<Sub> {
     let mut subs = Vec::new();
     let (w, h) = (rect.w as f64, rect.h as f64);
     let m = m.then(&Matrix::translate(-rect.x as f64, -rect.y as f64));
@@ -204,7 +204,7 @@ fn flatten(path: &UPath, m: &Matrix, rect: IRect, lines: &mut Vec<Line>) -> Vec<
             subs.push(s);
         }
     };
-    for s in path.segments() {
+    for s in path {
         match s {
             Seg::M(x, y) => {
                 line(&mut sub, cur, start);
@@ -679,12 +679,13 @@ pub fn scale(p: u32, k: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::path::UPath;
     use super::*;
 
     fn raster(p: &UPath, m: &Matrix, r: IRect, eo: bool) -> Vec<u8> {
         let mut out = vec![0u8; (r.w * r.h) as usize];
         let mut lines = Vec::new();
-        let Some(shape) = Shape::new(p, m, r, eo, &mut lines) else { return out };
+        let Some(shape) = Shape::new(p.segments(), m, r, eo, &mut lines) else { return out };
         shape.draw(&mut Scratch::default(), &lines, 0..r.h as usize, &mut |x, y, _, c| {
             let o = y * r.w as usize + x;
             match c {
@@ -815,7 +816,7 @@ mod tests {
         let mut lines = Vec::new();
         for _ in 0..2 {
             let mut sum = 0.0;
-            let shape = Shape::new(&p, &Matrix::IDENTITY, r, false, &mut lines).unwrap();
+            let shape = Shape::new(p.segments(), &Matrix::IDENTITY, r, false, &mut lines).unwrap();
             shape.draw(&mut scratch, &lines, 0..100, &mut |_, _, _, c| match c {
                 Cov::Run(n, k) => sum += n as f64 * k as f64 / 255.0,
                 Cov::Cells(c) => sum += c.iter().map(|&k| k as f64 / 255.0).sum::<f64>(),

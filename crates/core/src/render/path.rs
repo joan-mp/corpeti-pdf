@@ -95,6 +95,15 @@ impl UPath {
     pub fn len(&self) -> usize {
         self.verbs.len()
     }
+    /// Put all of another path behind.
+    pub fn append_all(&mut self, p: &UPath) {
+        self.verbs.extend_from_slice(&p.verbs);
+        self.points.extend_from_slice(&p.points);
+    }
+    /// What [`UPath::segments`] is for one of the paths in it.
+    pub fn part(&self, p: &Piece) -> impl ExactSizeIterator<Item = Seg> + '_ {
+        Self::iter(&self.verbs[p.verbs.clone()], &self.points[p.points.clone()])
+    }
     pub fn segments(&self) -> impl ExactSizeIterator<Item = Seg> + '_ {
         Self::iter(&self.verbs, &self.points)
     }

@@ -96,7 +96,7 @@ impl Clip {
         self.shape.get_or_init(|| {
             let mut lines = Vec::new();
             let (p, m, eo) = self.path.as_ref().unwrap();
-            (Shape::new(p, m, self.rect, *eo, &mut lines), lines)
+            (Shape::new(p.segments(), m, self.rect, *eo, &mut lines), lines)
         })
     }
 

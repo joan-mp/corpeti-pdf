@@ -7,16 +7,22 @@
 use super::canvas::IRect;
 use super::clip::{Clip, Sheet, Walk, WALK};
 use super::fill::{Cov, Line, Scratch, Shape, SolidBlend};
-use super::path::UPath;
+use super::path::{Piece, UPath};
 use super::GlyphMask;
 use crate::geom::Matrix;
 use rayon::prelude::*;
 use std::cell::RefCell;
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use tiny_skia::{Mask, Pixmap};
 
 enum What {
-    Shape(Shape),
+    /// A path as it came: lines are only made from it when it is drawn,
+    /// on whatever core is free.
+    Path(Piece, Matrix, bool),
+    /// With the group of lines it is in.
+    Shape(Shape, u32),
+    Nothing,
     Glyph(Arc<GlyphMask>),
 }
 
@@ -49,20 +55,32 @@ const BAND: usize = 32;
 /// Lines queued before drawing: bounds the queue's memory.
 const MAX_LINES: usize = 1 << 18;
 const MAX_ITEMS: usize = 1 << 16;
+/// Items whose lines are made together.
+const SHARE: usize = 512;
 /// Each mask covers the whole layer.
 const MAX_MASKS: usize = 8;
 /// Steps between clips that are kept whole.
 const MAX_STEPS: u32 = 64;
 
 pub struct Surface {
-    pix: Pixmap,
-    lines: Vec<Line>,
+    size: (u32, u32),
+    /// None while they are being drawn on.
+    pix: Option<Pixmap>,
+    waiting: Waiting,
+    /// What is drawn at the moment, meanwhile more is queued.
+    busy: Option<Receiver<(Pixmap, Waiting)>>,
+    spare: Waiting,
+}
+
+#[derive(Default)]
+struct Waiting {
+    paths: UPath,
     items: Vec<Item>,
     masks: Vec<Arc<Mask>>,
     clips: Vec<Arc<Clip>>,
     /// Lines of clips nothing was drawn with yet.
     pending: usize,
-    /// Rough drawing time of the queue in nanoseconds.
+    /// Rough drawing time in nanoseconds.
     cost: usize,
 }
 
@@ -72,33 +90,69 @@ thread_local! {
 
 impl Surface {
     pub fn new(pix: Pixmap) -> Surface {
-        Surface { pix, lines: Vec::new(), items: Vec::new(), masks: Vec::new(), clips: Vec::new(), pending: 0, cost: 0 }
+        Surface { size: (pix.width(), pix.height()), pix: Some(pix), waiting: Waiting::default(), busy: None, spare: Waiting::default() }
     }
 
     pub fn width(&self) -> u32 {
-        self.pix.width()
+        self.size.0
     }
 
     pub fn height(&self) -> u32 {
-        self.pix.height()
+        self.size.1
     }
 
     /// The pixels, up to date.
     pub fn px(&mut self) -> &mut Pixmap {
-        self.flush();
-        &mut self.pix
+        self.wait();
+        let pix = self.pix.as_mut().unwrap();
+        self.waiting.draw(pix);
+        pix
     }
 
     pub fn into_pixmap(mut self) -> Pixmap {
-        self.flush();
-        self.pix
+        self.px();
+        self.pix.take().unwrap()
+    }
+
+    /// Until nothing is being drawn.
+    fn wait(&mut self) {
+        let Some(rx) = self.busy.take() else { return };
+        let done = loop {
+            // On a thread that may have to do it itself, do.
+            match rayon::yield_now() {
+                None => break rx.recv(),
+                Some(y) => match rx.try_recv() {
+                    Err(std::sync::mpsc::TryRecvError::Empty) if y == rayon::Yield::Idle => std::thread::yield_now(),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    r => break r.map_err(|_| std::sync::mpsc::RecvError),
+                },
+            }
+        };
+        let (pix, spare) = done.expect("drawing failed");
+        (self.pix, self.spare) = (Some(pix), spare);
+    }
+
+    /// Draw what is queued, and go on meanwhile.
+    fn send(&mut self) {
+        self.wait();
+        let mut w = std::mem::replace(&mut self.waiting, std::mem::take(&mut self.spare));
+        let mut pix = self.pix.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.busy = Some(rx);
+        rayon::spawn(move || {
+            w.draw(&mut pix);
+            let _ = tx.send((pix, w));
+        });
     }
 
     /// Queue a filled path. `m` maps to layer pixels; `r` is the part to draw.
     pub fn fill(&mut self, path: &UPath, m: &Matrix, r: IRect, even_odd: bool, blend: SolidBlend, through: Option<Through>) {
-        let Some(shape) = Shape::new(path, m, r, even_odd, &mut self.lines) else { return };
-        let cost = 100 + shape.cost();
-        self.push(Item { what: What::Shape(shape), r, origin: (r.x, r.y), blend, through: Within::All }, through, cost);
+        let paths = &mut self.waiting.paths;
+        let from = paths.begin();
+        paths.append_all(path);
+        let piece = paths.piece(from);
+        let cost = 100 + path.len() * 20 + r.h as usize * (20 + r.w as usize / 32);
+        self.push(Item { what: What::Path(piece, *m, even_odd), r, origin: (r.x, r.y), blend, through: Within::All }, through, cost);
     }
 
     /// Queue a glyph whose mask starts at `origin`; `r` is the part to draw.
@@ -108,52 +162,72 @@ impl Surface {
     }
 
     fn push(&mut self, mut item: Item, through: Option<Through>, cost: usize) {
+        let w = &mut self.waiting;
         match through {
             None => {}
             Some(Through::Mask(m)) => {
-                let known = self.masks.iter().rposition(|k| Arc::ptr_eq(k, &m));
+                let known = w.masks.iter().rposition(|k| Arc::ptr_eq(k, &m));
                 item.through = Within::Mask(known.unwrap_or_else(|| {
-                    self.masks.push(m);
-                    self.masks.len() - 1
+                    w.masks.push(m);
+                    w.masks.len() - 1
                 }) as u32);
             }
             Some(Through::Clip(c)) => {
-                if !self.clips.last().is_some_and(|l| Arc::ptr_eq(l, &c)) {
-                    self.clips.push(c);
+                if !w.clips.last().is_some_and(|l| Arc::ptr_eq(l, &c)) {
+                    w.clips.push(c);
                 }
-                item.through = Within::Clip(self.clips.len() as u32 - 1);
+                item.through = Within::Clip(w.clips.len() as u32 - 1);
             }
         }
-        self.items.push(item);
-        self.cost += cost;
-        if self.lines.len() + self.pending > MAX_LINES || self.items.len() >= MAX_ITEMS || self.masks.len() > MAX_MASKS {
-            self.flush();
+        w.items.push(item);
+        w.cost += cost;
+        if w.paths.len() + w.pending > MAX_LINES || w.items.len() >= MAX_ITEMS || w.masks.len() > MAX_MASKS {
+            self.send();
         }
     }
 
     /// There is a new clip, with a path of so many lines.
     pub fn clipped(&mut self, c: &Arc<Clip>, lines: usize) {
-        self.pending += lines;
-        self.cost += 2000 + lines * 20;
-        if self.pending > MAX_LINES {
+        let w = &mut self.waiting;
+        w.pending += lines;
+        w.cost += 2000 + lines * 20;
+        if w.pending > MAX_LINES {
             // Draw what there is; that works this one out, too.
-            self.clips.push(c.clone());
-            self.flush();
+            w.clips.push(c.clone());
+            self.send();
         }
     }
+}
 
-    fn flush(&mut self) {
+impl Waiting {
+    fn draw(&mut self, pix: &mut Pixmap) {
         if self.items.is_empty() && self.pending <= MAX_LINES {
             return;
         }
-        let (w, h) = (self.pix.width() as usize, self.pix.height() as usize);
-        let (items, lines, masks, clips) = (&self.items, &self.lines, &self.masks, &self.clips);
-        let all = Queue { items, lines, masks, clips, w };
+        let (w, h) = (pix.width() as usize, pix.height() as usize);
+        let small = self.cost < 150_000;
+        let paths = &self.paths;
+        let flatten = |(i, items): (usize, &mut [Item])| {
+            let mut lines = Vec::new();
+            for it in items {
+                if let What::Path(p, m, even_odd) = &it.what {
+                    it.what = Shape::new(paths.part(p), m, it.r, *even_odd, &mut lines).map_or(What::Nothing, |s| What::Shape(s, i as u32));
+                }
+            }
+            lines
+        };
+        let lines: Vec<Vec<Line>> = if small {
+            self.items.chunks_mut(SHARE).enumerate().map(flatten).collect()
+        } else {
+            self.items.par_chunks_mut(SHARE).enumerate().map(flatten).collect()
+        };
+        let (items, masks, clips) = (&self.items, &self.masks, &self.clips);
+        let all = Queue { items, lines: &lines, masks, clips, w };
         // Chains of clips must not grow for ever: keep the last one whole.
         let last = clips.last().filter(|c| c.steps > MAX_STEPS && !c.is_whole());
         let mut sheet = last.map(|_| Sheet::new((w as u32, h as u32)));
-        let px = self.pix.data_mut();
-        if self.cost < 150_000 && last.is_none() {
+        let px = pix.data_mut();
+        if small && last.is_none() {
             TOOLS.with_borrow_mut(|s| WALK.with_borrow_mut(|k| {
                 k.begin(0, w, h);
                 for it in items {
@@ -199,7 +273,7 @@ impl Surface {
             c.finish(s);
         }
         self.items.clear();
-        self.lines.clear();
+        self.paths.clear();
         self.masks.clear();
         self.clips.clear();
         self.pending = 0;
@@ -210,7 +284,7 @@ impl Surface {
 /// What is waiting, and the width of the layer.
 struct Queue<'a> {
     items: &'a [Item],
-    lines: &'a [Line],
+    lines: &'a [Vec<Line>],
     masks: &'a [Arc<Mask>],
     clips: &'a [Arc<Clip>],
     w: usize,
@@ -272,8 +346,8 @@ fn draw_visible(q: &Queue, list: &[u32], s: &mut Scratch, k: &mut Walk, px: &mut
             continue;
         }
         let from = spans.len();
-        if let (true, What::Shape(shape)) = (it.hides(), &it.what) {
-            shape.draw(s, lines, ya - r.y as usize..yb - r.y as usize, &mut |x, y, n, cov: Cov| {
+        if let (true, What::Shape(shape, g)) = (it.hides(), &it.what) {
+            shape.draw(s, &lines[*g as usize], ya - r.y as usize..yb - r.y as usize, &mut |x, y, n, cov: Cov| {
                 let (x, y) = (x0 + x, r.y as usize + y - top);
                 if done.has(y, x, x + n) {
                     return;
@@ -321,7 +395,7 @@ fn draw_visible(q: &Queue, list: &[u32], s: &mut Scratch, k: &mut Walk, px: &mut
 impl Item {
     /// Whether nothing shows through where it covers a pixel in full.
     fn hides(&self) -> bool {
-        self.through == Within::All && self.blend.opaque() && matches!(self.what, What::Shape(_))
+        self.through == Within::All && self.blend.opaque() && matches!(self.what, What::Shape(..))
     }
 
     /// Draw the rows top..bottom of the layer; `px` starts at `top`, and `k`
@@ -361,10 +435,11 @@ impl Item {
         };
         let (x0, n) = (r.x as usize, r.w as usize);
         match &self.what {
-            What::Shape(shape) if shape.full => (ya..yb).for_each(|y| put(x0, y, n, Cov::Run(n, 255))),
-            What::Shape(shape) => {
+            What::Path(..) | What::Nothing => {}
+            What::Shape(shape, _) if shape.full => (ya..yb).for_each(|y| put(x0, y, n, Cov::Run(n, 255))),
+            What::Shape(shape, g) => {
                 let ry = r.y as usize;
-                shape.draw(s, q.lines, ya - ry..yb - ry, &mut |x, y, n, cov: Cov| put(x0 + x, ry + y, n, cov));
+                shape.draw(s, &q.lines[*g as usize], ya - ry..yb - ry, &mut |x, y, n, cov: Cov| put(x0 + x, ry + y, n, cov));
             }
             What::Glyph(g) => {
                 for y in ya..yb {
@@ -404,9 +479,9 @@ mod tests {
             let b = SolidBlend::new([rnd(0.0, 1.0) as f32, rnd(0.0, 1.0) as f32, 0.3], if i % 4 == 0 { 0.5 } else { 1.0 });
             all.fill(&p, &m, r, i % 5 == 0, b, None);
             each.fill(&p, &m, r, i % 5 == 0, b, None);
-            each.flush();
+            each.px();
         }
-        assert!(all.cost > 150_000, "drawn in bands");
+        assert!(all.waiting.cost > 150_000, "drawn in bands");
         assert!(all.px().data() == each.px().data());
     }
 }

@@ -196,6 +196,9 @@ fn num(args: &[Object], i: usize) -> f64 {
     args.get(i).and_then(|o| o.as_f64()).unwrap_or(0.0)
 }
 
+/// Pixels of an em below which text can't be seen.
+const TOO_SMALL: f64 = 0.25;
+
 impl<'a> Interp<'a> {
     pub fn new(doc: &'a Document, cache: &'a ResourceCache, canvas: &'a mut Canvas, ctm: Matrix, cancel: &'a (dyn Fn() -> bool + Sync)) -> Self {
         let pr = canvas.page_rect();
@@ -1099,21 +1102,35 @@ impl<'a> Interp<'a> {
             }
             eprintln!();
         }
+        // Text space to pixels, at the start of the string: along it only the
+        // origin moves.
+        let whole = Matrix::new(fs * hs, 0.0, 0.0, fs, 0.0, self.gs.rise).then(&self.tm).then(&self.gs.ctm);
+        let along = self.tm.then(&self.gs.ctm);
+        let unseen = mode == 3 || self.hidden > 0 || font.kind != FontKind::Type3 && font.matrix.then(&whole).max_scale() * 1000.0 * font.widest() < TOO_SMALL;
+        if unseen && self.text.is_none() && !font.vertical {
+            let mut x = 0.0;
+            while pos < s.len() {
+                let ch = font.next_char(s, &mut pos);
+                let ws = if ch.is_space { self.gs.word_space } else { 0.0 };
+                x += (ch.width * fs + self.gs.char_space + ws) * hs;
+            }
+            self.tm = Matrix::translate(x, 0.0).then(&self.tm);
+            return;
+        }
+        // How far along it is, in text space.
+        let (mut tx, mut ty) = (0.0, 0.0);
         while pos < s.len() {
             let ch = font.next_char(s, &mut pos);
-            // Text rendering matrix.
-            let mut trm = Matrix::new(fs * hs * font.squeeze(ch.code), 0.0, 0.0, fs, 0.0, self.gs.rise).then(&self.tm).then(&self.gs.ctm);
+            let k = font.squeeze(ch.code);
+            let (dx, dy) = along.apply_vec(tx, ty);
+            let mut trm = Matrix { a: whole.a * k, b: whole.b * k, e: whole.e + dx, f: whole.f + dy, ..whole };
             let down = font.vertical.then(|| font.vertical_metrics(ch.cid, ch.width));
             if let Some((_, vx, vy)) = down {
                 trm = Matrix::translate(-vx, -vy).then(&trm);
             }
             if let Some(t) = &mut self.text {
                 // The box of the character, in ems.
-                let cell = if down.is_some() {
-                    Rect::new(0.0, 0.0, 1.0, 1.0)
-                } else {
-                    Rect::new(0.0, font.extent.0, ch.width / font.squeeze(ch.code).max(1e-6), font.extent.1)
-                };
+                let cell = if down.is_some() { Rect::new(0.0, 0.0, 1.0, 1.0) } else { Rect::new(0.0, font.extent.0, ch.width / k.max(1e-6), font.extent.1) };
                 let c = self.canvas.clip_rect();
                 if self.hidden == 0 && !c.is_empty() {
                     let clip = Rect::new(c.x as f64, c.y as f64, (c.x + c.w) as f64, (c.y + c.h) as f64);
@@ -1123,13 +1140,12 @@ impl<'a> Interp<'a> {
                 self.draw_glyph(&font, ch.glyph, ch.code, &trm, mode);
             }
             let ws = if ch.is_space { self.gs.word_space } else { 0.0 };
-            if let Some((w, _, _)) = down {
-                self.tm = Matrix::translate(0.0, w * fs - self.gs.char_space - ws).then(&self.tm);
-            } else {
-                let tx = (ch.width * fs + self.gs.char_space + ws) * hs;
-                self.tm = Matrix::translate(tx, 0.0).then(&self.tm);
+            match down {
+                Some((w, _, _)) => ty += w * fs - self.gs.char_space - ws,
+                None => tx += (ch.width * fs + self.gs.char_space + ws) * hs,
             }
         }
+        self.tm = Matrix::translate(tx, ty).then(&self.tm);
     }
 
     fn draw_cached_glyph(&mut self, font: &Arc<Font>, g: u32, gm: &Matrix) -> bool {
@@ -1192,7 +1208,7 @@ impl<'a> Interp<'a> {
             return;
         }
         // Sub-pixel text: too small to see as shapes.
-        if em < 0.25 {
+        if em < TOO_SMALL {
             return;
         }
         let g = if font.uses_code_as_glyph() { code } else { glyph };

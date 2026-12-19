@@ -643,6 +643,11 @@ impl Font {
         Some(g)
     }
 
+    /// The most that [`Font::squeeze`] gives.
+    pub fn widest(&self) -> f64 {
+        self.squeeze.iter().fold(1.0, |m, &s| s.max(m)) as f64
+    }
+
     pub fn squeeze(&self, code: u32) -> f64 {
         self.squeeze.get(code as usize).map_or(1.0, |&s| s as f64)
     }
