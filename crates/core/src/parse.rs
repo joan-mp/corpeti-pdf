@@ -452,6 +452,8 @@ impl<'a> Parser<'a> {
     /// After `<<`. Consumes the closing `>>`.
     pub fn parse_dict_body(&mut self, depth: u32) -> Result<Dict> {
         let mut entries: Vec<(Name, Object)> = Vec::with_capacity(8);
+        // Where the names of a big one are, to notice repeated ones.
+        let mut places: std::collections::HashMap<Name, usize> = Default::default();
         let d = self.data;
         loop {
             self.skip_ws();
@@ -475,8 +477,19 @@ impl<'a> Parser<'a> {
                     match self.parse_object(depth + 1) {
                         Ok(v) => {
                             if !v.is_null() {
-                                if let Some(e) = entries.iter_mut().find(|(n, _)| *n == k) {
-                                    e.1 = v;
+                                let old = if entries.len() < 32 {
+                                    entries.iter().position(|(n, _)| *n == k)
+                                } else {
+                                    if places.is_empty() {
+                                        places.extend(entries.iter().enumerate().map(|(i, (n, _))| (n.clone(), i)));
+                                    }
+                                    places.insert(k.clone(), entries.len())
+                                };
+                                if let Some(i) = old {
+                                    entries[i].1 = v;
+                                    if !places.is_empty() {
+                                        places.insert(k, i);
+                                    }
                                 } else {
                                     entries.push((k, v));
                                 }
@@ -508,7 +521,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Ok(Dict { entries })
+        Ok(Dict::from_entries(entries))
     }
 }
 

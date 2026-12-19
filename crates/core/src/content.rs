@@ -171,7 +171,7 @@ impl<'a> ContentLexer<'a> {
             if self.buf[p.pos] == b'/' {
                 let k = p.parse_name();
                 let v = p.parse_object(0).ok()?;
-                dict.entries.push((k, v));
+                dict.push(k, v);
             } else {
                 let t = p.token();
                 if t == b"ID" {

@@ -15,6 +15,7 @@ use crate::object::{Dict, Object};
 use cmap::CMap;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use tiny_skia::{Path, PathBuilder};
 
@@ -54,7 +55,10 @@ pub struct Font {
     /// Glyph space -> text space.
     pub matrix: Matrix,
     /// Simple fonts: glyph per code, and the glyph name per code.
-    code_gid: Vec<u32>,
+    code_gid: Vec<AtomicU32>,
+    /// How to find the glyph of a code in a TrueType font, left for when it
+    /// is asked for (`code_gid` is then `LATER`).
+    sfnt: Option<SfntCodes>,
     code_name: Vec<Option<String>>,
     /// Simple fonts: advance per code in text space (already /1000 or * FontMatrix).
     widths: Vec<f64>,
@@ -84,6 +88,14 @@ pub struct Font {
     /// What it was loaded from, and the text of its codes once asked for.
     dict: Dict,
     text: std::sync::OnceLock<text::CodeText>,
+}
+
+const LATER: u32 = u32::MAX;
+
+struct SfntCodes {
+    symbolic: bool,
+    explicit: bool,
+    is_cff: bool,
 }
 
 /// One decoded character.
@@ -163,7 +175,8 @@ impl Font {
             kind,
             program: Program::None,
             matrix: Matrix::scale(0.001, 0.001),
-            code_gid: vec![0; 256],
+            code_gid: (0..256).map(|_| AtomicU32::new(0)).collect(),
+            sfnt: None,
             code_name: vec![None; 256],
             widths: vec![0.0; 256],
             has_widths: vec![false; 256],
@@ -331,9 +344,8 @@ impl Font {
             Program::Sfnt(d) => {
                 if let Ok(face) = ttf_parser::Face::parse(d, 0) {
                     let is_cff = face.tables().cff.is_some();
-                    for code in 0..256usize {
-                        f.code_gid[code] = sfnt_glyph(&face, code as u32, names[code].as_deref(), symbolic, has_explicit, is_cff, subtype == b"TrueType");
-                    }
+                    f.sfnt = Some(SfntCodes { symbolic, explicit: has_explicit, is_cff });
+                    f.code_gid.fill_with(|| AtomicU32::new(LATER));
                 }
             }
             Program::Cff(d) => {
@@ -344,7 +356,7 @@ impl Font {
                     for code in 0..256usize {
                         let by_name = names[code].as_deref().and_then(|n| gids.get(n).copied());
                         let by_code = t.glyph_index(code as u8).map(|g| g.0 as u32);
-                        f.code_gid[code] = if has_explicit { by_name.or(by_code) } else { by_code.or(by_name) }.unwrap_or(0);
+                        f.code_gid[code] = if has_explicit { by_name.or(by_code) } else { by_code.or(by_name) }.unwrap_or(0).into();
                     }
                 }
             }
@@ -570,13 +582,13 @@ impl Font {
         match &self.program {
             Program::Sfnt(d) => {
                 let face = ttf_parser::Face::parse(d, 0).ok()?;
-                let adv = face.glyph_hor_advance(ttf_parser::GlyphId(*self.code_gid.get(code as usize)? as u16))?;
+                let adv = face.glyph_hor_advance(ttf_parser::GlyphId(self.gid(code)? as u16))?;
                 Some(self.matrix.apply_vec(adv as f64, 0.0).0)
             }
             Program::Cff(_) => {
                 let c = self.cff.as_ref()?;
                 let mut pb = PathBuilder::new();
-                let w = c.outline(*self.code_gid.get(code as usize)?, &mut pb, &|_| None)?;
+                let w = c.outline(self.gid(code)?, &mut pb, &|_| None)?;
                 Some(self.matrix.apply_vec(w, 0.0).0)
             }
             Program::Type1(t) => {
@@ -603,7 +615,7 @@ impl Font {
         }
         let code = s[*pos] as u32;
         *pos += 1;
-        let glyph = if self.kind == Kind::Simple { self.code_gid[code as usize] } else { code };
+        let glyph = if self.kind == Kind::Simple { self.gid(code).unwrap_or(0) } else { code };
         Char { code, cid: code, glyph, width: self.widths[code as usize], is_space: code == 32 }
     }
 
@@ -617,6 +629,20 @@ impl Font {
 
     /// Horizontal scale for drawing a character of a simple font.
     #[inline]
+    /// Glyph of a code of a simple font.
+    fn gid(&self, code: u32) -> Option<u32> {
+        let slot = self.code_gid.get(code as usize)?;
+        let g = slot.load(Ordering::Relaxed);
+        if g != LATER {
+            return Some(g);
+        }
+        let Program::Sfnt(d) = &self.program else { return None };
+        let face = ttf_parser::Face::parse(d, 0).ok()?;
+        let g = sfnt_glyph(&face, code, self.code_name[code as usize].as_deref(), self.sfnt.as_ref()?);
+        slot.store(g, Ordering::Relaxed);
+        Some(g)
+    }
+
     pub fn squeeze(&self, code: u32) -> f64 {
         self.squeeze.get(code as usize).map_or(1.0, |&s| s as f64)
     }
@@ -681,9 +707,9 @@ impl Font {
         format!(
             "code {code}: name {:?} gid {} width {} outline {:?}",
             self.code_name.get(code),
-            self.code_gid.get(code).copied().unwrap_or(0),
+            self.gid(code as u32).unwrap_or(0),
             self.widths.get(code).copied().unwrap_or(0.0),
-            self.outline(self.code_gid.get(code).copied().unwrap_or(0)).map(|p| p.bounds())
+            self.outline(self.gid(code as u32).unwrap_or(0)).map(|p| p.bounds())
         )
     }
 
@@ -757,8 +783,8 @@ impl Font {
 }
 
 /// Glyph lookup for TrueType / OpenType simple fonts.
-fn sfnt_glyph(face: &ttf_parser::Face, code: u32, name: Option<&str>, symbolic: bool, explicit: bool, is_cff: bool, is_tt: bool) -> u32 {
-    let _ = is_tt;
+fn sfnt_glyph(face: &ttf_parser::Face, code: u32, name: Option<&str>, how: &SfntCodes) -> u32 {
+    let SfntCodes { symbolic, explicit, is_cff } = *how;
     let cmap = face.tables().cmap;
     let lookup = |pid: ttf_parser::PlatformId, eid: u16, c: u32| -> Option<u32> {
         let cm = cmap?;

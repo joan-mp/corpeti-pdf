@@ -84,16 +84,48 @@ impl fmt::Debug for Name {
 
 #[derive(Clone, Default)]
 pub struct Dict {
-    pub entries: Vec<(Name, Object)>,
+    entries: Vec<(Name, Object)>,
+    /// Entries by hash of their names, made at the first search of a big one.
+    index: std::sync::OnceLock<Box<[(u32, u32)]>>,
+}
+
+/// Entries from which an index pays.
+const INDEXED: usize = 24;
+
+fn hash_name(k: &[u8]) -> u32 {
+    let h = k.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    (h ^ (h >> 32)) as u32
 }
 
 impl Dict {
     pub fn new() -> Self {
-        Dict { entries: Vec::new() }
+        Dict::default()
+    }
+    pub fn from_entries(entries: Vec<(Name, Object)>) -> Self {
+        Dict { entries, index: Default::default() }
+    }
+    /// Add an entry without looking for another of its name: the first counts.
+    pub fn push(&mut self, k: Name, v: Object) {
+        self.index.take();
+        self.entries.push((k, v));
+    }
+    pub fn retain(&mut self, mut keep: impl FnMut(&Name) -> bool) {
+        self.index.take();
+        self.entries.retain(|(k, _)| keep(k));
     }
     #[inline]
     pub fn get(&self, key: &str) -> Option<&Object> {
         let k = key.as_bytes();
+        if self.entries.len() >= INDEXED {
+            let index = self.index.get_or_init(|| {
+                let mut v: Box<[(u32, u32)]> = self.entries.iter().enumerate().map(|(i, (n, _))| (hash_name(n.as_bytes()), i as u32)).collect();
+                v.sort_unstable();
+                v
+            });
+            let h = hash_name(k);
+            let same = index[index.partition_point(|e| e.0 < h)..].iter().take_while(|e| e.0 == h);
+            return same.map(|e| &self.entries[e.1 as usize]).find(|(n, _)| n.as_bytes() == k).map(|(_, v)| v);
+        }
         self.entries.iter().find(|(n, _)| n.as_bytes() == k).map(|(_, v)| v)
     }
     pub fn get2(&self, a: &str, b: &str) -> Option<&Object> {
@@ -107,7 +139,7 @@ impl Dict {
         if let Some(e) = self.entries.iter_mut().find(|(n, _)| n.as_bytes() == k) {
             e.1 = v;
         } else {
-            self.entries.push((Name::new(k), v));
+            self.push(Name::new(k), v);
         }
     }
     pub fn len(&self) -> usize {
@@ -270,5 +302,25 @@ impl fmt::Debug for Object {
             Object::Stream(s) => write!(f, "{:?} stream", s.dict),
             Object::Ref(r) => write!(f, "{} {} R", r.num, r.gen),
         }
+    }
+}
+
+#[cfg(test)]
+mod dict_tests {
+    use super::*;
+
+    #[test]
+    fn big_dictionaries_give_the_first_of_a_name() {
+        let mut d = Dict::new();
+        for i in 0..500 {
+            d.push(Name::new(format!("K{}", i % 400).as_bytes()), Object::Int(i));
+        }
+        assert!((0..400).all(|i| d.get(&format!("K{i}")).and_then(|o| o.as_i64()) == Some(i)));
+        assert!(d.get("K400").is_none());
+        d.insert("K3", Object::Int(-1));
+        d.insert("New", Object::Int(7));
+        assert_eq!((d.get("K3").unwrap().as_i64(), d.get("New").unwrap().as_i64()), (Some(-1), Some(7)));
+        d.retain(|k| k.as_bytes() != b"K3");
+        assert!(d.get("K3").is_none() && d.len() == 499);
     }
 }

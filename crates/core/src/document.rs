@@ -605,19 +605,18 @@ impl Document {
     }
 }
 
+fn decrypt_dict(d: &Dict, c: &Decryptor, id: ObjRef) -> Dict {
+    Dict::from_entries(d.iter().map(|(k, v)| (k.clone(), decrypt_strings(v.clone(), c, id))).collect())
+}
+
 fn decrypt_strings(o: Object, c: &Decryptor, id: ObjRef) -> Object {
     match o {
         Object::String(s) => Object::String(Arc::from(c.decrypt_string(id, &s))),
         Object::Array(a) => Object::Array(Arc::new(a.iter().map(|x| decrypt_strings(x.clone(), c, id)).collect())),
-        Object::Dict(d) => {
-            let mut nd = Dict::new();
-            nd.entries = d.entries.iter().map(|(k, v)| (k.clone(), decrypt_strings(v.clone(), c, id))).collect();
-            Object::Dict(Arc::new(nd))
-        }
+        Object::Dict(d) => Object::Dict(Arc::new(decrypt_dict(&d, c, id))),
         Object::Stream(s) => {
             let mut ns = (*s).clone();
-            ns.dict.entries =
-                s.dict.entries.iter().map(|(k, v)| (k.clone(), decrypt_strings(v.clone(), c, id))).collect();
+            ns.dict = decrypt_dict(&s.dict, c, id);
             Object::Stream(Arc::new(ns))
         }
         o => o,
@@ -649,7 +648,7 @@ fn load_xref_chain(data: &[u8], release: &dyn Fn(&[u8])) -> Option<(Xref, Dict)>
     let merge = |trailer: &mut Dict, t: &Dict| {
         for (k, v) in t.iter() {
             if trailer.get(k.as_str()).is_none() {
-                trailer.entries.push((k.clone(), v.clone()));
+                trailer.push(k.clone(), v.clone());
             }
         }
     };
@@ -710,7 +709,7 @@ fn load_xref_chain(data: &[u8], release: &dyn Fn(&[u8])) -> Option<(Xref, Dict)>
         return None;
     }
     let mut x = Xref { sections };
-    trailer.entries.retain(|(k, _)| k.as_bytes() != b"Prev" && k.as_bytes() != b"XRefStm");
+    trailer.retain(|k| k.as_bytes() != b"Prev" && k.as_bytes() != b"XRefStm");
     x.compact(data);
     Some((x, trailer))
 }
@@ -925,7 +924,7 @@ pub fn repair_with(data: &[u8], release: &dyn Fn(&[u8])) -> (Xref, Dict) {
             }
         }
     }
-    trailer.entries.retain(|(k, _)| k.as_bytes() != b"Prev" && k.as_bytes() != b"XRefStm");
+    trailer.retain(|k| k.as_bytes() != b"Prev" && k.as_bytes() != b"XRefStm");
     let mut x = Xref { sections: vec![Section::Map(map)] };
     // Register objects living inside object streams.
     if !objstms.is_empty() {
