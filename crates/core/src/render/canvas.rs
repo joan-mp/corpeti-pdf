@@ -4,7 +4,7 @@
 use super::clip::Clip;
 use super::fill::SolidBlend;
 use super::path::UPath;
-use super::surface::{Surface, Through};
+use super::surface::{Paint as Ink, Picture, Surface, Through};
 use crate::geom::Matrix;
 use std::sync::Arc;
 use tiny_skia::{BlendMode, FillRule, Mask, Paint, Path, Pixmap, PixmapPaint, Transform};
@@ -454,7 +454,24 @@ impl Canvas {
         let Some((r, mask)) = self.solid_target(bounds, smask) else { return };
         let fill = |s: &mut Surface, (ox, oy): (i32, i32), through| {
             let m = m.then(&Matrix::translate(-ox as f64, -oy as f64));
-            s.fill(path, &m, IRect { x: r.x - ox, y: r.y - oy, ..r }, even_odd, SolidBlend::new(rgb, alpha), through);
+            s.fill(path, &m, IRect { x: r.x - ox, y: r.y - oy, ..r }, even_odd, Ink::Solid(SolidBlend::new(rgb, alpha)), through);
+        };
+        if self.special() {
+            return self.element(r, alpha, BlendMode::SourceOver, smask, None, &|s, o, _, mask| fill(s, o, mask.cloned().map(Through::Mask)));
+        }
+        let l = self.layers.last_mut().unwrap();
+        fill(&mut l.pix, (l.rect.x, l.rect.y), mask);
+    }
+
+    /// Fill a path with premultiplied pixels that cover `area`, normal blending.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_pixels(&mut self, path: &UPath, m: &Matrix, area: IRect, even_odd: bool, data: Vec<u8>, alpha: f32, smask: Option<&Arc<SoftMask>>) {
+        let Some((r, mask)) = self.solid_target(area, smask) else { return };
+        let px = Arc::new(data);
+        let fill = |s: &mut Surface, (ox, oy): (i32, i32), through| {
+            let m = m.then(&Matrix::translate(-ox as f64, -oy as f64));
+            let ink = Ink::Pixels(Picture { px: px.clone(), rect: IRect { x: area.x - ox, y: area.y - oy, ..area }, alpha: opacity(alpha) });
+            s.fill(path, &m, IRect { x: r.x - ox, y: r.y - oy, ..r }, even_odd, ink, through);
         };
         if self.special() {
             return self.element(r, alpha, BlendMode::SourceOver, smask, None, &|s, o, _, mask| fill(s, o, mask.cloned().map(Through::Mask)));
@@ -467,7 +484,7 @@ impl Canvas {
     pub(super) fn draw_glyph(&mut self, g: Arc<super::GlyphMask>, rect: IRect, rgb: [f32; 3], alpha: f32, smask: Option<&Arc<SoftMask>>) {
         let Some((r, mask)) = self.solid_target(rect, smask) else { return };
         let glyph = |s: &mut Surface, (ox, oy): (i32, i32), through| {
-            s.glyph(g.clone(), (rect.x - ox, rect.y - oy), IRect { x: r.x - ox, y: r.y - oy, ..r }, SolidBlend::new(rgb, alpha), through);
+            s.glyph(g.clone(), (rect.x - ox, rect.y - oy), IRect { x: r.x - ox, y: r.y - oy, ..r }, Ink::Solid(SolidBlend::new(rgb, alpha)), through);
         };
         if self.special() {
             return self.element(r, alpha, BlendMode::SourceOver, smask, None, &|s, o, _, mask| glyph(s, o, mask.cloned().map(Through::Mask)));
@@ -512,8 +529,22 @@ impl Canvas {
             return;
         }
         let Some(size) = tiny_skia::IntSize::from_wh(r.w as u32, r.h as u32) else { return };
+        if data.len() != r.w as usize * r.h as usize * 4 {
+            return;
+        }
+        if blend == BlendMode::SourceOver && !self.special() {
+            return self.draw_pixels(r, data, alpha, smask);
+        }
         let Some(pm) = Pixmap::from_vec(data, size) else { return };
         self.draw_pixmap(r, &pm, alpha, blend, smask, None);
+    }
+
+    /// The same with normal blending, whenever it is needed.
+    fn draw_pixels(&mut self, r: IRect, data: Vec<u8>, alpha: f32, smask: Option<&Arc<SoftMask>>) {
+        let Some((part, through)) = self.solid_target(r, smask) else { return };
+        let l = self.layers.last_mut().unwrap();
+        let to = |r: IRect| IRect { x: r.x - l.rect.x, y: r.y - l.rect.y, ..r };
+        l.pix.picture(Picture { px: Arc::new(data), rect: to(r), alpha: opacity(alpha) }, to(part), through);
     }
 
     fn draw_pixmap(&mut self, r: IRect, pm: &Pixmap, alpha: f32, blend: BlendMode, smask: Option<&Arc<SoftMask>>, shape: Option<&[u8]>) {
@@ -553,13 +584,16 @@ impl Canvas {
         let below = self.layers.last_mut().unwrap();
         below.clips.truncate(l.parent_clip_depth.max(1));
         let (r, shape) = (l.rect, l.shape);
+        let Some(shape) = shape else {
+            return self.draw_buffer(r, l.pix.into_pixmap().take(), alpha, blend, smask.as_ref());
+        };
         // Shape covers the layer; elements are cut to what is visible.
         let v = r.intersect(&self.clip_rect()).intersect(&self.top().rect);
-        let shape = shape.map(|s| (v.y..v.y + v.h).flat_map(|y| {
+        let shape: Vec<u8> = (v.y..v.y + v.h).flat_map(|y| {
             let a = ((y - r.y) * r.w + v.x - r.x) as usize;
-            s[a..a + v.w as usize].iter().copied()
-        }).collect::<Vec<u8>>());
-        self.draw_pixmap(r, &l.pix.into_pixmap(), alpha, blend, smask.as_ref(), shape.as_deref());
+            shape[a..a + v.w as usize].iter().copied()
+        }).collect();
+        self.draw_pixmap(r, &l.pix.into_pixmap(), alpha, blend, smask.as_ref(), Some(&shape));
     }
 
     /// End a soft-mask build and return the mask.
@@ -608,6 +642,10 @@ impl Canvas {
 #[inline(always)]
 fn div255(v: u32) -> u32 {
     (v + 128 + (v + 128 >> 8)) >> 8
+}
+
+fn opacity(a: f32) -> u8 {
+    (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
 /// Premultiplied `s` over `d`.

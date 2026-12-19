@@ -6,7 +6,7 @@
 
 use super::canvas::IRect;
 use super::clip::{Clip, Sheet, Walk, WALK};
-use super::fill::{Cov, Line, Scratch, Shape, SolidBlend};
+use super::fill::{Colors, Ink, Cov, Line, Scratch, Shape, SolidBlend};
 use super::path::{Piece, UPath};
 use super::GlyphMask;
 use crate::geom::Matrix;
@@ -24,6 +24,8 @@ enum What {
     Shape(Shape, u32),
     Nothing,
     Glyph(Arc<GlyphMask>),
+    /// All of the rectangle.
+    Rect,
 }
 
 struct Item {
@@ -32,8 +34,23 @@ struct Item {
     r: IRect,
     /// Layer position of the shape's or glyph's own origin.
     origin: (i32, i32),
-    blend: SolidBlend,
+    ink: Paint,
     through: Within,
+}
+
+/// What to paint with.
+#[derive(Clone)]
+pub enum Paint {
+    Solid(SolidBlend),
+    Pixels(Picture),
+}
+
+/// Premultiplied pixels for a rectangle of the layer.
+#[derive(Clone)]
+pub struct Picture {
+    pub px: Arc<Vec<u8>>,
+    pub rect: IRect,
+    pub alpha: u8,
 }
 
 /// What an item is seen through: an index into `masks` or `clips`.
@@ -59,6 +76,8 @@ const MAX_ITEMS: usize = 1 << 16;
 const SHARE: usize = 512;
 /// Each mask covers the whole layer.
 const MAX_MASKS: usize = 8;
+/// Bytes of pictures.
+const MAX_PIXELS: usize = 64 << 20;
 /// Steps between clips that are kept whole.
 const MAX_STEPS: u32 = 64;
 
@@ -80,6 +99,8 @@ struct Waiting {
     clips: Vec<Arc<Clip>>,
     /// Lines of clips nothing was drawn with yet.
     pending: usize,
+    /// Bytes of pictures.
+    pixels: usize,
     /// Rough drawing time in nanoseconds.
     cost: usize,
 }
@@ -146,19 +167,25 @@ impl Surface {
     }
 
     /// Queue a filled path. `m` maps to layer pixels; `r` is the part to draw.
-    pub fn fill(&mut self, path: &UPath, m: &Matrix, r: IRect, even_odd: bool, blend: SolidBlend, through: Option<Through>) {
+    pub fn fill(&mut self, path: &UPath, m: &Matrix, r: IRect, even_odd: bool, ink: Paint, through: Option<Through>) {
         let paths = &mut self.waiting.paths;
         let from = paths.begin();
         paths.append_all(path);
         let piece = paths.piece(from);
-        let cost = 100 + path.len() * 20 + r.h as usize * (20 + r.w as usize / 32);
-        self.push(Item { what: What::Path(piece, *m, even_odd), r, origin: (r.x, r.y), blend, through: Within::All }, through, cost);
+        let cost = 100 + path.len() * 20 + r.h as usize * (20 + r.w as usize / if matches!(ink, Paint::Solid(_)) { 32 } else { 4 });
+        self.push(Item { what: What::Path(piece, *m, even_odd), r, origin: (r.x, r.y), ink, through: Within::All }, through, cost);
     }
 
     /// Queue a glyph whose mask starts at `origin`; `r` is the part to draw.
-    pub fn glyph(&mut self, g: Arc<GlyphMask>, origin: (i32, i32), r: IRect, blend: SolidBlend, through: Option<Through>) {
+    pub fn glyph(&mut self, g: Arc<GlyphMask>, origin: (i32, i32), r: IRect, ink: Paint, through: Option<Through>) {
         let cost = 50 + r.h as usize * 10;
-        self.push(Item { what: What::Glyph(g), r, origin, blend, through: Within::All }, through, cost);
+        self.push(Item { what: What::Glyph(g), r, origin, ink, through: Within::All }, through, cost);
+    }
+
+    /// Queue a picture; `r` is the part to draw.
+    pub fn picture(&mut self, p: Picture, r: IRect, through: Option<Through>) {
+        let cost = 100 + r.h as usize * (20 + r.w as usize / 4);
+        self.push(Item { what: What::Rect, r, origin: (r.x, r.y), ink: Paint::Pixels(p), through: Within::All }, through, cost);
     }
 
     fn push(&mut self, mut item: Item, through: Option<Through>, cost: usize) {
@@ -179,9 +206,12 @@ impl Surface {
                 item.through = Within::Clip(w.clips.len() as u32 - 1);
             }
         }
+        if let Paint::Pixels(p) = &item.ink {
+            w.pixels += p.px.len();
+        }
         w.items.push(item);
         w.cost += cost;
-        if w.paths.len() + w.pending > MAX_LINES || w.items.len() >= MAX_ITEMS || w.masks.len() > MAX_MASKS {
+        if w.paths.len() + w.pending > MAX_LINES || w.items.len() >= MAX_ITEMS || w.masks.len() > MAX_MASKS || w.pixels > MAX_PIXELS {
             self.send();
         }
     }
@@ -277,6 +307,7 @@ impl Waiting {
         self.masks.clear();
         self.clips.clear();
         self.pending = 0;
+        self.pixels = 0;
         self.cost = 0;
     }
 }
@@ -387,20 +418,43 @@ fn draw_visible(q: &Queue, list: &[u32], s: &mut Scratch, k: &mut Walk, px: &mut
                 Ok(k) => Cov::Run(n, k),
                 Err(at) => Cov::Cells(&cells[at as usize..at as usize + n]),
             };
-            k.fine.paint(&it.blend, px, o, n, cov, None);
+            k.fine.paint(it.solid().unwrap(), px, o, n, cov, None);
         }
     }
 }
 
 impl Item {
+    fn solid(&self) -> Option<&SolidBlend> {
+        match &self.ink {
+            Paint::Solid(b) => Some(b),
+            Paint::Pixels(_) => None,
+        }
+    }
+
     /// Whether nothing shows through where it covers a pixel in full.
     fn hides(&self) -> bool {
-        self.through == Within::All && self.blend.opaque() && matches!(self.what, What::Shape(..))
+        self.through == Within::All && matches!(self.what, What::Shape(..)) && self.solid().is_some_and(|b| b.opaque())
     }
 
     /// Draw the rows top..bottom of the layer; `px` starts at `top`, and `k`
     /// looks after clips in these rows.
     fn draw(&self, s: &mut Scratch, k: &mut Walk, q: &Queue, px: &mut [u8], top: usize, bottom: usize) {
+        match &self.ink {
+            Paint::Solid(b) => self.draw_in(|_, _, _| *b, s, k, q, px, top, bottom),
+            Paint::Pixels(p) => {
+                let (all, w) = (p.px.as_chunks::<4>().0, p.rect.w as usize);
+                let ink = |x: usize, y: usize, n: usize| {
+                    let o = (y - p.rect.y as usize) * w + x - p.rect.x as usize;
+                    Colors { px: &all[o..o + n], alpha: p.alpha }
+                };
+                self.draw_in(ink, s, k, q, px, top, bottom)
+            }
+        }
+    }
+
+    /// `ink` is for `n` pixels from x, y on.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_in<I: Ink>(&self, ink: impl Fn(usize, usize, usize) -> I, s: &mut Scratch, k: &mut Walk, q: &Queue, px: &mut [u8], top: usize, bottom: usize) {
         let (r, w) = (self.r, q.w);
         let (ya, yb) = ((r.y as usize).max(top), ((r.y + r.h) as usize).min(bottom));
         if ya >= yb {
@@ -419,8 +473,9 @@ impl Item {
         // Coverage of some pixels of a row, given their place in the layer.
         let mut put = |x: usize, y: usize, n: usize, cov: Cov| {
             let o = (y - top) * w;
+            let ink = ink(x, y, n);
             if !clip {
-                return fine.paint(&self.blend, px, o + x, n, cov, mask.map(|m| &m[y * w + x..y * w + x + n]));
+                return fine.paint(&ink, px, o + x, n, cov, mask.map(|m| &m[y * w + x..y * w + x + n]));
             }
             k.inside(x, y, n, |a, b, m| {
                 let cov = match cov {
@@ -428,14 +483,15 @@ impl Item {
                     Cov::Cells(c) => Cov::Cells(&c[a - x..b - x]),
                 };
                 match m {
-                    None => fine.paint(&self.blend, px, o + a, b - a, cov, None),
-                    Some(m) => fine.paint_edge(&self.blend, px, o + a, b - a, cov, m),
+                    None => fine.paint(&ink.from(a - x), px, o + a, b - a, cov, None),
+                    Some(m) => fine.paint_edge(&ink.from(a - x), px, o + a, b - a, cov, m),
                 }
             });
         };
         let (x0, n) = (r.x as usize, r.w as usize);
         match &self.what {
             What::Path(..) | What::Nothing => {}
+            What::Rect => (ya..yb).for_each(|y| put(x0, y, n, Cov::Run(n, 255))),
             What::Shape(shape, _) if shape.full => (ya..yb).for_each(|y| put(x0, y, n, Cov::Run(n, 255))),
             What::Shape(shape, g) => {
                 let ry = r.y as usize;
@@ -477,8 +533,8 @@ mod tests {
             let r = IRect { x: rnd(0.0, 100.0) as i32, y: rnd(0.0, 70.0) as i32, w: rnd(1.0, 103.0) as i32, h: rnd(1.0, 80.0) as i32 };
             let m = Matrix::translate(-r.x as f64 * 0.0, 0.0);
             let b = SolidBlend::new([rnd(0.0, 1.0) as f32, rnd(0.0, 1.0) as f32, 0.3], if i % 4 == 0 { 0.5 } else { 1.0 });
-            all.fill(&p, &m, r, i % 5 == 0, b, None);
-            each.fill(&p, &m, r, i % 5 == 0, b, None);
+            all.fill(&p, &m, r, i % 5 == 0, Paint::Solid(b), None);
+            each.fill(&p, &m, r, i % 5 == 0, Paint::Solid(b), None);
             each.px();
         }
         assert!(all.waiting.cost > 150_000, "drawn in bands");

@@ -1803,6 +1803,10 @@ impl<'a> Interp<'a> {
         let b = dp.bounds();
         let area = IRect::from_rect(&Rect::new(b.left() as f64, b.top() as f64, b.right() as f64, b.bottom() as f64)).intersect(&self.canvas.clip_rect());
         let Some(buf) = self.pattern_pixels(area) else { return };
+        if self.gs.blend == BlendMode::SourceOver {
+            let sm = self.gs.smask.clone();
+            return self.canvas.fill_pixels(&UPath::from_skia(dp), &Matrix::IDENTITY, area, rule == FillRule::EvenOdd, buf, self.gs.fill_alpha, sm.as_ref());
+        }
         // Use the buffer as a shader clipped by the path.
         let Some(size) = tiny_skia::IntSize::from_wh(area.w as u32, area.h as u32) else { return };
         let Some(pm) = Pixmap::from_vec(buf, size) else { return };
@@ -1911,35 +1915,10 @@ impl<'a> Interp<'a> {
                 t
             }
         };
-        // Device -> cells, whose fractions (times 2^32) wrap by themselves.
+        // Device -> cells.
         let Some(inv) = Matrix::new(xstep, 0.0, 0.0, ystep, bbox.x0, bbox.y0).then(m).invert() else { return None };
-        let fix = |v: f64| ((v - v.floor()) * 4294967296.0) as u64 as u32;
-        let texels = tile.data().as_chunks::<4>().0;
-        let step = 1.0 / k as f64;
-        let (du, dv) = (fix(inv.a * step), fix(inv.b * step));
-        let n = (k * k) as u16;
-        out.par_chunks_mut(area.w as usize * 4).enumerate().with_min_len(8).for_each(|(y, row)| {
-            let mut sums = vec![[0u16; 4]; area.w as usize];
-            for j in 0..k {
-                let py = area.y as f64 + y as f64 + (j as f64 + 0.5) * step;
-                let (u, v) = inv.apply(area.x as f64 + 0.5 * step, py);
-                let (mut u, mut v) = (fix(u), fix(v));
-                for s in &mut sums {
-                    for _ in 0..k {
-                        let i = (v as u64 * th as u64 >> 32) * tw as u64 + (u as u64 * tw as u64 >> 32);
-                        let t = texels[i as usize];
-                        for c in 0..4 {
-                            s[c] += t[c] as u16;
-                        }
-                        u = u.wrapping_add(du);
-                        v = v.wrapping_add(dv);
-                    }
-                }
-            }
-            for (d, s) in row.as_chunks_mut::<4>().0.iter_mut().zip(&sums) {
-                *d = s.map(|s| ((s + n / 2) / n) as u8);
-            }
-        });
+        let to_cell = Matrix::translate(area.x as f64, area.y as f64).then(&inv);
+        super::tile::repeat(tile.data().as_chunks().0, (tw, th), &to_cell, k, area.w as usize, &mut out);
         Some(out)
     }
 

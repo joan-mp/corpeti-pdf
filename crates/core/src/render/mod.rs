@@ -8,6 +8,7 @@ mod annots;
 mod fill;
 mod layers;
 mod surface;
+mod tile;
 pub mod raster;
 
 pub(crate) use annots::text_string;

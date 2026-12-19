@@ -7,7 +7,7 @@
 //! leave nothing between them; samples can.
 
 use super::canvas::IRect;
-use super::fill::{scale, Cov, Line, Scratch, Shape, SolidBlend};
+use super::fill::{scale, Cov, Line, Scratch, Shape, Ink};
 use super::path::UPath;
 use crate::geom::Matrix;
 use rayon::prelude::*;
@@ -568,7 +568,7 @@ impl Fine {
 
     /// Paint pixels `from..` of the band.
     #[inline]
-    pub fn paint(&mut self, b: &SolidBlend, px: &mut [u8], from: usize, n: usize, cov: Cov, mask: Option<&[u8]>) {
+    pub fn paint(&mut self, b: &impl Ink, px: &mut [u8], from: usize, n: usize, cov: Cov, mask: Option<&[u8]>) {
         if self.any {
             if b.opaque() && mask.is_none() && matches!(cov, Cov::Run(_, 255)) {
                 self.forget(from, n);
@@ -580,7 +580,7 @@ impl Fine {
     }
 
     /// The same through the edge of a clip.
-    pub fn paint_edge(&mut self, b: &SolidBlend, px: &mut [u8], from: usize, n: usize, cov: Cov, (clip, inside): (&[u8], &[u16])) {
+    pub fn paint_edge(&mut self, b: &impl Ink, px: &mut [u8], from: usize, n: usize, cov: Cov, (clip, inside): (&[u8], &[u16])) {
         self.any = true;
         let px = px.as_chunks_mut::<4>().0;
         for i in 0..n {
@@ -596,7 +596,7 @@ impl Fine {
             let live = self.live[at / 64] & bit != 0;
             if c == 255 && k == 255 && b.opaque() {
                 self.live[at / 64] &= !bit;
-                px[at] = b.color().to_le_bytes();
+                px[at] = b.at(i).to_le_bytes();
                 continue;
             }
             if self.place[at] == 0 {
@@ -609,7 +609,7 @@ impl Fine {
                 self.live[at / 64] |= bit;
             }
             if c == 255 {
-                p.paint(b, k, !0);
+                p.paint(b.at(i), k, !0);
             } else {
                 // An edge between the samples has one on its small side.
                 let m = match m {
@@ -617,7 +617,7 @@ impl Fine {
                     0xffff => !1,
                     m => m,
                 };
-                p.paint(b, k, m);
+                p.paint(b.at(i), k, m);
                 (p.cov, p.inside) = (c, m);
             }
         }
@@ -626,8 +626,8 @@ impl Fine {
 
 impl Pixel {
     #[inline(always)]
-    fn paint(&mut self, b: &SolidBlend, k: u8, m: u16) {
-        let s = scale(b.color(), k as u32);
+    fn paint(&mut self, c: u32, k: u8, m: u16) {
+        let s = scale(c, k as u32);
         let keep = 255 - (s >> 24);
         for i in 0..16 {
             let new = if keep == 0 { s } else { s + scale(self.c[i], keep) };
@@ -754,7 +754,7 @@ mod tests {
             let mut s = Surface::new(tiny_skia::Pixmap::new(90, 70).unwrap());
             for &b in halves {
                 let c = cut(&root(), &half(b));
-                s.fill(&page, &Matrix::IDENTITY, ALL, false, SolidBlend::new([1.0, 0.0, 0.0], 1.0), Some(Through::Clip(c)));
+                s.fill(&page, &Matrix::IDENTITY, ALL, false, super::super::surface::Paint::Solid(super::super::fill::SolidBlend::new([1.0, 0.0, 0.0], 1.0)), Some(Through::Clip(c)));
             }
             s.into_pixmap().data().to_vec()
         };
