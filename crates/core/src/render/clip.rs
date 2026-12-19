@@ -632,8 +632,10 @@ impl Fine {
     }
 
     /// The same with another blend mode, through the edge of a clip if any.
+    /// `under` is what is under the layer, if that counts: it is blended with
+    /// as well, and then taken out again.
     #[allow(clippy::too_many_arguments)]
-    pub fn mix(&mut self, mode: BlendMode, b: &impl Ink, px: &mut [u8], row: usize, x: usize, n: usize, cov: Cov, clip: Option<&[u8]>) {
+    pub fn mix(&mut self, mode: BlendMode, b: &impl Ink, px: &mut [u8], row: usize, x: usize, n: usize, cov: Cov, clip: Option<&[u8]>, under: Option<&[u8]>) {
         self.make_way(px, row, x, n);
         let from = row * self.w + x;
         let px = px.as_chunks_mut::<4>().0;
@@ -660,6 +662,25 @@ impl Fine {
             }
             let mut d = [0u32; 16];
             d.iter_mut().zip(&*px).for_each(|(d, p)| *d = u32::from_le_bytes(*p));
+            if let Some(u) = under {
+                let own = d;
+                let mut below = [0u32; 16];
+                below.iter_mut().zip(u[at * 4..].as_chunks::<4>().0).for_each(|(b, u)| *b = u32::from_le_bytes(*u));
+                super::blends::blend(BlendMode::SourceOver, &own, &mut below, &[255; 16]);
+                d = below;
+                super::blends::blend(mode, &s, &mut d, &k);
+                for (i, p) in px.iter_mut().enumerate() {
+                    let div = |v: u32| super::fill::div255(v as u16) as u32;
+                    let rest = div((255 - (own[i] >> 24)) * (255 - div((s[i] >> 24) * k[i] as u32)));
+                    let a = 255 - rest;
+                    let t = d[i].to_le_bytes();
+                    for c in 0..3 {
+                        p[c] = (t[c] as i32 - div(u[(at + i) * 4 + c] as u32 * rest) as i32).clamp(0, a as i32) as u8;
+                    }
+                    p[3] = a as u8;
+                }
+                continue;
+            }
             super::blends::blend(mode, &s, &mut d, &k);
             px.iter_mut().zip(d).for_each(|(p, d)| *p = d.to_le_bytes());
         }

@@ -511,6 +511,17 @@ impl Document {
         self.stream_reader_from(s, PARALLEL_INFLATE_MIN)
     }
 
+    /// The operators of a form or the like. Small ones are decoded at once.
+    pub fn content<'a>(&'a self, s: &'a Stream) -> crate::content::ContentLexer<'a> {
+        let chain = self.filter_chain(&s.dict);
+        let raw = self.stream_raw(s);
+        if raw.len() < 64 << 10 && !chain.iter().any(|f| f.filter.is_image_codec()) {
+            return crate::content::ContentLexer::from_bytes(filters::decode_bytes(&raw, &chain));
+        }
+        drop(raw);
+        crate::content::ContentLexer::new(self.stream_reader(s).0)
+    }
+
     /// As [`Self::stream_reader`] for consumers faster than one core can
     /// inflate: goes parallel from 1 MiB.
     pub(crate) fn stream_reader_eager<'a>(&'a self, s: &'a Stream) -> Box<dyn Read + Send + 'a> {

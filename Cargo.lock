@@ -308,6 +308,7 @@ dependencies = [
  "hayro-ccitt",
  "hayro-jbig2",
  "hayro-jpeg2000",
+ "libc",
  "md-5",
  "memchr",
  "memmap2",

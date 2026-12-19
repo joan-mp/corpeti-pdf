@@ -4,7 +4,7 @@
 //! else that touches the pixels goes through [`Surface::px`], which drains
 //! the queue first.
 
-use super::canvas::{IRect, SoftMask};
+use super::canvas::{over, IRect, SoftMask};
 use super::clip::{Clip, Sheet, Walk, MAX_CHAIN, WALK};
 use super::fill::{div255, Colors, Ink, Cov, Line, Scratch, Shape, SolidBlend};
 use super::later::{after, Due, Later, Soon};
@@ -15,6 +15,7 @@ use super::GlyphMask;
 use crate::geom::Matrix;
 use rayon::prelude::*;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tiny_skia::{BlendMode, Mask, Pixmap};
 
@@ -65,12 +66,14 @@ struct Within {
     clip: u32,
     mask: u32,
     blend: BlendMode,
+    /// Blend with what is under the layer too.
+    under: bool,
 }
 
 const NONE: u32 = u32::MAX;
 
 impl Within {
-    const ALL: Within = Within { clip: NONE, mask: NONE, blend: BlendMode::SourceOver };
+    const ALL: Within = Within { clip: NONE, mask: NONE, blend: BlendMode::SourceOver, under: false };
 }
 
 /// What something is drawn through.
@@ -136,6 +139,8 @@ const SHARE_COST: usize = 100_000;
 const MAX_MASKS: usize = 64;
 /// Bytes of pictures and masks.
 const MAX_PIXELS: usize = 64 << 20;
+/// Batches that wait to be drawn while the next one is filled.
+const AHEAD: usize = 3;
 
 pub struct Surface {
     size: (u32, u32),
@@ -144,12 +149,33 @@ pub struct Surface {
     /// None while they are being drawn on.
     pix: Option<Pixmap>,
     waiting: Waiting,
-    /// What is drawn at the moment, meanwhile more is queued.
-    busy: Option<Busy>,
+    /// What is drawn at the moment, one after the other, meanwhile more is
+    /// queued. With the bytes each holds on to.
+    busy: VecDeque<(Busy, usize)>,
+    spare: Waiting,
+    /// What is under a layer that does not hide it, of the same size. For
+    /// other blend modes than the normal one.
+    pub under: Option<Arc<Soon<Pixmap>>>,
+}
+
+/// The next one takes the picture, and whoever queues what else is left.
+#[derive(Default)]
+struct Left {
+    pix: Option<Pixmap>,
     spare: Waiting,
 }
 
-type Busy = Arc<Soon<Mutex<Option<(Pixmap, Waiting)>>>>;
+type Busy = Arc<Soon<Mutex<Left>>>;
+
+/// A part of the picture to keep as it is after a batch.
+struct Copy {
+    r: IRect,
+    /// What is under the layer, if that is seen too.
+    under: Option<Arc<Soon<Pixmap>>>,
+    /// Without what is in the layer itself.
+    bare: bool,
+    to: Arc<Soon<Pixmap>>,
+}
 
 #[derive(Default)]
 struct Waiting {
@@ -166,6 +192,8 @@ struct Waiting {
     due: Vec<Arc<dyn Due>>,
     /// Rough drawing time in nanoseconds.
     cost: usize,
+    under: Option<Arc<Soon<Pixmap>>>,
+    copies: Vec<Copy>,
 }
 
 thread_local! {
@@ -174,7 +202,7 @@ thread_local! {
 
 impl Surface {
     pub fn new(pix: Pixmap) -> Surface {
-        Surface { size: (pix.width(), pix.height()), part: IRect { x: 0, y: 0, w: 0, h: 0 }, pix: Some(pix), waiting: Waiting::default(), busy: None, spare: Waiting::default() }
+        Surface { size: (pix.width(), pix.height()), part: IRect { x: 0, y: 0, w: 0, h: 0 }, pix: Some(pix), waiting: Waiting::default(), busy: VecDeque::new(), spare: Waiting::default(), under: None }
     }
 
     pub fn width(&self) -> u32 {
@@ -212,7 +240,7 @@ impl Surface {
         let part = self.part;
         let mut w = std::mem::take(&mut self.waiting);
         let mut due = std::mem::take(&mut w.due);
-        let (busy, pix) = (self.busy.take(), self.pix.take());
+        let (busy, pix) = (self.busy.pop_back().map(|b| b.0), self.pix.take());
         // Not worth to tell another one about.
         if busy.is_none() && w.cost < 20_000 && due.iter().all(|d| d.there()) {
             let mut pix = pix.unwrap();
@@ -223,7 +251,7 @@ impl Surface {
         let soon = Arc::new(Soon::default());
         let to = soon.clone();
         after(&due, move || {
-            let mut pix = pix.unwrap_or_else(|| busy.unwrap().get().unwrap().lock().unwrap().take().unwrap().0);
+            let mut pix = pix.unwrap_or_else(|| busy.unwrap().get().unwrap().lock().unwrap().pix.take().unwrap());
             w.draw(&mut pix);
             to.set(make(Drawn { pix, part }));
         });
@@ -232,26 +260,69 @@ impl Surface {
 
     /// Until nothing is being drawn.
     fn wait(&mut self) {
-        let Some(b) = self.busy.take() else { return };
+        while self.busy.len() > 1 {
+            self.first();
+        }
+        let Some((b, _)) = self.busy.pop_front() else { return };
         b.wait();
-        let (pix, spare) = b.get().unwrap().lock().unwrap().take().unwrap();
-        (self.pix, self.spare) = (Some(pix), spare);
+        let left = std::mem::take(&mut *b.get().unwrap().lock().unwrap());
+        (self.pix, self.spare) = (left.pix, left.spare);
+    }
+
+    /// Until the first of those before the last one is drawn.
+    fn first(&mut self) {
+        let Some((b, _)) = self.busy.pop_front() else { return };
+        b.wait();
+        self.spare = std::mem::take(&mut b.get().unwrap().lock().unwrap().spare);
     }
 
     /// Draw what is queued, and go on meanwhile.
     fn send(&mut self) {
-        self.wait();
+        while self.busy.len() >= AHEAD || self.busy.len() > 1 && self.busy.iter().map(|b| b.1).sum::<usize>() + self.waiting.pixels > 2 * MAX_PIXELS {
+            self.first();
+        }
         let mut w = std::mem::replace(&mut self.waiting, std::mem::take(&mut self.spare));
         // Clips that come from it know from now on.
         w.clips.last().map(|c| c.settles());
-        let mut pix = self.pix.take().unwrap();
-        let due = std::mem::take(&mut w.due);
+        let before = self.busy.back().map(|b| b.0.clone());
+        let pix = self.pix.take();
+        let mut due = std::mem::take(&mut w.due);
+        due.extend(before.clone().map(|b| b as Arc<dyn Due>));
         let busy = Busy::default();
-        self.busy = Some(busy.clone());
+        self.busy.push_back((busy.clone(), w.pixels));
+        let draw = move |mut w: Waiting, lines: Vec<Vec<Line>>| {
+            let mut pix = pix.unwrap_or_else(|| before.unwrap().get().unwrap().lock().unwrap().pix.take().unwrap());
+            w.paint(&mut pix, lines);
+            busy.set(Mutex::new(Left { pix: Some(pix), spare: w }));
+        };
+        if due.iter().all(|d| d.there()) {
+            return after(&[], move || {
+                let lines = w.lines();
+                draw(w, lines);
+            });
+        }
+        // The lines can be made before it is its turn.
+        let ready: Arc<Soon<Mutex<Option<(Waiting, Vec<Vec<Line>>)>>>> = Default::default();
+        due.push(ready.clone());
+        let to = ready.clone();
         after(&due, move || {
-            w.draw(&mut pix);
-            busy.set(Mutex::new(Some((pix, w))));
+            let (w, lines) = ready.get().unwrap().lock().unwrap().take().unwrap();
+            draw(w, lines);
         });
+        after(&[], move || {
+            let lines = w.lines();
+            to.set(Mutex::new(Some((w, lines))));
+        });
+    }
+
+    /// The part `r` as it is now, on top of what is under the layer if that
+    /// is given; only the latter if `bare`.
+    pub fn copy(&mut self, r: IRect, under: Option<Arc<Soon<Pixmap>>>, bare: bool) -> Arc<Soon<Pixmap>> {
+        let to = Arc::new(Soon::default());
+        self.waiting.due.extend(under.clone().map(|u| u as Arc<dyn Due>));
+        self.waiting.copies.push(Copy { r, under, bare, to: to.clone() });
+        self.send();
+        to
     }
 
     /// Queue a filled path. `m` maps to layer pixels; `r` is the part to draw.
@@ -290,6 +361,13 @@ impl Surface {
         self.part = self.part.unite(&item.r);
         item.through.blend = through.blend;
         let w = &mut self.waiting;
+        if let (true, Some(u)) = (through.blend != BlendMode::SourceOver, &self.under) {
+            item.through.under = true;
+            if w.under.is_none() {
+                w.under = Some(u.clone());
+                w.due.push(u.clone());
+            }
+        }
         if let Some(m) = through.mask {
             let known = w.masks.iter().rposition(|k| k.same(&m));
             item.through.mask = known.unwrap_or_else(|| {
@@ -353,11 +431,17 @@ impl Surface {
 
 impl Waiting {
     fn draw(&mut self, pix: &mut Pixmap) {
-        if self.items.is_empty() && self.clips.is_empty() {
-            return;
-        }
-        let (w, h) = (pix.width() as usize, pix.height() as usize);
-        let small = self.cost < 150_000;
+        let lines = self.lines();
+        self.paint(pix, lines);
+    }
+
+    fn small(&self) -> bool {
+        self.cost < 150_000
+    }
+
+    /// Make lines of all shapes.
+    fn lines(&mut self) -> Vec<Vec<Line>> {
+        let small = self.small();
         let paths = &self.paths;
         let flatten = |(i, items): (usize, &mut [Item])| {
             let mut lines = Vec::new();
@@ -371,7 +455,7 @@ impl Waiting {
             }
             lines
         };
-        let lines: Vec<Vec<Line>> = if small {
+        if small {
             self.items.chunks_mut(SHARE).enumerate().map(flatten).collect()
         } else {
             let mut shares = Vec::new();
@@ -391,17 +475,60 @@ impl Waiting {
                 left = rest;
             }
             shares.into_par_iter().with_max_len(1).enumerate().map(flatten).collect()
-        };
+        }
+    }
+
+    /// Draw it, given its lines.
+    fn paint(&mut self, pix: &mut Pixmap, lines: Vec<Vec<Line>>) {
+        if !self.items.is_empty() || !self.clips.is_empty() {
+            self.paint_items(pix, lines);
+        }
+        for c in self.copies.drain(..) {
+            let mut b = super::pool::take(c.r.w as u32, c.r.h as u32).unwrap();
+            let all = IRect { x: 0, y: 0, w: pix.width() as i32, h: pix.height() as i32 };
+            let v = c.r.intersect(&all);
+            let (bw, pw) = (c.r.w as usize * 4, all.w as usize * 4);
+            if !v.is_empty() {
+                let under = c.under.as_ref().map(|u| u.get().unwrap().data());
+                let (from, n) = (v.x as usize * 4, v.w as usize * 4);
+                let rows = b.data_mut().par_chunks_exact_mut(bw).skip((v.y - c.r.y) as usize).take(v.h as usize);
+                rows.enumerate().with_min_len(64).for_each(|(y, d)| {
+                    let d = &mut d[(v.x - c.r.x) as usize * 4..][..n];
+                    let at = (v.y as usize + y) * pw + from;
+                    match under {
+                        Some(u) => {
+                            d.copy_from_slice(&u[at..at + n]);
+                            if !c.bare {
+                                over(d, &pix.data()[at..at + n]);
+                            }
+                        }
+                        None if c.bare => {}
+                        None => d.copy_from_slice(&pix.data()[at..at + n]),
+                    }
+                });
+            }
+            c.to.set(b);
+        }
+    }
+
+    fn paint_items(&mut self, pix: &mut Pixmap, lines: Vec<Vec<Line>>) {
+        let small = self.small();
+        let (w, h) = (pix.width() as usize, pix.height() as usize);
         let (items, masks, clips) = (&self.items, &self.masks, &self.clips);
-        let all = Queue { items, lines: &lines, masks, clips, w };
+        let under = self.under.as_ref().map(|u| u.get().unwrap().data());
+        let all = Queue { items, lines: &lines, masks, clips, w, under };
         let last = clips.last().filter(|c| c.settles());
         let mut sheet = last.map(|_| Sheet::new((w as u32, h as u32)));
         let px = pix.data_mut();
         if small && last.is_none() {
             TOOLS.with_borrow_mut(|s| WALK.with_borrow_mut(|k| {
-                k.begin(0, w, h);
+                // Only the rows that something is drawn in.
+                let top = items.iter().map(|i| i.r.y as usize).min().unwrap_or(0);
+                let end = items.iter().map(|i| (i.r.y + i.r.h) as usize).max().unwrap_or(0).min(h).max(top);
+                let px = &mut px[top * w * 4..end * w * 4];
+                k.begin(top, w, end - top);
                 for it in items {
-                    it.draw(s, k, &all, px, 0, h);
+                    it.draw(s, k, &all, px, top, end);
                 }
                 k.fine.settle(px);
             }));
@@ -453,6 +580,7 @@ impl Waiting {
         self.held.clear();
         self.pixels = 0;
         self.cost = 0;
+        self.under = None;
     }
 }
 
@@ -463,6 +591,7 @@ struct Queue<'a> {
     masks: &'a [Veil],
     clips: &'a [Arc<Clip>],
     w: usize,
+    under: Option<&'a [u8]>,
 }
 
 /// Which pixels of a band are final, as what is on top of them is opaque.
@@ -619,6 +748,7 @@ impl Item {
         let k = &*kept;
         let mask = (self.through.mask != NONE).then(|| &q.masks[self.through.mask as usize]);
         let mut seen: Vec<u8> = Vec::new();
+        let under = q.under.filter(|_| self.through.under);
         // Coverage of some pixels of a row, given their place in the layer.
         let mut put = |x: usize, y: usize, n: usize, cov: Cov| {
             let ink = ink(x, y, n);
@@ -635,15 +765,16 @@ impl Item {
                 }
             };
             if blend != BlendMode::SourceOver {
+                let under = |x: usize, n: usize| under.map(|u| &u[(y * q.w + x) * 4..][..n * 4]);
                 if !clip {
-                    return fine.mix(blend, &ink, px, y - top, x, n, cov, None);
+                    return fine.mix(blend, &ink, px, y - top, x, n, cov, None, under(x, n));
                 }
                 return k.inside(x, y, n, |a, b, m| {
                     let cov = match cov {
                         Cov::Run(_, k) => Cov::Run(b - a, k),
                         Cov::Cells(c) => Cov::Cells(&c[a - x..b - x]),
                     };
-                    fine.mix(blend, &ink.from(a - x), px, y - top, a, b - a, cov, m.map(|m| m.0))
+                    fine.mix(blend, &ink.from(a - x), px, y - top, a, b - a, cov, m.map(|m| m.0), under(a, b - a))
                 });
             }
             if !clip {

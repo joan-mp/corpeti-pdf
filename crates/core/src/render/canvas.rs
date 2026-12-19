@@ -96,7 +96,7 @@ struct Layer {
     knockout: bool,
     /// What lies under a non-isolated group, for blending with. Made when
     /// first needed: it cannot change while the group is open.
-    backdrop: Option<Pixmap>,
+    backdrop: Option<Arc<Soon<Pixmap>>>,
     /// How much of each pixel the elements cover, whatever their opacity.
     /// Kept for groups that are elements of a knockout group.
     shape: Option<Vec<u8>>,
@@ -312,12 +312,7 @@ impl Canvas {
         if r.is_empty() {
             return;
         }
-        let alone = self.alone(blend);
         let mask = self.draw_mask(smask);
-        if !alone {
-            let l = self.layers.last_mut().unwrap();
-            return draw(&mut l.pix, (l.rect.x, l.rect.y), blend, mask.as_ref());
-        }
         // The element by itself.
         let lr = self.top().rect;
         let crop = |m: Arc<Mask>| {
@@ -351,9 +346,7 @@ impl Canvas {
             }
         };
         let blends = blend != BlendMode::SourceOver && !self.top().isolated();
-        if blends {
-            self.make_backdrop(self.layers.len() - 1);
-        }
+        let under = blends.then(|| self.make_backdrop(self.layers.len() - 1));
         let l = self.layers.last_mut().unwrap();
         let (n, lw) = (r.w as usize * 4, lr.w as usize * 4);
         let at = |y: usize| (r.y - lr.y) as usize * lw + y * lw + (r.x - lr.x) as usize * 4;
@@ -367,7 +360,9 @@ impl Canvas {
         }
         let paint = PixmapPaint { opacity: 1.0, blend_mode: blend, quality: tiny_skia::FilterQuality::Nearest };
         let new = if blends {
-            let under = l.backdrop.as_ref().unwrap().data();
+            let under = under.as_ref().unwrap();
+            under.wait();
+            let under = under.get().unwrap().data();
             let mut t = Pixmap::new(r.w as u32, r.h as u32).unwrap();
             for (y, (t, o)) in t.data_mut().chunks_exact_mut(n).zip(own.data().chunks_exact(n)).enumerate() {
                 t.copy_from_slice(&under[at(y)..at(y) + n]);
@@ -416,38 +411,22 @@ impl Canvas {
     }
 
     /// Composite everything below layer `i`, as far as its groups let it see.
-    fn make_backdrop(&mut self, i: usize) {
-        if self.layers[i].backdrop.is_some() {
-            return;
-        }
-        let sees = i > 0 && !self.layers[i - 1].isolated();
-        if sees {
-            self.make_backdrop(i - 1);
+    fn make_backdrop(&mut self, i: usize) -> Arc<Soon<Pixmap>> {
+        if let Some(b) = &self.layers[i].backdrop {
+            return b.clone();
         }
         let r = self.layers[i].rect;
-        let mut b = Pixmap::new(r.w as u32, r.h as u32).unwrap();
-        if let Some(p) = i.checked_sub(1).map(|i| &mut self.layers[i]) {
-            let pr = p.rect;
-            let v = r.intersect(&pr);
-            p.pix.px();
-            let knockout = p.knockout;
-            let under = p.backdrop.take();
-            let (pw, w, n) = (pr.w as usize, r.w as usize, v.w as usize * 4);
-            for y in v.y..v.y + v.h {
-                let from = ((y - pr.y) as usize * pw + (v.x - pr.x) as usize) * 4;
-                let to = ((y - r.y) as usize * w + (v.x - r.x) as usize) * 4;
-                let d = &mut b.data_mut()[to..to + n];
-                if let Some(u) = under.as_ref().filter(|_| sees) {
-                    d.copy_from_slice(&u.data()[from..from + n]);
-                }
+        let b = match i.checked_sub(1) {
+            None => Arc::new(Soon::ready(pool::take(r.w as u32, r.h as u32).unwrap())),
+            Some(j) => {
+                let under = (!self.layers[j].isolated()).then(|| self.make_backdrop(j));
+                let p = &mut self.layers[j];
                 // Elements of a knockout group do not see each other.
-                if !knockout {
-                    over(d, &p.pix.px().data()[from..from + n]);
-                }
+                p.pix.copy(IRect { x: r.x - p.rect.x, y: r.y - p.rect.y, ..r }, under, p.knockout)
             }
-            p.backdrop = under;
-        }
-        self.layers[i].backdrop = Some(b);
+        };
+        self.layers[i].backdrop = Some(b.clone());
+        b
     }
 
     /// Whether elements need more than drawing in place.
@@ -456,22 +435,24 @@ impl Canvas {
         l.knockout || l.shape.is_some()
     }
 
-    /// Whether an element has to be drawn by itself first.
-    fn alone(&self, blend: BlendMode) -> bool {
-        self.special() || blend != BlendMode::SourceOver && !self.top().isolated()
+    /// Whether an element has to be drawn by itself first. Those that hide
+    /// what is under them in full (`solid`) replace it anyway, as they have to
+    /// in a knockout group.
+    fn alone(&self, solid: bool) -> bool {
+        let l = self.top();
+        l.shape.is_some() || l.knockout && !solid
     }
 
     /// Fill a path with a solid color, normal blending.
     #[allow(clippy::too_many_arguments)]
     pub fn fill_solid(&mut self, path: &UPath, m: &Matrix, bounds: IRect, even_odd: bool, rgb: [f32; 3], alpha: f32, blend: BlendMode, smask: Option<&Arc<SoftMask>>) {
-        self.fill_with(path, m, bounds, even_odd, alpha, blend, smask, &|_| Ink::Solid(SolidBlend::new(rgb, alpha)));
+        self.fill_with(path, m, bounds, even_odd, opacity(alpha) == 255, alpha, blend, smask, &|_| Ink::Solid(SolidBlend::new(rgb, alpha)));
     }
 
     /// Fill a path with premultiplied pixels that cover `area`, normal blending.
     #[allow(clippy::too_many_arguments)]
-    pub fn fill_pixels(&mut self, path: &UPath, m: &Matrix, area: IRect, even_odd: bool, data: Vec<u8>, alpha: f32, blend: BlendMode, smask: Option<&Arc<SoftMask>>) {
-        let px: Arc<dyn Texels> = Arc::new(data);
-        self.fill_with(path, m, area, even_odd, alpha, blend, smask, &|(ox, oy)| Ink::Pixels(Picture { px: px.clone(), rect: IRect { x: area.x - ox, y: area.y - oy, ..area }, alpha: opacity(alpha) }));
+    pub(super) fn fill_pixels(&mut self, path: &UPath, m: &Matrix, area: IRect, even_odd: bool, px: Arc<dyn Texels>, alpha: f32, blend: BlendMode, smask: Option<&Arc<SoftMask>>) {
+        self.fill_with(path, m, area, even_odd, false, alpha, blend, smask, &|(ox, oy)| Ink::Pixels(Picture { px: px.clone(), rect: IRect { x: area.x - ox, y: area.y - oy, ..area }, alpha: opacity(alpha) }));
     }
 
     /// Fill a path with an image, normal blending. `to_device` is where its
@@ -480,7 +461,7 @@ impl Canvas {
     pub(super) fn fill_image(&mut self, path: &UPath, m: &Matrix, px: Arc<dyn Texels>, size: (u32, u32), to_device: &Matrix, smooth: bool, alpha: f32, blend: BlendMode, smask: Option<&Arc<SoftMask>>) {
         let Some(inv) = to_device.invert() else { return };
         let bounds = IRect::from_rect(&path.device_bounds(m));
-        self.fill_with(path, m, bounds, false, alpha, blend, smask, &|(ox, oy)| Ink::Image(Image { px: px.clone(), size, to_image: Matrix::translate(ox as f64, oy as f64).then(&inv), smooth, alpha: opacity(alpha), tint: None }));
+        self.fill_with(path, m, bounds, false, false, alpha, blend, smask, &|(ox, oy)| Ink::Image(Image { px: px.clone(), size, to_image: Matrix::translate(ox as f64, oy as f64).then(&inv), smooth, alpha: opacity(alpha), tint: None }));
     }
 
     /// The same for one that may not be decoded yet, on the unit square of
@@ -490,34 +471,36 @@ impl Canvas {
         let Some(inv) = unit.invert() else { return };
         let bounds = IRect::from_rect(&path.device_bounds(m));
         let sides = (unit.a.hypot(unit.b), unit.c.hypot(unit.d));
-        self.fill_with(path, m, bounds, false, alpha, blend, smask, &|(ox, oy)| Ink::Later(img.clone(), Place { to_unit: Matrix::translate(ox as f64, oy as f64).then(&inv), sides, tint, alpha: opacity(alpha) }));
+        self.fill_with(path, m, bounds, false, false, alpha, blend, smask, &|(ox, oy)| Ink::Later(img.clone(), Place { to_unit: Matrix::translate(ox as f64, oy as f64).then(&inv), sides, tint, alpha: opacity(alpha) }));
     }
 
-    /// `ink` is what to paint with, given the place of the surface.
+    /// `ink` is what to paint with, given the place of the surface; `solid` if
+    /// nothing shows through it.
     #[allow(clippy::too_many_arguments)]
-    fn fill_with(&mut self, path: &UPath, m: &Matrix, bounds: IRect, even_odd: bool, alpha: f32, blend: BlendMode, smask: Option<&Arc<SoftMask>>, ink: &dyn Fn((i32, i32)) -> Ink) {
-        let Some((r, through)) = self.solid_target(bounds, blend, smask) else { return };
+    fn fill_with(&mut self, path: &UPath, m: &Matrix, bounds: IRect, even_odd: bool, solid: bool, alpha: f32, blend: BlendMode, smask: Option<&Arc<SoftMask>>, ink: &dyn Fn((i32, i32)) -> Ink) {
+        let Some((r, through, alone)) = self.solid_target(bounds, solid, blend, smask) else { return };
         let fill = |s: &mut Surface, (ox, oy): (i32, i32), through| {
             let m = m.then(&Matrix::translate(-ox as f64, -oy as f64));
             s.fill(path, &m, IRect { x: r.x - ox, y: r.y - oy, ..r }, even_odd, ink((ox, oy)), through);
         };
-        if self.alone(blend) {
+        if alone {
             return self.element(r, alpha, blend, smask, None, &|s, o, blend, mask| fill(s, o, Through { clip: None, mask: mask.cloned().map(Veil::Whole), blend }));
         }
         let l = self.layers.last_mut().unwrap();
         fill(&mut l.pix, (l.rect.x, l.rect.y), through);
     }
 
-    /// Stroke a path with a solid color. It stays within `bounds`.
+    /// Stroke a path with a solid color. It stays within `bounds`. `solid` if
+    /// it has no opacity: `alpha` also stands for the width of thin lines.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn stroke(&mut self, path: &UPath, pen: Pen, bounds: IRect, rgb: [f32; 3], alpha: f32, blend: BlendMode, smask: Option<&Arc<SoftMask>>) {
-        let Some((r, through)) = self.solid_target(bounds, blend, smask) else { return };
+    pub(super) fn stroke(&mut self, path: &UPath, pen: Pen, bounds: IRect, rgb: [f32; 3], solid: bool, alpha: f32, blend: BlendMode, smask: Option<&Arc<SoftMask>>) {
+        let Some((r, through, alone)) = self.solid_target(bounds, solid, blend, smask) else { return };
         let pen = Arc::new(pen);
         let stroke = |s: &mut Surface, (ox, oy): (i32, i32), through| {
             let m = pen.on.then(&Matrix::translate(-ox as f64, -oy as f64));
             s.stroke(path, pen.clone(), &m, IRect { x: r.x - ox, y: r.y - oy, ..r }, Ink::Solid(SolidBlend::new(rgb, alpha)), through);
         };
-        if self.alone(blend) {
+        if alone {
             return self.element(r, alpha, blend, smask, None, &|s, o, blend, mask| stroke(s, o, Through { clip: None, mask: mask.cloned().map(Veil::Whole), blend }));
         }
         let l = self.layers.last_mut().unwrap();
@@ -526,11 +509,11 @@ impl Canvas {
 
     /// Draw a coverage mask at `rect` in a solid color.
     pub(super) fn draw_glyph(&mut self, g: Arc<super::GlyphMask>, rect: IRect, rgb: [f32; 3], alpha: f32, blend: BlendMode, smask: Option<&Arc<SoftMask>>) {
-        let Some((r, mask)) = self.solid_target(rect, blend, smask) else { return };
+        let Some((r, mask, alone)) = self.solid_target(rect, opacity(alpha) == 255, blend, smask) else { return };
         let glyph = |s: &mut Surface, (ox, oy): (i32, i32), through| {
             s.glyph(g.clone(), (rect.x - ox, rect.y - oy), IRect { x: r.x - ox, y: r.y - oy, ..r }, Ink::Solid(SolidBlend::new(rgb, alpha)), through);
         };
-        if self.alone(blend) {
+        if alone {
             return self.element(r, alpha, blend, smask, None, &|s, o, blend, mask| glyph(s, o, Through { clip: None, mask: mask.cloned().map(Veil::Whole), blend }));
         }
         let l = self.layers.last_mut().unwrap();
@@ -539,17 +522,23 @@ impl Canvas {
 
     /// The visible part of `bounds` and what to draw it through. A
     /// rectangular clip needs nothing.
-    fn solid_target(&mut self, bounds: IRect, blend: BlendMode, smask: Option<&Arc<SoftMask>>) -> Option<(IRect, Through)> {
+    /// The last one tells if the element has to be drawn by itself.
+    fn solid_target(&mut self, bounds: IRect, solid: bool, blend: BlendMode, smask: Option<&Arc<SoftMask>>) -> Option<(IRect, Through, bool)> {
         let r = bounds.intersect(&self.clip_rect()).intersect(&self.top().rect);
         if r.is_empty() {
             return None;
         }
-        if self.alone(blend) {
-            return Some((r, Through::default()));
+        if self.alone(solid && blend == BlendMode::SourceOver && smask.is_none()) {
+            return Some((r, Through::default(), true));
+        }
+        let l = self.top();
+        if blend != BlendMode::SourceOver && !l.isolated() && l.pix.under.is_none() {
+            let under = self.make_backdrop(self.layers.len() - 1);
+            self.layers.last_mut().unwrap().pix.under = Some(under);
         }
         let l = self.top();
         let through = Through { clip: l.clips.last().unwrap().path.clone(), mask: smask.map(|m| Veil::Soft(m.clone(), (l.rect.x, l.rect.y))), blend };
-        Some((r, through))
+        Some((r, through, false))
     }
 
     /// Composite a premultiplied RGBA buffer covering device rect `r`.
@@ -561,7 +550,7 @@ impl Canvas {
         if data.len() != r.w as usize * r.h as usize * 4 {
             return;
         }
-        if !self.alone(blend) {
+        if !self.special() {
             return self.draw_pixels(r, r, Arc::new(data), alpha, blend, smask);
         }
         let Some(pm) = Pixmap::from_vec(data, size) else { return };
@@ -571,7 +560,7 @@ impl Canvas {
     /// The same, whenever it is needed. Only `part` of
     /// it is not empty.
     fn draw_pixels(&mut self, r: IRect, part: IRect, px: Arc<dyn Texels>, alpha: f32, blend: BlendMode, smask: Option<&Arc<SoftMask>>) {
-        let Some((part, through)) = self.solid_target(part, blend, smask) else { return };
+        let Some((part, through, _)) = self.solid_target(part, false, blend, smask) else { return };
         let l = self.layers.last_mut().unwrap();
         let to = |r: IRect| IRect { x: r.x - l.rect.x, y: r.y - l.rect.y, ..r };
         l.pix.picture(Picture { px, rect: to(r), alpha: opacity(alpha) }, to(part), through);
@@ -614,7 +603,7 @@ impl Canvas {
         below.clips.truncate(l.parent_clip_depth.max(1));
         let (r, shape) = (l.rect, l.shape);
         let Some(shape) = shape else {
-            if !self.alone(blend) {
+            if !self.special() {
                 let d = coming(l.pix, &Default::default());
                 let part = IRect { x: d.part.x + r.x, y: d.part.y + r.y, ..d.part };
                 return self.draw_pixels(r, part, Arc::new(d), alpha, blend, smask.as_ref());

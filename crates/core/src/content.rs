@@ -36,7 +36,7 @@ pub struct InlineImage {
 
 impl<'a> ContentLexer<'a> {
     pub fn new(src: Box<dyn Read + Send + 'a>) -> Self {
-        ContentLexer { src: Some(src), buf: Vec::with_capacity(WINDOW), pos: 0, eof: false, consumed: 0, hit_end: false }
+        ContentLexer { src: Some(src), buf: Vec::new(), pos: 0, eof: false, consumed: 0, hit_end: false }
     }
 
     pub fn from_bytes(data: Vec<u8>) -> Self {
@@ -528,7 +528,7 @@ impl<'a> PipedOps<'a> {
                     ready.pop_front()?
                 }
                 Batches::Lexed(lex) => {
-                    let mut b = self.cur.take().unwrap_or_default();
+                    let mut b = self.cur.take().or_else(|| SPARE.with_borrow_mut(|s| s.pop())).unwrap_or_default();
                     if b.fill(lex.as_mut()?) {
                         *lex = None;
                     }
@@ -540,6 +540,26 @@ impl<'a> PipedOps<'a> {
             self.piece = 0;
         }
         Some(())
+    }
+}
+
+thread_local! {
+    /// Batches of forms that are through. Pages can have tens of thousands.
+    static SPARE: std::cell::RefCell<Vec<OpBatch>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Drop for PipedOps<'_> {
+    fn drop(&mut self) {
+        let Some(mut b) = self.cur.take().filter(|b| b.args.capacity() < 1 << 16 && matches!(self.from, Batches::Lexed(_))) else { return };
+        b.args.clear();
+        b.images.clear();
+        // The thread may be ending.
+        let _ = SPARE.try_with(|s| {
+            let mut s = s.borrow_mut();
+            if s.len() < 8 {
+                s.push(b);
+            }
+        });
     }
 }
 

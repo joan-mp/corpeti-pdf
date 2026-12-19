@@ -90,6 +90,9 @@ fn arena(args: &[String]) {
     }
 }
 
+#[global_allocator]
+static ALLOC: corpeti_core::alloc::Large = corpeti_core::alloc::Large;
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {

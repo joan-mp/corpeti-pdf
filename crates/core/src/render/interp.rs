@@ -3,6 +3,7 @@
 use super::canvas::{Canvas, IRect, LayerKind, SoftMask};
 use super::pen::Pen;
 use super::path::{Seg, UPath};
+use super::sample::Texels;
 use super::ResourceCache;
 use crate::color::ColorSpace;
 use crate::content::{ContentLexer, OpStream};
@@ -290,6 +291,14 @@ impl<'a> Interp<'a> {
 
     fn encoded_len(&self, s: &Stream) -> usize {
         s.dict.get("Length").and_then(|o| self.doc.resolve(o).as_f64()).unwrap_or(0.0) as usize
+    }
+
+    fn run_form_stream(&mut self, s: &Stream) {
+        let size = self.encoded_len(s);
+        if size < 64 << 10 {
+            return self.run(&mut crate::content::PipedOps::lexing(self.doc.content(s)));
+        }
+        self.run_stream(self.doc.stream_reader(s).0, size);
     }
 
     /// Run content. Large ones are decoded and read on other cores meanwhile.
@@ -837,13 +846,9 @@ impl<'a> Interp<'a> {
         self.gs.ctm = Matrix::IDENTITY;
         self.gs.line_width = 1.0;
         self.gs.dash_phase = phase * scale;
-        let alpha = self.gs.stroke_alpha;
         // Thinner lines are lighter, but less so than their area says.
-        if width > 0.0 {
-            self.gs.stroke_alpha *= (width * scale).min(1.0).sqrt() as f32;
-        }
-        self.stroke_with(path, Some(ctm));
-        self.gs.stroke_alpha = alpha;
+        let light = if width > 0.0 { (width * scale).min(1.0).sqrt() as f32 } else { 1.0 };
+        self.stroke_with(path, Some(ctm), light);
         self.gs.ctm = ctm;
         self.gs.line_width = width;
         self.gs.dash = dash;
@@ -851,16 +856,17 @@ impl<'a> Interp<'a> {
     }
 
     fn stroke_exact(&mut self, path: &UPath) {
-        self.stroke_with(path, None);
+        self.stroke_with(path, None, 1.0);
     }
 
     /// Stroke. If `snap` is given, it takes the path to where it is to be
-    /// stroked, and upright lines there are put on pixels.
-    fn stroke_with(&mut self, path: &UPath, snap: Option<Matrix>) {
+    /// stroked, and upright lines there are put on pixels. `light` is how much
+    /// of its color it has for being thin.
+    fn stroke_with(&mut self, path: &UPath, snap: Option<Matrix>, light: f32) {
         let ctm = self.gs.ctm;
         let scale = ctm.expansion();
         let lw = self.gs.line_width;
-        let mut alpha = self.gs.stroke_alpha;
+        let mut alpha = self.gs.stroke_alpha * light;
         let mut dev_w = lw * scale;
         // Culling with stroke expansion.
         let mut b = path.device_bounds(&snap.unwrap_or(ctm));
@@ -969,7 +975,7 @@ impl<'a> Interp<'a> {
             };
             crate::trace("accumulation stroke", t0);
             let mask = super::GlyphMask { dx: 0, dy: 0, w: area.w, h: area.h, cov };
-            self.canvas.draw_glyph(Arc::new(mask), area, self.out(self.gs.stroke.rgb), self.gs.stroke_alpha, self.gs.blend, sm.as_ref());
+            self.canvas.draw_glyph(Arc::new(mask), area, self.out(self.gs.stroke.rgb), self.gs.stroke_alpha * light, self.gs.blend, sm.as_ref());
             return;
         }
         let (rgb, blend) = (self.out(self.gs.stroke.rgb), self.gs.blend);
@@ -990,7 +996,7 @@ impl<'a> Interp<'a> {
             });
             Pen { to: Matrix::IDENTITY, on: ctm, snap: false, width: uw as f32, miter: self.gs.miter as f32, cap: self.gs.cap, join: self.gs.join, dash, scale: (scale as f32).clamp(1e-3, 1e4), seen: Rect::INFINITE }
         };
-        self.canvas.stroke(path, pen, IRect::from_rect(&b), rgb, alpha, blend, sm.as_ref());
+        self.canvas.stroke(path, pen, IRect::from_rect(&b), rgb, self.gs.stroke_alpha >= 1.0, alpha, blend, sm.as_ref());
     }
 
     // ------------------------------------------------------------------ text
@@ -1354,9 +1360,8 @@ impl<'a> Interp<'a> {
             self.forms.push(r);
         }
         self.depth += 1;
-        let (reader, _) = self.doc.stream_reader(s);
         let marked = std::mem::take(&mut self.marked);
-        self.run_stream(reader, self.encoded_len(s));
+        self.run_form_stream(s);
         // Sections cannot outlive the form.
         self.marked = marked;
         self.hidden = 0;
@@ -1499,8 +1504,7 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
-            let (reader, _) = self.doc.stream_reader(s);
-            let mut lex = ContentLexer::new(reader);
+            let mut lex = self.doc.content(s);
             sub.run(&mut lex);
             if sub.cancelled {
                 self.cancelled = true;
@@ -1633,7 +1637,9 @@ impl<'a> Interp<'a> {
         let mut paint = Paint::default();
         paint.anti_alias = true;
         let area = IRect::from_rect(&p.device_bounds(&ctm)).intersect(&self.canvas.clip_rect());
-        let Some(mut buf) = self.pattern_pixels(area) else { return };
+        let Some(px) = self.pattern_pixels(area) else { return };
+        px.due().iter().for_each(|d| d.wait());
+        let mut buf = px.rgba().to_vec();
         let Some(mut cut) = Pixmap::new(area.w as u32, area.h as u32) else { return };
         let off = Transform::from_translate(-area.x as f32, -area.y as f32);
         paint.shader = tiny_skia::Pattern::new(pm, tiny_skia::SpreadMode::Pad, quality, 1.0, ts_of(&im));
@@ -1705,7 +1711,7 @@ impl<'a> Interp<'a> {
     }
 
     /// The current fill pattern over a part of the page.
-    fn pattern_pixels(&mut self, area: IRect) -> Option<Vec<u8>> {
+    fn pattern_pixels(&mut self, area: IRect) -> Option<Arc<dyn Texels>> {
         if area.is_empty() {
             return None;
         }
@@ -1728,13 +1734,21 @@ impl<'a> Interp<'a> {
             self.forms.extend(pid);
             let b = self.render_tiling(&po, pid, &m, area);
             self.forms.truncate(open);
-            b?
+            match b? {
+                Ok(px) => px,
+                Err(canvas) => match &self.images {
+                    // Nobody has to wait for it.
+                    Some(i) if self.gs.transfer.is_none() => return Some(Arc::new(canvas.into_coming(&i.cancel))),
+                    _ => canvas.into_pixmap().take(),
+                },
+            }
         };
         self.out_pixels(&mut buf);
-        Some(buf)
+        Some(Arc::new(buf))
     }
 
-    fn render_tiling(&mut self, po: &Object, pid: Option<ObjRef>, m: &Matrix, area: IRect) -> Option<Vec<u8>> {
+    /// The pixels, or what they still are to be drawn on.
+    fn render_tiling(&mut self, po: &Object, pid: Option<ObjRef>, m: &Matrix, area: IRect) -> Option<Result<Vec<u8>, Canvas>> {
         let s = po.as_stream()?.clone();
         let d = &s.dict;
         let bbox = d.get("BBox").and_then(|o| self.doc.resolve(o).f64_array()).and_then(|v| Rect::from_slice(&v))?;
@@ -1757,7 +1771,7 @@ impl<'a> Interp<'a> {
             for p in out.chunks_exact_mut(4) {
                 p.copy_from_slice(&px);
             }
-            return Some(out);
+            return Some(Ok(out));
         }
         // Few large cells over the area: paint the visible copies directly, at
         // their true transform (keeps nested patterns exact at any zoom).
@@ -1772,7 +1786,7 @@ impl<'a> Interp<'a> {
             if !keep && (c.len() <= 16 || cw * ch >= (area.w as f64 * area.h as f64) / 4.0) {
                 let mut canvas = Canvas::new(area.w as u32, area.h as u32, None)?;
                 self.paint_pattern_copies(&s, paint_type, &mut canvas, &local, bbox, xstep, ystep, c);
-                return Some(canvas.into_pixmap().take());
+                return Some(Err(canvas));
             }
         }
         // Many cells: render one into a tile and repeat it. Unless the tile
@@ -1808,7 +1822,7 @@ impl<'a> Interp<'a> {
         let Some(inv) = Matrix::new(xstep, 0.0, 0.0, ystep, bbox.x0, bbox.y0).then(m).invert() else { return None };
         let to_cell = Matrix::translate(area.x as f64, area.y as f64).then(&inv);
         super::tile::repeat(tile.data().as_chunks().0, (tw, th), &to_cell, k, area.w as usize, &mut out);
-        Some(out)
+        Some(Ok(out))
     }
 
     /// Rasterize one pattern cell into a `tw` x `th` pixmap (y up in pattern space).
@@ -1857,8 +1871,7 @@ impl<'a> Interp<'a> {
             p.rect(bbox.x0, bbox.y0, bbox.width(), bbox.height());
             sub.canvas.clip_path_aa(&p, &ctm, FillRule::Winding, copies.len() == 1);
             if !sub.canvas.clip_is_empty() {
-                let (reader, _) = self.doc.stream_reader(s);
-                let mut lex = ContentLexer::new(reader);
+                let mut lex = self.doc.content(s);
                 sub.run(&mut lex);
             }
             sub.canvas.restore_to(base_depth);
@@ -1978,8 +1991,7 @@ impl<'a> Interp<'a> {
             self.forms.push(r);
         }
         self.depth += 1;
-        let (reader, _) = self.doc.stream_reader(s);
-        self.run_stream(reader, self.encoded_len(s));
+        self.run_form_stream(s);
         self.depth -= 1;
         if id.is_some() {
             self.forms.pop();
