@@ -6,6 +6,7 @@ use super::fill::SolidBlend;
 use super::later::{Due, Later, Soon};
 use super::pool;
 use super::path::UPath;
+use super::pen::Pen;
 use super::sample::{Coming, Image, Place, Texels};
 use super::surface::{Paint as Ink, Picture, Surface, Through, Veil};
 use crate::geom::Matrix;
@@ -505,6 +506,22 @@ impl Canvas {
         }
         let l = self.layers.last_mut().unwrap();
         fill(&mut l.pix, (l.rect.x, l.rect.y), through);
+    }
+
+    /// Stroke a path with a solid color. It stays within `bounds`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stroke(&mut self, path: &UPath, pen: Pen, bounds: IRect, rgb: [f32; 3], alpha: f32, blend: BlendMode, smask: Option<&Arc<SoftMask>>) {
+        let Some((r, through)) = self.solid_target(bounds, blend, smask) else { return };
+        let pen = Arc::new(pen);
+        let stroke = |s: &mut Surface, (ox, oy): (i32, i32), through| {
+            let m = pen.on.then(&Matrix::translate(-ox as f64, -oy as f64));
+            s.stroke(path, pen.clone(), &m, IRect { x: r.x - ox, y: r.y - oy, ..r }, Ink::Solid(SolidBlend::new(rgb, alpha)), through);
+        };
+        if self.alone(blend) {
+            return self.element(r, alpha, blend, smask, None, &|s, o, blend, mask| stroke(s, o, Through { clip: None, mask: mask.cloned().map(Veil::Whole), blend }));
+        }
+        let l = self.layers.last_mut().unwrap();
+        stroke(&mut l.pix, (l.rect.x, l.rect.y), through);
     }
 
     /// Draw a coverage mask at `rect` in a solid color.

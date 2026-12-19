@@ -10,6 +10,7 @@ use super::fill::{div255, Colors, Ink, Cov, Line, Scratch, Shape, SolidBlend};
 use super::later::{after, Due, Later, Soon};
 use super::sample::{Drawn, Image, Place, Samples, Texels};
 use super::path::{Piece, UPath};
+use super::pen::Pen;
 use super::GlyphMask;
 use crate::geom::Matrix;
 use rayon::prelude::*;
@@ -21,6 +22,8 @@ enum What {
     /// A path as it came: lines are only made from it when it is drawn,
     /// on whatever core is free.
     Path(Piece, Matrix, bool),
+    /// The same for a stroke. The matrix is for its outline.
+    Stroke(Piece, Arc<Pen>, Matrix),
     /// With the group of lines it is in.
     Shape(Shape, u32),
     Nothing,
@@ -126,8 +129,10 @@ const BAND: usize = 32;
 /// Lines queued before drawing: bounds the queue's memory.
 const MAX_LINES: usize = 1 << 18;
 const MAX_ITEMS: usize = 1 << 16;
-/// Items whose lines are made together.
+/// Items whose lines are made together: at most so many, and no more once
+/// they take this many nanoseconds.
 const SHARE: usize = 512;
+const SHARE_COST: usize = 100_000;
 const MAX_MASKS: usize = 64;
 /// Bytes of pictures and masks.
 const MAX_PIXELS: usize = 64 << 20;
@@ -259,6 +264,16 @@ impl Surface {
         self.push(Item { what: What::Path(piece, *m, even_odd), r, origin: (r.x, r.y), ink, through: Within::ALL }, through, cost);
     }
 
+    /// Queue a stroke; `m` takes its outline to layer pixels.
+    pub fn stroke(&mut self, path: &UPath, pen: Arc<Pen>, m: &Matrix, r: IRect, ink: Paint, through: Through) {
+        let paths = &mut self.waiting.paths;
+        let from = paths.begin();
+        paths.append_all(path);
+        let piece = paths.piece(from);
+        let cost = 500 + path.len() * if pen.dash.is_some() { 1000 } else { 250 } + r.h as usize * (20 + r.w as usize / 32);
+        self.push(Item { what: What::Stroke(piece, pen, *m), r, origin: (r.x, r.y), ink, through: Within::ALL }, through, cost);
+    }
+
     /// Queue a glyph whose mask starts at `origin`; `r` is the part to draw.
     pub fn glyph(&mut self, g: Arc<GlyphMask>, origin: (i32, i32), r: IRect, ink: Paint, through: Through) {
         let cost = 50 + r.h as usize * (10 + r.w as usize / 16);
@@ -347,16 +362,35 @@ impl Waiting {
         let flatten = |(i, items): (usize, &mut [Item])| {
             let mut lines = Vec::new();
             for it in items {
-                if let What::Path(p, m, even_odd) = &it.what {
-                    it.what = Shape::new(paths.part(p), m, it.r, *even_odd, &mut lines).map_or(What::Nothing, |s| What::Shape(s, i as u32));
-                }
+                let shape = match &it.what {
+                    What::Path(p, m, even_odd) => Shape::new(paths.part(p), m, it.r, *even_odd, &mut lines),
+                    What::Stroke(p, pen, m) => pen.outline(&paths.copy(p)).and_then(|u| Shape::new(u.segments(), m, it.r, false, &mut lines)),
+                    _ => continue,
+                };
+                it.what = shape.map_or(What::Nothing, |s| What::Shape(s, i as u32));
             }
             lines
         };
         let lines: Vec<Vec<Line>> = if small {
             self.items.chunks_mut(SHARE).enumerate().map(flatten).collect()
         } else {
-            self.items.par_chunks_mut(SHARE).enumerate().map(flatten).collect()
+            let mut shares = Vec::new();
+            let mut left = &mut self.items[..];
+            while !left.is_empty() {
+                let (mut n, mut cost) = (0, 0);
+                while n < left.len().min(SHARE) && cost < SHARE_COST {
+                    cost += match &left[n].what {
+                        What::Path(p, ..) => 100 + p.len() * 20,
+                        What::Stroke(p, ..) => 500 + p.len() * 250,
+                        _ => 10,
+                    };
+                    n += 1;
+                }
+                let (share, rest) = left.split_at_mut(n);
+                shares.push(share);
+                left = rest;
+            }
+            shares.into_par_iter().with_max_len(1).enumerate().map(flatten).collect()
         };
         let (items, masks, clips) = (&self.items, &self.masks, &self.clips);
         let all = Queue { items, lines: &lines, masks, clips, w };
@@ -628,7 +662,7 @@ impl Item {
         };
         let (x0, n) = (r.x as usize, r.w as usize);
         match &self.what {
-            What::Path(..) | What::Nothing => {}
+            What::Path(..) | What::Stroke(..) | What::Nothing => {}
             What::Rect => (ya..yb).for_each(|y| put(x0, y, n, Cov::Run(n, 255))),
             What::Shape(shape, _) if shape.full => (ya..yb).for_each(|y| put(x0, y, n, Cov::Run(n, 255))),
             What::Shape(shape, g) => {

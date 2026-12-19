@@ -5,6 +5,7 @@ mod canvas;
 mod clip;
 mod interp;
 pub mod path;
+mod pen;
 mod annots;
 mod fill;
 mod layers;

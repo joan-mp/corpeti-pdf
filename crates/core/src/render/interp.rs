@@ -1,6 +1,7 @@
 //! Content stream interpreter: graphics state machine driving the canvas.
 
 use super::canvas::{Canvas, IRect, LayerKind, SoftMask};
+use super::pen::Pen;
 use super::path::{Seg, UPath};
 use super::ResourceCache;
 use crate::color::ColorSpace;
@@ -829,9 +830,6 @@ impl<'a> Interp<'a> {
         if self.fine || path.len() > 20_000 || self.gs.line_width * ctm.max_scale() >= 1.0 {
             return self.stroke_exact(path);
         }
-        let Some(dp) = path.to_device(&ctm, &self.device_rect) else { return };
-        let mut line = UPath::from_skia(&dp);
-        line.snap_to_pixels();
         // The same stroke in device space, where its width is even.
         let scale = ctm.expansion();
         let dash = Arc::new(self.gs.dash.iter().map(|d| d * scale).collect());
@@ -844,7 +842,7 @@ impl<'a> Interp<'a> {
         if width > 0.0 {
             self.gs.stroke_alpha *= (width * scale).min(1.0).sqrt() as f32;
         }
-        self.stroke_exact(&line);
+        self.stroke_with(path, Some(ctm));
         self.gs.stroke_alpha = alpha;
         self.gs.ctm = ctm;
         self.gs.line_width = width;
@@ -853,14 +851,21 @@ impl<'a> Interp<'a> {
     }
 
     fn stroke_exact(&mut self, path: &UPath) {
+        self.stroke_with(path, None);
+    }
+
+    /// Stroke. If `snap` is given, it takes the path to where it is to be
+    /// stroked, and upright lines there are put on pixels.
+    fn stroke_with(&mut self, path: &UPath, snap: Option<Matrix>) {
         let ctm = self.gs.ctm;
         let scale = ctm.expansion();
         let lw = self.gs.line_width;
         let mut alpha = self.gs.stroke_alpha;
         let mut dev_w = lw * scale;
         // Culling with stroke expansion.
-        let mut b = path.device_bounds(&ctm);
-        let pad = dev_w.max(1.0) * self.gs.miter.max(1.0);
+        let mut b = path.device_bounds(&snap.unwrap_or(ctm));
+        // Corners, the ends of square caps, and what pixels take.
+        let pad = dev_w.max(1.0) * self.gs.miter.max(1.5) + snap.map_or(0.0, |_| 1.0);
         b = Rect::new(b.x0 - pad, b.y0 - pad, b.x1 + pad, b.y1 + pad);
         let clip = self.canvas.clip_rect();
         let cr = Rect::new(clip.x as f64, clip.y as f64, (clip.x + clip.w) as f64, (clip.y + clip.h) as f64);
@@ -879,7 +884,7 @@ impl<'a> Interp<'a> {
             let on: f64 = pat.iter().step_by(2).sum();
             if period <= 0.0 {
                 // Degenerate dash array: solid.
-            } else if period * scale < 2.0 || path_length(path) / period > 2.0e5 {
+            } else if period * scale < 2.0 || path_length(path) * snap.map_or(1.0, |m| m.expansion()) / period > 2.0e5 {
                 alpha *= (on / period) as f32;
             } else {
                 let dv: Vec<f32> = pat.iter().map(|&v| (v * scale) as f32).collect();
@@ -889,6 +894,12 @@ impl<'a> Interp<'a> {
         if alpha <= 0.0 {
             return;
         }
+        let own = snap.filter(|_| self.gs.stroke.pattern.is_some()).and_then(|m| path.to_device(&m, &self.device_rect)).map(|p| {
+            let mut u = UPath::from_skia(&p);
+            u.snap_to_pixels();
+            u
+        });
+        let path = own.as_ref().unwrap_or(path);
         if self.gs.stroke.pattern.is_some() {
             let Some(up) = path.to_device(&Matrix::IDENTITY, &Rect::INFINITE) else { return };
             let st = tiny_skia::Stroke {
@@ -916,7 +927,7 @@ impl<'a> Interp<'a> {
             return;
         }
         // Single segments: the stroke is a parallelogram, exact at any width.
-        if dash.is_none() && dev_w > 0.0 && self.gs.cap != tiny_skia::LineCap::Round {
+        if snap.is_none() && dash.is_none() && dev_w > 0.0 && self.gs.cap != tiny_skia::LineCap::Round {
             if let Some(quads) = path.segment_quad(lw, self.gs.cap == tiny_skia::LineCap::Square) {
                 let sm = self.gs.smask.clone();
                 let mut b = quads.device_bounds(&ctm);
@@ -961,44 +972,25 @@ impl<'a> Interp<'a> {
             self.canvas.draw_glyph(Arc::new(mask), area, self.out(self.gs.stroke.rgb), self.gs.stroke_alpha, self.gs.blend, sm.as_ref());
             return;
         }
-        if (conformal || lw * scale < 1.0) && !huge {
-            let Some(dp) = path.to_device(&ctm, &self.device_rect) else { return };
-            let mut st = tiny_skia::Stroke { width: dev_w as f32, miter_limit: self.gs.miter as f32, line_cap: self.gs.cap, line_join: self.gs.join, dash: None };
-            st.dash = dash;
-            let (width, alpha) = if true_w > 0.0 { (true_w, true_alpha) } else { (dev_w, alpha) };
-            {
-                let dashed = st.dash.as_ref().map(|d| dp.dash(d, 1.0));
-                let line = match &dashed {
-                    Some(Some(p)) => p,
-                    Some(None) => return,
-                    None => &dp,
-                };
-                st.dash = None;
-                st.width = width as f32;
-                let thin = if width <= 4.0 { super::path::flat(line) } else { None };
-                let Some(outline) = thin.as_ref().unwrap_or(line).stroke(&st, 1.0) else { return };
-                let u = UPath::from_skia(&outline);
-                let b = u.device_bounds(&Matrix::IDENTITY);
-                self.canvas.fill_solid(&u, &Matrix::IDENTITY, IRect::from_rect(&b), false, self.out(self.gs.stroke.rgb), alpha, self.gs.blend, sm.as_ref());
-            }
+        let (rgb, blend) = (self.out(self.gs.stroke.rgb), self.gs.blend);
+        let pen = if (conformal || lw * scale < 1.0) && !huge {
+            let (width, a) = if true_w > 0.0 { (true_w, true_alpha) } else { (dev_w, alpha) };
+            alpha = a;
+            Pen { to: snap.unwrap_or(ctm), on: Matrix::IDENTITY, snap: snap.is_some(), width: width as f32, miter: self.gs.miter as f32, cap: self.gs.cap, join: self.gs.join, dash, scale: 1.0, seen: self.device_rect }
         } else {
             // Stroke in user space (small numbers), then fill the outline
             // through the f64 transform and clipper.
-            let Some(up) = path.to_device(&Matrix::IDENTITY, &Rect::INFINITE) else { return };
             let uw = if lw * scale < 1.0 { dev_w / scale.max(1e-300) } else { lw };
-            let mut st = tiny_skia::Stroke { width: uw as f32, miter_limit: self.gs.miter as f32, line_cap: self.gs.cap, line_join: self.gs.join, dash: None };
-            if !self.gs.dash.is_empty() && dash.is_some() {
+            let dash = dash.and_then(|_| {
                 let mut pat: Vec<f32> = self.gs.dash.iter().map(|&v| v as f32).collect();
                 if pat.len() % 2 == 1 {
                     pat.extend_from_within(..);
                 }
-                st.dash = tiny_skia::StrokeDash::new(pat, self.gs.dash_phase as f32);
-            }
-            let Some(outline) = up.stroke(&st, (scale as f32).clamp(1e-3, 1e4)) else { return };
-            let u = UPath::from_skia(&outline);
-            let b = u.device_bounds(&ctm);
-            self.canvas.fill_solid(&u, &ctm, IRect::from_rect(&b), false, self.out(self.gs.stroke.rgb), alpha, self.gs.blend, sm.as_ref());
-        }
+                tiny_skia::StrokeDash::new(pat, self.gs.dash_phase as f32)
+            });
+            Pen { to: Matrix::IDENTITY, on: ctm, snap: false, width: uw as f32, miter: self.gs.miter as f32, cap: self.gs.cap, join: self.gs.join, dash, scale: (scale as f32).clamp(1e-3, 1e4), seen: Rect::INFINITE }
+        };
+        self.canvas.stroke(path, pen, IRect::from_rect(&b), rgb, alpha, blend, sm.as_ref());
     }
 
     // ------------------------------------------------------------------ text

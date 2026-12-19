@@ -43,6 +43,12 @@ pub struct Piece {
     start: Point,
 }
 
+impl Piece {
+    pub fn len(&self) -> usize {
+        self.verbs.len()
+    }
+}
+
 impl UPath {
     /// Start a path after the ones that are there.
     pub fn begin(&mut self) -> Piece {
@@ -94,6 +100,10 @@ impl UPath {
     }
     pub fn len(&self) -> usize {
         self.verbs.len()
+    }
+    /// One of the paths in it, by itself.
+    pub fn copy(&self, p: &Piece) -> UPath {
+        UPath { verbs: self.verbs[p.verbs.clone()].to_vec(), points: self.points[p.points.clone()].to_vec(), ..Default::default() }
     }
     /// Put all of another path behind.
     pub fn append_all(&mut self, p: &UPath) {
@@ -417,19 +427,19 @@ impl UPath {
 /// is as good, and the outline of a line takes far less than that of a curve.
 pub fn flat(p: &tiny_skia::Path) -> Option<tiny_skia::Path> {
     use tiny_skia::PathSegment as S;
-    let mut out = PathBuilder::with_capacity(p.len() * 4, p.len() * 4);
+    let mut out = Thin { to: PathBuilder::with_capacity(p.len(), p.len()), from: (0.0, 0.0), last: None, cone: Cone::ALL };
     let (mut cur, mut start) = ((0f32, 0f32), (0f32, 0f32));
     for s in p.segments() {
         let (p1, p2, p3) = match s {
             S::MoveTo(a) => {
-                out.move_to(a.x, a.y);
                 cur = (a.x, a.y);
                 start = cur;
+                out.move_to(cur);
                 continue;
             }
             S::LineTo(a) => {
-                out.line_to(a.x, a.y);
                 cur = (a.x, a.y);
+                out.line_to(cur);
                 continue;
             }
             S::Close => {
@@ -452,12 +462,85 @@ pub fn flat(p: &tiny_skia::Path) -> Option<tiny_skia::Path> {
         let ((ax, bx, cx), (ay, by, cy)) = (k(cur.0, p1.0, p2.0, p3.0), k(cur.1, p1.1, p2.1, p3.1));
         for i in 1..n as usize {
             let t = i as f32 / n;
-            out.line_to(((ax * t + bx) * t + cx) * t + cur.0, ((ay * t + by) * t + cy) * t + cur.1);
+            out.line_to((((ax * t + bx) * t + cx) * t + cur.0, ((ay * t + by) * t + cy) * t + cur.1));
         }
-        out.line_to(p3.0, p3.1);
+        out.line_to(p3);
         cur = p3;
     }
-    out.finish()
+    out.flush();
+    out.to.finish()
+}
+
+/// Directions, as the two that bound them, turning from the first to the
+/// second by less than half a turn.
+#[derive(Clone, Copy)]
+struct Cone(Option<((f32, f32), (f32, f32))>);
+
+impl Cone {
+    const ALL: Cone = Cone(None);
+}
+
+/// Lines without the points that are less than this off a line drawn past
+/// them, in pixels. Maps have hundreds of them in each pixel.
+const SLACK: f32 = 0.05;
+
+struct Thin {
+    to: PathBuilder,
+    /// The last point that was put out.
+    from: (f32, f32),
+    /// The last one that came, if it was not, and how far it is from there.
+    last: Option<((f32, f32), f32)>,
+    /// A line from there in one of these directions passes all in between.
+    cone: Cone,
+}
+
+impl Thin {
+    fn flush(&mut self) {
+        if let Some((p, _)) = self.last.take() {
+            self.to.line_to(p.0, p.1);
+            self.from = p;
+        }
+        self.cone = Cone::ALL;
+    }
+    fn move_to(&mut self, p: (f32, f32)) {
+        self.flush();
+        self.to.move_to(p.0, p.1);
+        self.from = p;
+    }
+    fn close(&mut self) {
+        self.flush();
+        self.to.close();
+    }
+    #[inline]
+    fn line_to(&mut self, p: (f32, f32)) {
+        let cross = |a: (f32, f32), b: (f32, f32)| a.0 * b.1 - a.1 * b.0;
+        let way = |from: (f32, f32)| {
+            let d = (p.0 - from.0, p.1 - from.1);
+            (d, (d.0 * d.0 + d.1 * d.1).sqrt())
+        };
+        let (mut d, mut far) = way(self.from);
+        let fits = match (self.last, self.cone.0) {
+            (None, _) => true,
+            // Not back, or a tip would be lost.
+            (Some((_, so_far)), None) => far >= so_far,
+            (Some((_, so_far)), Some((a, b))) => far >= so_far && cross(a, d) >= 0.0 && cross(d, b) >= 0.0,
+        };
+        if !fits {
+            self.flush();
+            (d, far) = way(self.from);
+        }
+        self.last = Some((p, far));
+        // Any direction passes a point that is closer than that.
+        if far > SLACK {
+            let (u, t) = ((d.0 / far, d.1 / far), SLACK / far);
+            let side = (-u.1 * t, u.0 * t);
+            let (a, b) = ((u.0 - side.0, u.1 - side.1), (u.0 + side.0, u.1 + side.1));
+            self.cone = Cone(Some(match self.cone.0 {
+                None => (a, b),
+                Some((c, e)) => (if cross(c, a) > 0.0 { a } else { c }, if cross(b, e) > 0.0 { b } else { e }),
+            }));
+        }
+    }
 }
 
 fn clip_polygon(poly: &[(f64, f64)], r: &Rect) -> Vec<(f64, f64)> {
@@ -544,5 +627,54 @@ mod tests {
         path.curve_to(1.0, 2.0, 3.0, 4.0, 5.0, 6.0);
         assert_eq!(path.len(), 2);
         assert_eq!(path.segments().next(), Some(Seg::M(1.0, 2.0)));
+    }
+
+    /// Every point stays within reach of the line that is left, and so do the
+    /// tips of spikes.
+    #[test]
+    fn thinner_lines_pass_all_points() {
+        let mut seed = 7u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+        };
+        for step in [0.02f32, 0.2, 3.0] {
+            let (mut at, mut way) = ((300f32, 300f32), 0f32);
+            let mut points = vec![at];
+            let mut pb = PathBuilder::new();
+            pb.move_to(at.0, at.1);
+            for i in 0..20_000 {
+                // Wander, and turn right back now and then.
+                way += rnd() * 0.6 + if i % 97 == 0 { std::f32::consts::PI } else { 0.0 };
+                at = (at.0 + way.cos() * step, at.1 + way.sin() * step);
+                pb.line_to(at.0, at.1);
+                points.push(at);
+            }
+            let out: Vec<(f32, f32)> = flat(&pb.finish().unwrap())
+                .unwrap()
+                .segments()
+                .map(|s| match s {
+                    tiny_skia::PathSegment::MoveTo(p) | tiny_skia::PathSegment::LineTo(p) => (p.x, p.y),
+                    _ => unreachable!(),
+                })
+                .collect();
+            assert_eq!((out[0], out.last()), (points[0], points.last()));
+            let mut k = 0;
+            for &p in &points {
+                let off = |k: usize| {
+                    let (a, b) = (out[k], out[k + 1]);
+                    let (d, e) = ((b.0 - a.0, b.1 - a.1), (p.0 - a.0, p.1 - a.1));
+                    let t = ((d.0 * e.0 + d.1 * e.1) / (d.0 * d.0 + d.1 * d.1).max(1e-12)).clamp(0.0, 1.0);
+                    (e.0 - d.0 * t).hypot(e.1 - d.1 * t)
+                };
+                // In order: on this line, or else on the next one.
+                while off(k) > SLACK * 1.05 {
+                    k += 1;
+                    assert!(k + 1 < out.len(), "{p:?} is off");
+                }
+            }
+            println!("steps of {step}: {} of {} points left", out.len(), points.len());
+            assert!(step > 1.0 || out.len() < points.len() / if step < 0.1 { 8 } else { 2 });
+        }
     }
 }
