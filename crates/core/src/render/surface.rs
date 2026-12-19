@@ -4,10 +4,10 @@
 //! else that touches the pixels goes through [`Surface::px`], which drains
 //! the queue first.
 
-use super::canvas::IRect;
+use super::canvas::{IRect, SoftMask};
 use super::clip::{Clip, Sheet, Walk, WALK};
-use super::fill::{Colors, Ink, Cov, Line, Scratch, Shape, SolidBlend};
-use super::sample::{Image, Samples, Texels};
+use super::fill::{div255, Colors, Ink, Cov, Line, Scratch, Shape, SolidBlend};
+use super::sample::{Drawn, Image, Samples, Texels};
 use super::path::{Piece, UPath};
 use super::GlyphMask;
 use crate::geom::Matrix;
@@ -55,20 +55,69 @@ pub struct Picture {
     pub alpha: u8,
 }
 
-/// What an item is seen through: an index into `masks` or `clips`.
+/// What an item is seen through: indexes into `masks` and `clips`, or none.
 #[derive(Clone, Copy, PartialEq)]
-enum Within {
-    All,
-    Mask(u32),
-    Clip(u32),
+struct Within {
+    clip: u32,
+    mask: u32,
+}
+
+const NONE: u32 = u32::MAX;
+
+impl Within {
+    const ALL: Within = Within { clip: NONE, mask: NONE };
 }
 
 /// What something is drawn through.
-#[derive(Clone)]
-pub enum Through {
-    Mask(Arc<Mask>),
-    Clip(Arc<Clip>),
+#[derive(Clone, Default)]
+pub struct Through {
+    pub clip: Option<Arc<Clip>>,
+    pub mask: Option<Veil>,
 }
+
+#[derive(Clone)]
+pub enum Veil {
+    /// As large as the layer.
+    Whole(Arc<Mask>),
+    /// With the place of the layer.
+    Soft(Arc<SoftMask>, (i32, i32)),
+}
+
+impl Veil {
+    fn same(&self, o: &Veil) -> bool {
+        match (self, o) {
+            (Veil::Whole(a), Veil::Whole(b)) => Arc::ptr_eq(a, b),
+            (Veil::Soft(a, p), Veil::Soft(b, q)) => Arc::ptr_eq(a, b) && p == q,
+            _ => false,
+        }
+    }
+
+    /// Take from `cov`, the coverage of pixels from x, y on.
+    fn cut(&self, x: usize, y: usize, cov: &mut [u8]) {
+        let by = |cov: &mut [u8], m: &[u8]| cov.iter_mut().zip(m).for_each(|(c, &m)| *c = div255(*c as u16 * m as u16) as u8);
+        match self {
+            Veil::Whole(m) => by(cov, &m.data()[y * m.width() as usize + x..]),
+            Veil::Soft(m, at) => {
+                let r = m.rect;
+                let (x, y) = (x as i32 + at.0 - r.x, y as i32 + at.1 - r.y);
+                let n = cov.len() as i32;
+                let (a, b) = if y >= 0 && y < r.h { ((-x).clamp(0, n), (r.w - x).clamp(0, n)) } else { (0, 0) };
+                let out = |cov: &mut [u8]| {
+                    if m.outside != 255 {
+                        cov.iter_mut().for_each(|c| *c = div255(*c as u16 * m.outside as u16) as u8);
+                    }
+                };
+                let b = b.max(a);
+                out(&mut cov[..a as usize]);
+                out(&mut cov[b as usize..]);
+                if a < b {
+                    by(&mut cov[a as usize..b as usize], &m.data[(y * r.w + x + a) as usize..]);
+                }
+            }
+        }
+    }
+}
+
 
 const BAND: usize = 32;
 /// Lines queued before drawing: bounds the queue's memory.
@@ -76,15 +125,16 @@ const MAX_LINES: usize = 1 << 18;
 const MAX_ITEMS: usize = 1 << 16;
 /// Items whose lines are made together.
 const SHARE: usize = 512;
-/// Each mask covers the whole layer.
-const MAX_MASKS: usize = 8;
-/// Bytes of pictures.
+const MAX_MASKS: usize = 64;
+/// Bytes of pictures and masks.
 const MAX_PIXELS: usize = 64 << 20;
 /// Steps between clips that are kept whole.
 const MAX_STEPS: u32 = 64;
 
 pub struct Surface {
     size: (u32, u32),
+    /// Where something may have been drawn.
+    part: IRect,
     /// None while they are being drawn on.
     pix: Option<Pixmap>,
     waiting: Waiting,
@@ -97,11 +147,12 @@ pub struct Surface {
 struct Waiting {
     paths: UPath,
     items: Vec<Item>,
-    masks: Vec<Arc<Mask>>,
+    masks: Vec<Veil>,
     clips: Vec<Arc<Clip>>,
     /// Lines of clips nothing was drawn with yet.
     pending: usize,
-    /// Bytes of pictures.
+    /// Pictures there are, by address, and bytes of these and masks.
+    held: std::collections::HashSet<usize>,
     pixels: usize,
     /// Rough drawing time in nanoseconds.
     cost: usize,
@@ -113,7 +164,7 @@ thread_local! {
 
 impl Surface {
     pub fn new(pix: Pixmap) -> Surface {
-        Surface { size: (pix.width(), pix.height()), pix: Some(pix), waiting: Waiting::default(), busy: None, spare: Waiting::default() }
+        Surface { size: (pix.width(), pix.height()), part: IRect { x: 0, y: 0, w: 0, h: 0 }, pix: Some(pix), waiting: Waiting::default(), busy: None, spare: Waiting::default() }
     }
 
     pub fn width(&self) -> u32 {
@@ -124,8 +175,13 @@ impl Surface {
         self.size.1
     }
 
-    /// The pixels, up to date.
+    /// The pixels, up to date, to change any of them.
     pub fn px(&mut self) -> &mut Pixmap {
+        self.part = IRect { x: 0, y: 0, w: self.size.0 as i32, h: self.size.1 as i32 };
+        self.done()
+    }
+
+    fn done(&mut self) -> &mut Pixmap {
         self.wait();
         let pix = self.pix.as_mut().unwrap();
         self.waiting.draw(pix);
@@ -133,8 +189,13 @@ impl Surface {
     }
 
     pub fn into_pixmap(mut self) -> Pixmap {
-        self.px();
+        self.done();
         self.pix.take().unwrap()
+    }
+
+    pub fn into_drawn(mut self) -> Drawn {
+        self.done();
+        Drawn { pix: self.pix.take().unwrap(), part: self.part }
     }
 
     /// Until nothing is being drawn.
@@ -169,50 +230,55 @@ impl Surface {
     }
 
     /// Queue a filled path. `m` maps to layer pixels; `r` is the part to draw.
-    pub fn fill(&mut self, path: &UPath, m: &Matrix, r: IRect, even_odd: bool, ink: Paint, through: Option<Through>) {
+    pub fn fill(&mut self, path: &UPath, m: &Matrix, r: IRect, even_odd: bool, ink: Paint, through: Through) {
         let paths = &mut self.waiting.paths;
         let from = paths.begin();
         paths.append_all(path);
         let piece = paths.piece(from);
         let cost = 100 + path.len() * 20 + r.h as usize * (20 + r.w as usize / if matches!(ink, Paint::Solid(_)) { 32 } else { 4 });
-        self.push(Item { what: What::Path(piece, *m, even_odd), r, origin: (r.x, r.y), ink, through: Within::All }, through, cost);
+        self.push(Item { what: What::Path(piece, *m, even_odd), r, origin: (r.x, r.y), ink, through: Within::ALL }, through, cost);
     }
 
     /// Queue a glyph whose mask starts at `origin`; `r` is the part to draw.
-    pub fn glyph(&mut self, g: Arc<GlyphMask>, origin: (i32, i32), r: IRect, ink: Paint, through: Option<Through>) {
+    pub fn glyph(&mut self, g: Arc<GlyphMask>, origin: (i32, i32), r: IRect, ink: Paint, through: Through) {
         let cost = 50 + r.h as usize * 10;
-        self.push(Item { what: What::Glyph(g), r, origin, ink, through: Within::All }, through, cost);
+        self.push(Item { what: What::Glyph(g), r, origin, ink, through: Within::ALL }, through, cost);
     }
 
     /// Queue a picture; `r` is the part to draw.
-    pub fn picture(&mut self, p: Picture, r: IRect, through: Option<Through>) {
+    pub fn picture(&mut self, p: Picture, r: IRect, through: Through) {
         let cost = 100 + r.h as usize * (20 + r.w as usize / 4);
-        self.push(Item { what: What::Rect, r, origin: (r.x, r.y), ink: Paint::Pixels(p), through: Within::All }, through, cost);
+        self.push(Item { what: What::Rect, r, origin: (r.x, r.y), ink: Paint::Pixels(p), through: Within::ALL }, through, cost);
     }
 
-    fn push(&mut self, mut item: Item, through: Option<Through>, cost: usize) {
+    fn push(&mut self, mut item: Item, through: Through, cost: usize) {
+        self.part = self.part.unite(&item.r);
         let w = &mut self.waiting;
-        match through {
-            None => {}
-            Some(Through::Mask(m)) => {
-                let known = w.masks.iter().rposition(|k| Arc::ptr_eq(k, &m));
-                item.through = Within::Mask(known.unwrap_or_else(|| {
-                    w.masks.push(m);
-                    w.masks.len() - 1
-                }) as u32);
-            }
-            Some(Through::Clip(c)) => {
-                if !w.clips.last().is_some_and(|l| Arc::ptr_eq(l, &c)) {
-                    w.clips.push(c);
-                }
-                item.through = Within::Clip(w.clips.len() as u32 - 1);
-            }
+        if let Some(m) = through.mask {
+            let known = w.masks.iter().rposition(|k| k.same(&m));
+            item.through.mask = known.unwrap_or_else(|| {
+                w.pixels += match &m {
+                    Veil::Whole(m) => m.data().len(),
+                    Veil::Soft(m, _) => m.data.len(),
+                };
+                w.masks.push(m);
+                w.masks.len() - 1
+            }) as u32;
         }
-        if let Paint::Pixels(p) = &item.ink {
-            w.pixels += p.px.rgba().len();
+        if let Some(c) = through.clip {
+            if !w.clips.last().is_some_and(|l| Arc::ptr_eq(l, &c)) {
+                w.clips.push(c);
+            }
+            item.through.clip = w.clips.len() as u32 - 1;
         }
-        if let Paint::Image(i) = &item.ink {
-            w.pixels += i.px.rgba().len();
+        let px = match &item.ink {
+            Paint::Solid(_) => None,
+            Paint::Pixels(p) => Some(&p.px),
+            Paint::Image(i) => Some(&i.px),
+        };
+        // The same image may be drawn many times.
+        if let Some(px) = px.filter(|px| w.held.insert(Arc::as_ptr(px).cast::<()>() as usize)) {
+            w.pixels += px.bytes();
         }
         w.items.push(item);
         w.cost += cost;
@@ -278,6 +344,9 @@ impl Waiting {
                 }
             }
             let draw = |b: usize, px: &mut [u8], list: &[u32], k: &mut Walk| {
+                if list.is_empty() && last.is_none() {
+                    return;
+                }
                 TOOLS.with_borrow_mut(|s| {
                     let top = b * BAND;
                     k.begin(top, w, px.len() / (w * 4));
@@ -312,6 +381,7 @@ impl Waiting {
         self.masks.clear();
         self.clips.clear();
         self.pending = 0;
+        self.held.clear();
         self.pixels = 0;
         self.cost = 0;
     }
@@ -321,7 +391,7 @@ impl Waiting {
 struct Queue<'a> {
     items: &'a [Item],
     lines: &'a [Vec<Line>],
-    masks: &'a [Arc<Mask>],
+    masks: &'a [Veil],
     clips: &'a [Arc<Clip>],
     w: usize,
 }
@@ -438,7 +508,7 @@ impl Item {
 
     /// Whether nothing shows through where it covers a pixel in full.
     fn hides(&self) -> bool {
-        self.through == Within::All && matches!(self.what, What::Shape(..)) && self.solid().is_some_and(|b| b.opaque())
+        self.through == Within::ALL && matches!(self.what, What::Shape(..)) && self.solid().is_some_and(|b| b.opaque())
     }
 
     /// Draw the rows top..bottom of the layer; `px` starts at `top`, and `k`
@@ -466,22 +536,33 @@ impl Item {
         if ya >= yb {
             return;
         }
-        let clip = if let Within::Clip(c) = self.through {
-            k.go(&q.clips[c as usize]);
-            true
-        } else {
-            false
-        };
+        let clip = self.through.clip != NONE;
+        if clip {
+            k.go(&q.clips[self.through.clip as usize]);
+        }
         let mut fine = std::mem::take(&mut k.fine);
         let kept = &mut *k;
         let k = &*kept;
-        let mask = if let Within::Mask(m) = self.through { Some(q.masks[m as usize].data()) } else { None };
+        let mask = (self.through.mask != NONE).then(|| &q.masks[self.through.mask as usize]);
+        let mut seen: Vec<u8> = Vec::new();
         // Coverage of some pixels of a row, given their place in the layer.
         let mut put = |x: usize, y: usize, n: usize, cov: Cov| {
             let o = (y - top) * w;
             let ink = ink(x, y, n);
+            let cov = match mask {
+                None => cov,
+                Some(m) => {
+                    seen.clear();
+                    match cov {
+                        Cov::Run(_, k) => seen.resize(n, k),
+                        Cov::Cells(c) => seen.extend_from_slice(&c[..n]),
+                    }
+                    m.cut(x, y, &mut seen);
+                    Cov::Cells(&seen)
+                }
+            };
             if !clip {
-                return fine.paint(&ink, px, o + x, n, cov, mask.map(|m| &m[y * w + x..y * w + x + n]));
+                return fine.paint(&ink, px, o + x, n, cov, None);
             }
             k.inside(x, y, n, |a, b, m| {
                 let cov = match cov {
@@ -539,8 +620,8 @@ mod tests {
             let r = IRect { x: rnd(0.0, 100.0) as i32, y: rnd(0.0, 70.0) as i32, w: rnd(1.0, 103.0) as i32, h: rnd(1.0, 80.0) as i32 };
             let m = Matrix::translate(-r.x as f64 * 0.0, 0.0);
             let b = SolidBlend::new([rnd(0.0, 1.0) as f32, rnd(0.0, 1.0) as f32, 0.3], if i % 4 == 0 { 0.5 } else { 1.0 });
-            all.fill(&p, &m, r, i % 5 == 0, Paint::Solid(b), None);
-            each.fill(&p, &m, r, i % 5 == 0, Paint::Solid(b), None);
+            all.fill(&p, &m, r, i % 5 == 0, Paint::Solid(b), Through::default());
+            each.fill(&p, &m, r, i % 5 == 0, Paint::Solid(b), Through::default());
             each.px();
         }
         assert!(all.waiting.cost > 150_000, "drawn in bands");

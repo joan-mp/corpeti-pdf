@@ -737,7 +737,7 @@ mod tests {
             let mut s = Surface::new(tiny_skia::Pixmap::new(90, 70).unwrap());
             for &b in halves {
                 let c = cut(&root(), &half(b));
-                s.fill(&page, &Matrix::IDENTITY, ALL, false, super::super::surface::Paint::Solid(super::super::fill::SolidBlend::new([1.0, 0.0, 0.0], 1.0)), Some(Through::Clip(c)));
+                s.fill(&page, &Matrix::IDENTITY, ALL, false, super::super::surface::Paint::Solid(super::super::fill::SolidBlend::new([1.0, 0.0, 0.0], 1.0)), Through { clip: Some(c), mask: None });
             }
             s.into_pixmap().data().to_vec()
         };

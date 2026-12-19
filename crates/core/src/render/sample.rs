@@ -1,5 +1,6 @@
 //! Reads an image through a matrix, for as many pixels as are drawn.
 
+use super::canvas::IRect;
 use super::fill::{mix_colors, Cov, Ink};
 use crate::geom::Matrix;
 use std::sync::Arc;
@@ -7,17 +8,31 @@ use std::sync::Arc;
 /// Premultiplied RGBA, wherever it is kept.
 pub trait Texels: Send + Sync {
     fn rgba(&self) -> &[u8];
+    /// Memory that it takes.
+    fn bytes(&self) -> usize {
+        self.rgba().len()
+    }
+}
+
+/// A picture that was drawn, empty outside of `part`.
+pub struct Drawn {
+    pub pix: tiny_skia::Pixmap,
+    pub part: IRect,
+}
+
+impl Texels for Drawn {
+    fn rgba(&self) -> &[u8] {
+        self.pix.data()
+    }
+    // What was never written to has no memory yet.
+    fn bytes(&self) -> usize {
+        self.part.w as usize * self.part.h as usize * 4
+    }
 }
 
 impl Texels for Vec<u8> {
     fn rgba(&self) -> &[u8] {
         self
-    }
-}
-
-impl Texels for tiny_skia::Pixmap {
-    fn rgba(&self) -> &[u8] {
-        self.data()
     }
 }
 

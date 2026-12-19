@@ -182,6 +182,10 @@ pub struct Interp<'a> {
     device_rect: Rect,
     /// Collecting the text instead of drawing.
     pub(super) text: Option<crate::text::Collector>,
+    /// How often patterns were painted.
+    used: HashMap<ObjRef, u32>,
+    /// Forms that were drawn large.
+    large: std::collections::HashSet<ObjRef>,
     /// Images that the page draws next.
     ahead: std::collections::VecDeque<(super::ImageKey, Arc<Stream>)>,
 }
@@ -255,6 +259,8 @@ impl<'a> Interp<'a> {
             hidden: 0,
             device_rect: Rect::new(pr.x as f64, pr.y as f64, (pr.x + pr.w) as f64, (pr.y + pr.h) as f64),
             text: None,
+            used: Default::default(),
+            large: Default::default(),
             ahead: Default::default(),
         }
     }
@@ -1518,6 +1524,13 @@ impl<'a> Interp<'a> {
         if dev.width() * dev.height() > 4.0 * (pr.w as f64 * pr.h as f64).max(1.0) {
             return false;
         }
+        // Once, something large is better drawn where it goes: exactly as large
+        // as it is seen, and only what is in sight.
+        let c = self.canvas.clip_rect();
+        let seen = dev.intersect(&Rect::new(c.x as f64, c.y as f64, (c.x + c.w) as f64, (c.y + c.h) as f64));
+        if seen.width() * seen.height() > 0.75 * pr.w as f64 * pr.h as f64 && self.large.insert(fid) {
+            return false;
+        }
         // Resolution bucket: powers of sqrt(2) at or above the device scale.
         let r = 2f64.powf(((scale.log2() * 2.0).ceil() / 2.0).max(-60.0));
         let iw = (bb.width() * r).ceil().max(1.0);
@@ -1553,14 +1566,20 @@ impl<'a> Interp<'a> {
         // Image pixels -> form space -> device.
         let img_to_dev = Matrix::new(1.0 / r, 0.0, 0.0, -1.0 / r, bb.x0, bb.y1).then(ctm);
         if self.gs.blend == BlendMode::SourceOver {
+            // Between pixels it goes on a bit further.
+            let all = IRect { x: 0, y: 0, w: img.pix.width() as i32, h: img.pix.height() as i32 };
+            let q = IRect { x: img.part.x - 1, y: img.part.y - 1, w: img.part.w + 2, h: img.part.h + 2 }.intersect(&all);
+            if img.part.is_empty() {
+                return true;
+            }
             let mut p = UPath::default();
-            p.rect(bb.x0, bb.y0, bb.width(), bb.height());
-            let (sm, size) = (self.gs.smask.clone(), (img.width(), img.height()));
-            self.canvas.fill_image(&p, ctm, img, size, &img_to_dev, true, self.gs.fill_alpha, sm.as_ref());
+            p.rect(q.x as f64, q.y as f64, q.w as f64, q.h as f64);
+            let (sm, size) = (self.gs.smask.clone(), (all.w as u32, all.h as u32));
+            self.canvas.fill_image(&p, &img_to_dev, img, size, &img_to_dev, true, self.gs.fill_alpha, sm.as_ref());
             return true;
         }
         let mut paint = Paint::default();
-        paint.shader = tiny_skia::Pattern::new(img.as_ref().as_ref(), tiny_skia::SpreadMode::Pad, tiny_skia::FilterQuality::Bilinear, self.gs.fill_alpha, ts_of(&img_to_dev));
+        paint.shader = tiny_skia::Pattern::new(img.pix.as_ref(), tiny_skia::SpreadMode::Pad, tiny_skia::FilterQuality::Bilinear, self.gs.fill_alpha, ts_of(&img_to_dev));
         paint.anti_alias = true;
         paint.blend_mode = self.gs.blend;
         let mut p = UPath::default();
@@ -1572,7 +1591,7 @@ impl<'a> Interp<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_impostor(&mut self, s: &Arc<Stream>, fid: ObjRef, bb: Rect, r: f64, iw: u32, ih: u32, resources: Option<Arc<Dict>>) -> Option<Pixmap> {
+    fn render_impostor(&mut self, s: &Arc<Stream>, fid: ObjRef, bb: Rect, r: f64, iw: u32, ih: u32, resources: Option<Arc<Dict>>) -> Option<super::sample::Drawn> {
         let mut canvas = Canvas::new(iw, ih, None)?;
         let group = s.dict.get("Group").map(|g| self.doc.resolve(g));
         canvas.set_knockout(group_knockout(self.doc, group.as_ref()));
@@ -1607,7 +1626,7 @@ impl<'a> Interp<'a> {
                 self.cancelled = true;
             }
         }
-        Some(canvas.into_pixmap())
+        Some(canvas.into_drawn())
     }
 
     fn image_target(&self, m: &Matrix) -> (u32, u32) {
@@ -1906,7 +1925,11 @@ impl<'a> Interp<'a> {
         let window = Rect::new(0.0, 0.0, area.w as f64, area.h as f64);
         let copies = pattern_copies(&local, bbox, xstep, ystep, &window);
         if let Some(c) = &copies {
-            if c.len() <= 16 || (cw * ch) as f64 >= (area.w as f64 * area.h as f64) / 4.0 {
+            // Used again and again, a tile that is kept is worth it.
+            let uses = self.used.entry(pid.unwrap_or(ObjRef::new(0, 0))).or_insert(0);
+            *uses += 1;
+            let keep = *uses > 4 && pid.is_some() && paint_type == 1 && cw * ch < 250_000.0;
+            if !keep && (c.len() <= 16 || cw * ch >= (area.w as f64 * area.h as f64) / 4.0) {
                 let mut canvas = Canvas::new(area.w as u32, area.h as u32, None)?;
                 self.paint_pattern_copies(&s, paint_type, &mut canvas, &local, bbox, xstep, ystep, c);
                 return Some(canvas.into_pixmap().take());

@@ -4,8 +4,8 @@
 use super::clip::Clip;
 use super::fill::SolidBlend;
 use super::path::UPath;
-use super::sample::{Image, Texels};
-use super::surface::{Paint as Ink, Picture, Surface, Through};
+use super::sample::{Drawn, Image, Texels};
+use super::surface::{Paint as Ink, Picture, Surface, Through, Veil};
 use crate::geom::Matrix;
 use std::sync::Arc;
 use tiny_skia::{BlendMode, FillRule, Mask, Paint, Path, Pixmap, PixmapPaint, Transform};
@@ -25,6 +25,17 @@ impl IRect {
         let x1 = (self.x + self.w).min(o.x + o.w);
         let y1 = (self.y + self.h).min(o.y + o.h);
         IRect { x: x0, y: y0, w: (x1 - x0).max(0), h: (y1 - y0).max(0) }
+    }
+    /// What holds both.
+    pub fn unite(&self, o: &IRect) -> IRect {
+        if self.is_empty() {
+            return *o;
+        }
+        if o.is_empty() {
+            return *self;
+        }
+        let (x, y) = (self.x.min(o.x), self.y.min(o.y));
+        IRect { x, y, w: (self.x + self.w).max(o.x + o.w) - x, h: (self.y + self.h).max(o.y + o.h) - y }
     }
     pub fn is_empty(&self) -> bool {
         self.w <= 0 || self.h <= 0
@@ -114,6 +125,10 @@ impl Canvas {
 
     pub fn into_pixmap(mut self) -> Pixmap {
         self.layers.swap_remove(0).pix.into_pixmap()
+    }
+
+    pub(super) fn into_drawn(mut self) -> Drawn {
+        self.layers.swap_remove(0).pix.into_drawn()
     }
 
     pub fn page_rect(&self) -> IRect {
@@ -483,7 +498,7 @@ impl Canvas {
             s.fill(path, &m, IRect { x: r.x - ox, y: r.y - oy, ..r }, even_odd, ink((ox, oy)), through);
         };
         if self.special() {
-            return self.element(r, alpha, BlendMode::SourceOver, smask, None, &|s, o, _, mask| fill(s, o, mask.cloned().map(Through::Mask)));
+            return self.element(r, alpha, BlendMode::SourceOver, smask, None, &|s, o, _, mask| fill(s, o, Through { clip: None, mask: mask.cloned().map(Veil::Whole) }));
         }
         let l = self.layers.last_mut().unwrap();
         fill(&mut l.pix, (l.rect.x, l.rect.y), through);
@@ -496,7 +511,7 @@ impl Canvas {
             s.glyph(g.clone(), (rect.x - ox, rect.y - oy), IRect { x: r.x - ox, y: r.y - oy, ..r }, Ink::Solid(SolidBlend::new(rgb, alpha)), through);
         };
         if self.special() {
-            return self.element(r, alpha, BlendMode::SourceOver, smask, None, &|s, o, _, mask| glyph(s, o, mask.cloned().map(Through::Mask)));
+            return self.element(r, alpha, BlendMode::SourceOver, smask, None, &|s, o, _, mask| glyph(s, o, Through { clip: None, mask: mask.cloned().map(Veil::Whole) }));
         }
         let l = self.layers.last_mut().unwrap();
         glyph(&mut l.pix, (l.rect.x, l.rect.y), mask);
@@ -504,15 +519,16 @@ impl Canvas {
 
     /// The visible part of `bounds` and what to draw it through. A
     /// rectangular clip needs nothing.
-    fn solid_target(&mut self, bounds: IRect, smask: Option<&Arc<SoftMask>>) -> Option<(IRect, Option<Through>)> {
+    fn solid_target(&mut self, bounds: IRect, smask: Option<&Arc<SoftMask>>) -> Option<(IRect, Through)> {
         let r = bounds.intersect(&self.clip_rect()).intersect(&self.top().rect);
         if r.is_empty() {
             return None;
         }
-        let through = match smask {
-            Some(_) => self.draw_mask(smask).map(Through::Mask),
-            None => self.top().clips.last().unwrap().path.clone().map(Through::Clip),
-        };
+        if self.special() {
+            return Some((r, Through::default()));
+        }
+        let l = self.top();
+        let through = Through { clip: l.clips.last().unwrap().path.clone(), mask: smask.map(|m| Veil::Soft(m.clone(), (l.rect.x, l.rect.y))) };
         Some((r, through))
     }
 
@@ -542,18 +558,19 @@ impl Canvas {
             return;
         }
         if blend == BlendMode::SourceOver && !self.special() {
-            return self.draw_pixels(r, data, alpha, smask);
+            return self.draw_pixels(r, r, Arc::new(data), alpha, smask);
         }
         let Some(pm) = Pixmap::from_vec(data, size) else { return };
         self.draw_pixmap(r, &pm, alpha, blend, smask, None);
     }
 
-    /// The same with normal blending, whenever it is needed.
-    fn draw_pixels(&mut self, r: IRect, data: Vec<u8>, alpha: f32, smask: Option<&Arc<SoftMask>>) {
-        let Some((part, through)) = self.solid_target(r, smask) else { return };
+    /// The same with normal blending, whenever it is needed. Only `part` of
+    /// it is not empty.
+    fn draw_pixels(&mut self, r: IRect, part: IRect, px: Arc<dyn Texels>, alpha: f32, smask: Option<&Arc<SoftMask>>) {
+        let Some((part, through)) = self.solid_target(part, smask) else { return };
         let l = self.layers.last_mut().unwrap();
         let to = |r: IRect| IRect { x: r.x - l.rect.x, y: r.y - l.rect.y, ..r };
-        l.pix.picture(Picture { px: Arc::new(data), rect: to(r), alpha: opacity(alpha) }, to(part), through);
+        l.pix.picture(Picture { px, rect: to(r), alpha: opacity(alpha) }, to(part), through);
     }
 
     fn draw_pixmap(&mut self, r: IRect, pm: &Pixmap, alpha: f32, blend: BlendMode, smask: Option<&Arc<SoftMask>>, shape: Option<&[u8]>) {
@@ -593,6 +610,11 @@ impl Canvas {
         below.clips.truncate(l.parent_clip_depth.max(1));
         let (r, shape) = (l.rect, l.shape);
         let Some(shape) = shape else {
+            if blend == BlendMode::SourceOver && !self.special() {
+                let d = l.pix.into_drawn();
+                let part = IRect { x: d.part.x + r.x, y: d.part.y + r.y, ..d.part };
+                return self.draw_pixels(r, part, Arc::new(d), alpha, smask.as_ref());
+            }
             return self.draw_buffer(r, l.pix.into_pixmap().take(), alpha, blend, smask.as_ref());
         };
         // Shape covers the layer; elements are cut to what is visible.
@@ -615,15 +637,13 @@ impl Canvas {
         below.clips.truncate(l.parent_clip_depth.max(1));
         let px = l.pix.px().data();
         let mut data = Vec::with_capacity((l.rect.w * l.rect.h) as usize);
-        for p in px.chunks_exact(4) {
-            let v = if luminosity {
-                // Composite over the backdrop is already in the pixels (layer was filled).
-                let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
-                (0.3 * r + 0.59 * g + 0.11 * b + 0.5) as u8
-            } else {
-                p[3]
-            };
-            data.push(v);
+        let px = px.as_chunks::<4>().0;
+        if luminosity {
+            // The backdrop is already in the pixels: the layer was filled.
+            let part = |v: u8, k: f32| v as u32 * (k * 65536.0) as u32;
+            data.extend(px.iter().map(|p| ((part(p[0], 0.3) + part(p[1], 0.59) + part(p[2], 0.11) + 32768 + 255) >> 16) as u8));
+        } else {
+            data.extend(px.iter().map(|p| p[3]));
         }
         let mut outside = if luminosity {
             ((0.3 * backdrop[0] + 0.59 * backdrop[1] + 0.11 * backdrop[2]) * 255.0 + 0.5) as u8

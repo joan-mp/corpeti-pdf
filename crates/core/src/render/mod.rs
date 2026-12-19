@@ -168,7 +168,7 @@ pub(crate) struct ImpostorKey {
 
 #[derive(Default)]
 pub(crate) struct ImpostorCache {
-    map: HashMap<ImpostorKey, (Arc<tiny_skia::Pixmap>, u64)>,
+    map: HashMap<ImpostorKey, (Arc<sample::Drawn>, u64)>,
     bytes: usize,
     tick: u64,
 }
@@ -176,7 +176,7 @@ pub(crate) struct ImpostorCache {
 const IMPOSTOR_BUDGET: usize = 256 << 20;
 
 impl ImpostorCache {
-    pub(crate) fn get(&mut self, k: &ImpostorKey) -> Option<Arc<tiny_skia::Pixmap>> {
+    pub(crate) fn get(&mut self, k: &ImpostorKey) -> Option<Arc<sample::Drawn>> {
         self.tick += 1;
         let t = self.tick;
         self.map.get_mut(k).map(|e| {
@@ -184,16 +184,16 @@ impl ImpostorCache {
             e.0.clone()
         })
     }
-    pub(crate) fn put(&mut self, k: ImpostorKey, v: Arc<tiny_skia::Pixmap>) {
+    pub(crate) fn put(&mut self, k: ImpostorKey, v: Arc<sample::Drawn>) {
         self.tick += 1;
-        self.bytes += v.data().len();
+        self.bytes += v.pix.data().len();
         if let Some((old, _)) = self.map.insert(k, (v, self.tick)) {
-            self.bytes -= old.data().len();
+            self.bytes -= old.pix.data().len();
         }
         while self.bytes > IMPOSTOR_BUDGET && self.map.len() > 1 {
             let (&key, _) = self.map.iter().min_by_key(|(_, v)| v.1).unwrap();
             let (v, _) = self.map.remove(&key).unwrap();
-            self.bytes -= v.data().len();
+            self.bytes -= v.pix.data().len();
         }
     }
 }
