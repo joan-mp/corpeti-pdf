@@ -244,6 +244,9 @@ pub fn decode_image_cancellable(
                     samples = whole(&p)?;
                     made = convert_samples(&p, &samples, tw, th, comps, cancel);
                 }
+                if strips.is_some() && cancel() {
+                    return None;
+                }
                 made?
             }
         }
@@ -1118,6 +1121,64 @@ mod tests {
                     let (a, b, n) = (r * win.width as usize * 4, ((y + r) * w + x) * 4, win.width as usize * 4);
                     assert!(win.rgba[a..a + n] == all.rgba[b..b + n], "{bits} {cs} row {r}");
                 }
+            }
+        }
+    }
+
+    /// JPEGs read in strips: windows are cut from the same picture as before,
+    /// broken ones are read as a whole, and giving up leaves nothing half done.
+    #[test]
+    fn strips_of_jpegs() {
+        let files: [(&[u8], &str); 3] = [
+            (include_bytes!("../tests/data/rst_420.jpg"), "/DeviceRGB"),
+            (include_bytes!("../tests/data/rst_cmyk.jpg"), "/DeviceCMYK"),
+            (include_bytes!("../tests/data/rst_gray.jpg"), "/DeviceGray"),
+        ];
+        for (jpg, cs) in files {
+            let colors = crate::jpeg::out_colors(jpg).unwrap();
+            let (w, h, samples) = crate::jpeg::decode(jpg, colors.0).unwrap();
+            let make = |jpg: &[u8]| {
+                let mut f = format!("%PDF-1.7\n1 0 obj << /Width {w} /Height {h} /BitsPerComponent 8 /ColorSpace {cs} /Filter /DCTDecode /Length {} >> stream\n", jpg.len()).into_bytes();
+                f.extend(jpg);
+                f.extend(b"\nendstream endobj\n3 0 obj << /Type /Catalog /Pages 4 0 R >> endobj\n4 0 obj << /Type /Pages /Count 0 /Kids [] >> endobj\ntrailer << /Root 3 0 R >>");
+                let doc = Document::from_bytes(f).unwrap();
+                let Object::Stream(s) = doc.get(crate::ObjRef::new(1, 0)) else { panic!() };
+                (doc, s)
+            };
+            let (doc, s) = make(jpg);
+            let get = |max, part, stop: &(dyn Fn() -> bool + Sync)| decode_image_cancellable(&doc, ImageSource::Stream(&s), None, Some(max), part, stop);
+            let all = get((2000, 2000), None, &|| false).unwrap();
+            let ncomp = colors.1;
+            let space = match ncomp { 1 => ColorSpace::Gray, 3 => ColorSpace::Rgb, _ => ColorSpace::Cmyk };
+            let p = Params { w, h, bpc: 8, decode: space.default_decode(8), cs: Some(space), stencil: false, color_key: None };
+            assert!(all.rgba == convert_rows(&p, &mut &samples[..], w, h, ncomp).unwrap().rgba, "{cs}");
+            assert!(get((200, 150), None, &|| false).unwrap().rgba == convert_rows(&p, &mut &samples[..], 200, 150, ncomp).unwrap().rgba, "{cs}, smaller");
+            for part in [[0.3, 0.4, 0.5, 0.6], [0.0, 0.0, 0.1, 0.1], [0.95, 0.9, 1.0, 1.0], [0.0, 0.02, 1.0, 0.98]] {
+                let win = get((2000, 2000), Some(part), &|| false).unwrap();
+                let (x, y) = ((win.part[0] * w as f64).round() as usize, (win.part[1] * h as f64).round() as usize);
+                assert!(win.part[1] <= part[1] && win.part[3] >= part[3] && (win.height as usize) < h);
+                for r in 0..win.height as usize {
+                    let (a, b, n) = (r * win.width as usize * 4, ((y + r) * w + x) * 4, win.width as usize * 4);
+                    assert!(win.rgba[a..a + n] == all.rgba[b..b + n], "{cs} {part:?} row {r}");
+                }
+            }
+            // Given up on after some strips.
+            for part in [None, Some([0.0, 0.02, 1.0, 0.98])] {
+                let full = get((200, 150), part, &|| false).unwrap();
+                for polls in 0..6 {
+                    let left = std::sync::atomic::AtomicI32::new(polls);
+                    let got = get((200, 150), part, &|| left.fetch_sub(1, Relaxed) <= 0);
+                    assert!(got.is_none() || polls > 1 && got.unwrap().rgba == full.rgba, "{cs} after {polls}");
+                }
+            }
+            // With a marker missing, it is still the picture the decoder makes of it.
+            let at = jpg.windows(2).position(|b| b == [0xff, 0xd3]).unwrap();
+            let mut bad = jpg.to_vec();
+            bad.drain(at..at + 2);
+            if let Some((_, _, v)) = crate::jpeg::decode(&bad, colors.0) {
+                let (doc, s) = make(&bad);
+                let got = decode_image(&doc, ImageSource::Stream(&s), None, Some((2000, 2000))).unwrap();
+                assert!(got.rgba == convert_rows(&p, &mut &v[..], w, h, ncomp).unwrap().rgba, "{cs}, broken");
             }
         }
     }
