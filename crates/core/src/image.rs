@@ -157,7 +157,7 @@ pub fn decode_image_cancellable(
         Some(Filter::Dct) | Some(Filter::Jpx) | Some(Filter::Jbig2) | Some(Filter::Ccitt) => {
             let codec = codec.clone().unwrap();
             let data = read_codec_input(doc, &src, &chain)?;
-            let (cw, ch, comps, samples) = decode_codec(doc, &codec, &data, &p)?;
+            let (cw, ch, comps, samples) = decode_codec(doc, &codec, &data, &p, max)?;
             p.w = cw;
             p.h = ch;
             if comps != ncomp_cs && !p.stencil {
@@ -246,7 +246,7 @@ fn read_codec_input(doc: &Document, src: &ImageSource, chain: &[FilterSpec]) -> 
 }
 
 /// Returns (w, h, components, 8-bit interleaved samples).
-fn decode_codec(doc: &Document, codec: &FilterSpec, data: &[u8], p: &Params) -> Option<(usize, usize, usize, Vec<u8>)> {
+fn decode_codec(doc: &Document, codec: &FilterSpec, data: &[u8], p: &Params, max: Option<(u32, u32)>) -> Option<(usize, usize, usize, Vec<u8>)> {
     match codec.filter {
         Filter::Dct => {
             use zune_core::bytestream::ZCursor;
@@ -278,7 +278,9 @@ fn decode_codec(doc: &Document, codec: &FilterSpec, data: &[u8], p: &Params) -> 
         Filter::Jpx => {
             // A palette in the PDF is for the indices as they are.
             let indexed = matches!(p.cs, Some(ColorSpace::Indexed { .. }));
-            let settings = hayro_jpeg2000::DecodeSettings { resolve_palette_indices: !indexed, ..Default::default() };
+            // Only as many of its resolutions as will be seen.
+            let target_resolution = max.filter(|_| !indexed);
+            let settings = hayro_jpeg2000::DecodeSettings { resolve_palette_indices: !indexed, target_resolution, ..Default::default() };
             let img = hayro_jpeg2000::Image::new(data, &settings).ok()?;
             let (w, h) = (img.width() as usize, img.height() as usize);
             let alpha = img.has_alpha();

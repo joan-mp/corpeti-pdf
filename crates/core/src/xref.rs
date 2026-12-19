@@ -251,6 +251,10 @@ pub fn parse_table(file: &[u8], pos: usize) -> Option<(Vec<TableSub>, Dict)> {
         }
         p.pos = save;
         let (Some(first), Some(count)) = (p.read_uint(), p.read_uint()) else {
+            // The entries are not where they should be: scan the file instead.
+            if subs.last().is_some_and(|t: &TableSub| t.count > 0 && parse_table_entry(file, t.offset as usize + (t.count as usize - 1) * t.stride as usize).is_none()) {
+                return None;
+            }
             // Missing "trailer" keyword: try to find it.
             let t = find(file, b"trailer", save)?;
             p.pos = t + 7;

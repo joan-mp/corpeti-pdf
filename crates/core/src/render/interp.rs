@@ -1132,7 +1132,7 @@ impl<'a> Interp<'a> {
                 let k = ctm.expansion();
                 let dash = Arc::new(self.gs.dash.iter().map(|d| d * k).collect());
                 let (width, dash, phase) = (self.gs.line_width, std::mem::replace(&mut self.gs.dash, dash), self.gs.dash_phase);
-                self.gs.line_width = (width * k).max(1.0);
+                self.gs.line_width = if width > 0.0 { width * k } else { 1.0 };
                 self.gs.dash_phase = phase * k;
                 self.stroke_exact(&UPath::from_skia(&dp));
                 (self.gs.ctm, self.gs.line_width, self.gs.dash, self.gs.dash_phase) = (ctm, width, dash, phase);
