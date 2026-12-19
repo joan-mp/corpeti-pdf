@@ -16,7 +16,7 @@
 //! non-constant `index`/`roll`/`copy`) makes `compile` return None and callers
 //! fall back to the bytecode interpreter.
 
-use crate::ps::{parse_block, Node, OpCode, V};
+use crate::ps::{Node, OpCode, V};
 mod code;
 #[cfg(target_arch = "x86_64")]
 mod jit;
@@ -24,7 +24,38 @@ mod jit;
 pub use code::sin_deg;
 use code::{Interp, Lin, Part, Range};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Keys are small and nobody picks them to collide on purpose to any end:
+/// at worst their own function takes longer.
+#[derive(Default)]
+struct Quick(u64);
+
+impl Hasher for Quick {
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 29
+    }
+    fn write(&mut self, b: &[u8]) {
+        b.iter().for_each(|&b| self.write_u64(b as u64));
+    }
+    fn write_u8(&mut self, v: u8) {
+        self.write_u64(v as u64);
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(v as u64);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+    fn write_isize(&mut self, v: isize) {
+        self.write_u64(v as u64);
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(23) ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Quick>>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Op {
@@ -599,24 +630,18 @@ const MAX_STEPS: usize = 8;
 
 impl Compiled {
     /// `domain` has the limits of each input.
-    pub fn compile(src: &[u8], domain: &[(f64, f64)], n_out: usize) -> Option<Compiled> {
+    pub fn compile(body: &[Node], domain: &[(f64, f64)], n_out: usize) -> Option<Compiled> {
         static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        Self::compile_for(src, domain, n_out, *NATIVE.get_or_init(|| std::env::var_os("CORPETI_NO_JIT").is_none()))
+        Self::compile_for(body, domain, n_out, *NATIVE.get_or_init(|| std::env::var_os("CORPETI_NO_JIT").is_none()))
     }
 
-    fn compile_for(src: &[u8], domain: &[(f64, f64)], n_out: usize, native: bool) -> Option<Compiled> {
+    fn compile_for(body: &[Node], domain: &[(f64, f64)], n_out: usize, native: bool) -> Option<Compiled> {
         let n_in = domain.len();
-        let mut pos = 0;
-        let top = parse_block(src, &mut pos, 0)?;
-        let body = match top.into_iter().next()? {
-            Node::Block(b) => b,
-            _ => return None,
-        };
         let mut g = G::default();
         let inputs: Vec<u32> = (0..n_in).map(|i| g.node(E::In(i as u32), Kind::Num)).collect::<Option<_>>()?;
         let mut st = inputs.clone();
         let mut snaps: Vec<Vec<u32>> = Vec::new();
-        sim(&mut g, &body, &mut st, true, &mut snaps)?;
+        sim(&mut g, body, &mut st, true, &mut snaps)?;
         // Outputs: the top n_out values (missing ones are 0).
         let mut outs = Vec::with_capacity(n_out);
         for j in 0..n_out {
@@ -625,22 +650,21 @@ impl Compiled {
         }
 
         // Transition shapes between consecutive snapshots.
-        let mut shapes: Vec<Option<Vec<u64>>> = Vec::with_capacity(snaps.len());
-        for k in 0..snaps.len().saturating_sub(1) {
+        let shape_of = |k: usize| -> Option<Vec<u64>> {
             let (a, b) = (&snaps[k], &snaps[k + 1]);
             if a.len() != b.len() || a.is_empty() {
-                shapes.push(None);
-                continue;
+                return None;
             }
-            let mut leaf = HashMap::with_capacity(a.len());
+            let mut leaf = HashMap::with_capacity_and_hasher(a.len(), Default::default());
             for (i, &id) in a.iter().enumerate() {
                 leaf.entry(id).or_insert(i as u32);
             }
-            let mut memo = HashMap::new();
+            let mut memo = HashMap::default();
             let mut budget = 20_000usize;
-            let v: Option<Vec<u64>> = b.iter().map(|&r| shape(&g, r, &leaf, &mut memo, &mut budget)).collect();
-            shapes.push(v);
-        }
+            b.iter().map(|&r| shape(&g, r, &leaf, &mut memo, &mut budget)).collect()
+        };
+        use rayon::prelude::*;
+        let shapes: Vec<Option<Vec<u64>>> = (0..snaps.len().saturating_sub(1)).into_par_iter().with_min_len(256).map(shape_of).collect();
         // Runs of rounds of the same transitions: from, to, transitions in
         // a round.
         let mut runs: Vec<(usize, usize, usize)> = Vec::new();
@@ -934,7 +958,7 @@ fn classify(g: &G, sa: &[u32], sa1: &[u32]) -> (Vec<usize>, Vec<usize>) {
     let d = sa.len();
     let all: Vec<usize> = (0..d).collect();
     // Duplicate ids in the state make slot identity ambiguous.
-    let mut seen = HashMap::new();
+    let mut seen = HashMap::default();
     for &id in sa {
         if seen.insert(id, ()).is_some() {
             return (all, vec![]);
@@ -945,7 +969,7 @@ fn classify(g: &G, sa: &[u32], sa1: &[u32]) -> (Vec<usize>, Vec<usize>) {
     if d > 64 {
         return (all, vec![]);
     }
-    let mut memo: HashMap<u32, u64> = HashMap::new();
+    let mut memo: HashMap<u32, u64> = HashMap::default();
     fn deps(g: &G, id: u32, leaf: &HashMap<u32, usize>, memo: &mut HashMap<u32, u64>) -> u64 {
         let mut stack = vec![(id, false)];
         while let Some((n, done)) = stack.pop() {
@@ -1015,7 +1039,7 @@ fn classify(g: &G, sa: &[u32], sa1: &[u32]) -> (Vec<usize>, Vec<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ps::PsProgram;
+    use crate::ps::{parse, PsProgram};
 
     fn check(src: &str, n_in: usize, n_out: usize, inputs: &[Vec<f64>]) {
         let reach = |i: usize| inputs.iter().fold((f64::MAX, f64::MIN), |r, p| (r.0.min(p[i]), r.1.max(p[i])));
@@ -1027,7 +1051,7 @@ mod tests {
 
     fn check_for(src: &str, domain: &[(f64, f64)], n_out: usize, inputs: &[Vec<f64>], native: bool) {
         let n_in = domain.len();
-        let c = Compiled::compile_for(src.as_bytes(), domain, n_out, native).expect("compile");
+        let c = Compiled::compile_for(&parse(src.as_bytes()).unwrap(), domain, n_out, native).expect("compile");
         let p = PsProgram::compile(src.as_bytes(), n_in, n_out).unwrap();
         let flat: Vec<f64> = inputs.iter().flatten().copied().collect();
         let mut out = vec![0.0; inputs.len() * n_out];
@@ -1056,7 +1080,7 @@ mod tests {
             s.push_str(if i % 3 == 0 { b } else { a });
         }
         s.push_str("pop pop 3 1 roll pop pop 300 div }");
-        let c = Compiled::compile(s.as_bytes(), &[(-2.1, 0.7), (-1.4, 1.4)], 1).unwrap();
+        let c = Compiled::compile(&parse(s.as_bytes()).unwrap(), &[(-2.1, 0.7), (-1.4, 1.4)], 1).unwrap();
         assert_eq!(c.loops(), 1);
         let mut pts = Vec::new();
         for i in 0..40 {
@@ -1078,7 +1102,7 @@ mod tests {
     }
 
     fn loops(src: &str, domain: &[(f64, f64)]) -> usize {
-        Compiled::compile(src.as_bytes(), domain, 1).unwrap().loops()
+        Compiled::compile(&parse(src.as_bytes()).unwrap(), domain, 1).unwrap().loops()
     }
 
     /// Two conditionals in each round, with a sine in one.
@@ -1174,7 +1198,7 @@ mod tests {
             check(&s, 3, 3, &spread(100, 3, -5.0, 5.0));
             #[cfg(target_arch = "x86_64")]
             if std::arch::is_x86_feature_detected!("avx512f") {
-                let c = Compiled::compile_for(s.as_bytes(), &[(-5.0, 5.0); 3], 3, true).unwrap();
+                let c = Compiled::compile_for(&parse(s.as_bytes()).unwrap(), &[(-5.0, 5.0); 3], 3, true).unwrap();
                 assert!(c.segs.iter().all(|s| matches!(s, Seg::Straight(k) if k.iter().all(|k| matches!(k.0.code, Code::Native(_))))));
             }
         }

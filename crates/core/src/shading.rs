@@ -130,24 +130,28 @@ impl Shading {
                 let Some(finv) = matrix.invert() else { return false };
                 let full = inv.then(&finv);
                 let ncs = self.cs.n_comps().clamp(1, 16);
-                out.par_chunks_mut(w * 4).enumerate().for_each(|(row, line)| {
+                // Enough points at a time to keep whole vectors busy.
+                let rows = (4096 / w.max(1)).max(1);
+                out.par_chunks_mut(w * 4 * rows).enumerate().for_each(|(task, line)| {
                     if cancel() {
                         return;
                     }
-                    let py = rect.y as f64 + row as f64 + 0.5;
-                    // Gather the row's points inside the domain, evaluate them in bulk.
-                    let mut cols: Vec<usize> = Vec::with_capacity(w);
-                    let mut inp: Vec<f64> = Vec::with_capacity(w * 2);
-                    for col in 0..w {
-                        let px = rect.x as f64 + col as f64 + 0.5;
-                        let (sx, sy) = inv.apply(px, py);
-                        let (u, v) = full.apply(px, py);
-                        if u < domain[0] || u > domain[1] || v < domain[2] || v > domain[3] || !inside_bbox(sx, sy) {
-                            continue;
+                    // Gather the points inside the domain, evaluate them in bulk.
+                    let mut cols: Vec<usize> = Vec::with_capacity(w * rows);
+                    let mut inp: Vec<f64> = Vec::with_capacity(w * rows * 2);
+                    for row in 0..line.len() / (w * 4) {
+                        let py = rect.y as f64 + (task * rows + row) as f64 + 0.5;
+                        for col in 0..w {
+                            let px = rect.x as f64 + col as f64 + 0.5;
+                            let (sx, sy) = inv.apply(px, py);
+                            let (u, v) = full.apply(px, py);
+                            if u < domain[0] || u > domain[1] || v < domain[2] || v > domain[3] || !inside_bbox(sx, sy) {
+                                continue;
+                            }
+                            cols.push(row * w + col);
+                            inp.push(u);
+                            inp.push(v);
                         }
-                        cols.push(col);
-                        inp.push(u);
-                        inp.push(v);
                     }
                     if cols.is_empty() {
                         return;

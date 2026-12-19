@@ -130,12 +130,13 @@ impl Function {
                 let s = obj.as_stream()?;
                 let range = pairs(r("Range").as_ref())?;
                 let code = doc.decode_stream(s).ok()?;
-                if crate::ps::underflows(&code, domain.len()) {
+                let body = crate::ps::parse(&code)?;
+                if crate::ps::underflows(&body, domain.len()) {
                     return None;
                 }
-                let prog = PsProgram::compile(&code, domain.len(), range.len())?;
+                let prog = PsProgram::new(&body, domain.len(), range.len())?;
                 let t = std::time::Instant::now();
-                let fast = crate::psc::Compiled::compile(&code, &domain, range.len()).map(Arc::new);
+                let fast = crate::psc::Compiled::compile(&body, &domain, range.len()).map(Arc::new);
                 crate::trace("postscript compile", t);
                 Some(Function::PostScript { domain, range, prog: Arc::new(prog), fast })
             }

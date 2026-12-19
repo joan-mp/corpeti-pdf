@@ -165,8 +165,16 @@ pub(crate) fn parse_block(src: &[u8], pos: &mut usize, depth: u32) -> Option<Vec
     Some(out)
 }
 
-fn flatten(nodes: Vec<Node>, code: &mut Vec<Ins>) -> Option<()> {
-    let mut pending: Vec<Vec<Node>> = Vec::new();
+/// The body of a function: its first block.
+pub(crate) fn parse(src: &[u8]) -> Option<Vec<Node>> {
+    match parse_block(src, &mut 0, 0)?.into_iter().next()? {
+        Node::Block(b) => Some(b),
+        _ => None,
+    }
+}
+
+fn flatten(nodes: &[Node], code: &mut Vec<Ins>) -> Option<()> {
+    let mut pending: Vec<&[Node]> = Vec::new();
     for n in nodes {
         match n {
             Node::Block(b) => pending.push(b),
@@ -191,8 +199,8 @@ fn flatten(nodes: Vec<Node>, code: &mut Vec<Ins>) -> Option<()> {
                 flatten(b2, code)?;
                 code[j] = Ins::Jmp(code.len() as u32);
             }
-            Node::V(v) => code.push(Ins::Push(v)),
-            Node::Op(o) => code.push(Ins::Op(o)),
+            Node::V(v) => code.push(Ins::Push(*v)),
+            Node::Op(o) => code.push(Ins::Op(*o)),
         }
     }
     Some(())
@@ -201,14 +209,12 @@ fn flatten(nodes: Vec<Node>, code: &mut Vec<Ins>) -> Option<()> {
 const STACK: usize = 128;
 
 impl PsProgram {
+    #[cfg(test)]
     pub fn compile(src: &[u8], n_in: usize, n_out: usize) -> Option<PsProgram> {
-        let mut pos = 0;
-        let top = parse_block(src, &mut pos, 0)?;
-        // The program is the first block.
-        let body = match top.into_iter().next()? {
-            Node::Block(b) => b,
-            _ => return None,
-        };
+        Self::new(&parse(src)?, n_in, n_out)
+    }
+
+    pub(crate) fn new(body: &[Node], n_in: usize, n_out: usize) -> Option<PsProgram> {
         let mut code = Vec::new();
         flatten(body, &mut code)?;
         Some(PsProgram { code, n_in, n_out })
@@ -496,7 +502,7 @@ mod tests {
 }
 
 /// Whether the program certainly takes more from the stack than there is.
-pub fn underflows(src: &[u8], n_in: usize) -> bool {
+pub(crate) fn underflows(body: &[Node], n_in: usize) -> bool {
     /// Stack depth afterwards; Err(true): underflow, Err(false): unknown.
     fn run(b: &[Node], mut d: usize) -> Result<usize, bool> {
         let mut last: Option<&Node> = None;
@@ -543,8 +549,5 @@ pub fn underflows(src: &[u8], n_in: usize) -> bool {
         }
         Ok(d)
     }
-    match parse_block(src, &mut 0, 0).as_deref() {
-        Some([Node::Block(b), ..]) => run(b, n_in) == Err(true),
-        _ => false,
-    }
+    run(body, n_in) == Err(true)
 }

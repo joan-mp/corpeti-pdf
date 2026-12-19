@@ -3,7 +3,7 @@
 //! portable interpreter that runs each operation over a block of points.
 
 use super::{ap, Kind, Op, E, G};
-use std::collections::HashMap;
+use super::HashMap;
 
 /// What the machine does. Truths only exist between these: a value that
 /// enters or leaves code is a number.
@@ -438,8 +438,8 @@ impl Lin {
     /// `known`.
     pub(super) fn build(g: &G, leaves: &[u32], known: &[Range], roots: &[u32]) -> Option<Lin> {
         let n_in = leaves.len();
-        let mut l = Lower { out: Lin { n_in, ..Lin::default() }, ranges: known.to_vec(), known: HashMap::new() };
-        let mut at: HashMap<u32, A> = HashMap::new();
+        let mut l = Lower { out: Lin { n_in, ..Lin::default() }, ranges: known.to_vec(), known: HashMap::default() };
+        let mut at: HashMap<u32, A> = HashMap::default();
         for (i, &id) in leaves.iter().enumerate() {
             at.entry(id).or_insert(A::V(i as u32));
         }
@@ -555,7 +555,14 @@ const MAX_BACK: usize = 8;
 /// Find the loops in code that was written out round by round, where only
 /// constants change from one to the next.
 pub fn split(l: Lin, out: &mut Vec<Part>) {
-    match roll(&l) {
+    // A value that is handed on from round to round stays where it is when
+    // as many rounds are taken at once.
+    let once = roll(&l, 1);
+    let rolled = match &once {
+        Some((_, back @ 2..)) => roll(&l, *back).or(once),
+        _ => once,
+    };
+    match rolled.map(|r| r.0) {
         Some([pre, Part::Table { body, table, count }, post]) => {
             for (p, last) in [(pre, false), (post, true)] {
                 let Part::Once(l) = p else { unreachable!() };
@@ -569,7 +576,8 @@ pub fn split(l: Lin, out: &mut Vec<Part>) {
     }
 }
 
-fn roll(l: &Lin) -> Option<[Part; 3]> {
+/// With `times` as many rounds in one. Also tells how far back they look.
+fn roll(l: &Lin, times: usize) -> Option<([Part; 3], usize)> {
     let (n, n_in) = (l.ins.len(), l.n_in);
     if n < 256 {
         return None;
@@ -585,7 +593,7 @@ fn roll(l: &Lin) -> Option<[Part; 3]> {
             })
     };
     let mid = n / 2;
-    let p = (1..=MAX_PERIOD.min(n / 8)).find(|&p| (mid..(mid + (4 * p).max(64)).min(n - p)).all(|i| same(i, p)))?;
+    let p = (1..=MAX_PERIOD.min(n / 8)).find(|&p| (mid..(mid + (4 * p).max(64)).min(n - p)).all(|i| same(i, p)))? * times;
     let mut s = mid;
     while s > 0 && same(s - 1, p) {
         s -= 1;
@@ -636,7 +644,7 @@ fn roll(l: &Lin) -> Option<[Part; 3]> {
         Back(usize, usize),
     }
     let mut state: Vec<S> = Vec::new();
-    let mut place: HashMap<S, u32> = HashMap::new();
+    let mut place: HashMap<S, u32> = HashMap::default();
     let mut slot = |x: S| {
         if let S::Back(o, b) = x {
             for b in 1..b {
@@ -756,7 +764,8 @@ fn roll(l: &Lin) -> Option<[Part; 3]> {
     let mut pre = Lin { n_in, consts: l.consts.clone(), ins: l.ins[..s].to_vec(), outs: first? };
     pre.sweep();
     let body = Lin { n_in: width, consts, ins, outs };
-    Some([Part::Once(pre), Part::Table { body, table, count: rounds }, Part::Once(post)])
+    let back = state.iter().map(|x| if let S::Back(_, b) = x { *b } else { 1 }).max().unwrap_or(1);
+    Some(([Part::Once(pre), Part::Table { body, table, count: rounds }, Part::Once(post)], back))
 }
 
 // ---------------------------------------------------------------------------

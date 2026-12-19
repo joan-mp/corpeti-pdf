@@ -116,7 +116,7 @@ impl Jit {
         let truth = |v: usize| v >= l.n_in && l.ins[v - l.n_in].p.truth();
         let (nums, masks) = (allocate(l, |v| !truth(v)), allocate(l, truth));
         let need = nums.count.max(l.outs.len());
-        let groups = (1..=4).rev().find(|g| need <= VALUES / g && masks.count <= 7 / g).unwrap_or(1);
+        let groups = (1..=8).rev().find(|g| need <= VALUES / g && masks.count <= 7 / g).unwrap_or(1);
 
         // With too many truths, the last two registers pass around those that
         // live in memory, behind the numbers there.
