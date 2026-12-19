@@ -1427,6 +1427,29 @@ impl<'a> Interp<'a> {
         ((w.min(cap).ceil() as u32).max(1), (h.min(cap).ceil() as u32).max(1))
     }
 
+    /// Size to decode an image at, and the part of it to decode if it would
+    /// take much memory and little of it is in sight.
+    fn image_need(&self, dict: &Dict) -> ((u32, u32), Option<[f64; 4]>) {
+        let m = &self.gs.ctm;
+        let (w, h) = (m.a.hypot(m.b), m.c.hypot(m.d));
+        let size = |k| dict.get(k).map(|o| self.doc.resolve(o)).and_then(|o| o.as_f64()).unwrap_or(0.0);
+        let area = w.min(size("Width")) * h.min(size("Height"));
+        // Quantized so that zooming doesn't thrash the cache.
+        let q = |v: u32| v.next_power_of_two().max(16);
+        if area <= (16 << 20) as f64 {
+            let whole = |v: f64| q(v.min(1e6).ceil() as u32);
+            return ((whole(w), whole(h)), None);
+        }
+        let c = self.canvas.clip_rect();
+        let seen = m.invert().map(|i| i.transform_rect(&Rect::new(c.x as f64, c.y as f64, (c.x + c.w) as f64, (c.y + c.h) as f64)).intersect(&Rect::new(0.0, 0.0, 1.0, 1.0)));
+        if let Some(r) = seen.filter(|r| r.width() * r.height() < 0.5) {
+            let whole = |v: f64| v.min(4e9).ceil() as u32;
+            return ((whole(w), whole(h)), Some([r.x0, 1.0 - r.y1, r.x1, 1.0 - r.y0]));
+        }
+        let (tw, th) = self.image_target();
+        ((q(tw), q(th)), None)
+    }
+
     fn draw_image_stream(&mut self, s: &Arc<Stream>, id: Option<ObjRef>) {
         let ctm = self.gs.ctm;
         let db = ctm.transform_rect(&Rect::new(0.0, 0.0, 1.0, 1.0));
@@ -1435,19 +1458,16 @@ impl<'a> Interp<'a> {
         if !db.intersects(&cr) {
             return;
         }
-        let (tw, th) = self.image_target();
-        // Quantize the target so zooming doesn't thrash the cache.
-        let q = |v: u32| v.next_power_of_two().max(16);
-        let (tw, th) = (q(tw), q(th));
+        let ((tw, th), part) = self.image_need(&s.dict);
         let img = match id {
             Some(r) => {
-                let key = (r, tw, th);
+                let key = (r, tw, th, part.unwrap_or_default().map(|v| (v as f32).to_bits()));
                 let cached = self.cache.images.lock().get(&key);
                 match cached {
                     Some(i) => Some(i),
                     None => {
                         let res = self.res.last().cloned();
-                        let i = decode_image_cancellable(self.doc, ImageSource::Stream(s), res.as_deref(), Some((tw, th)), self.cancel).map(Arc::new);
+                        let i = decode_image_cancellable(self.doc, ImageSource::Stream(s), res.as_deref(), Some((tw, th)), part, self.cancel).map(Arc::new);
                         if (self.cancel)() {
                             self.cancelled = true;
                             return;
@@ -1461,7 +1481,7 @@ impl<'a> Interp<'a> {
             }
             None => {
                 let res = self.res.last().cloned();
-                decode_image_cancellable(self.doc, ImageSource::Stream(s), res.as_deref(), Some((tw, th)), self.cancel).map(Arc::new)
+                decode_image_cancellable(self.doc, ImageSource::Stream(s), res.as_deref(), Some((tw, th)), part, self.cancel).map(Arc::new)
             }
         };
         if let Some(img) = img {
@@ -1512,9 +1532,11 @@ impl<'a> Interp<'a> {
         }
         let Some(pm) = tiny_skia::PixmapRef::from_bytes(own.as_deref().unwrap_or(&img.rgba), w, h) else { return };
         // Image space: unit square, first row at the top.
-        let im = Matrix::new(1.0 / w as f64, 0.0, 0.0, -1.0 / h as f64, 0.0, 1.0).then(&ctm);
+        let [u0, v0, u1, v1] = img.part;
+        let (pw, ph) = ((u1 - u0) / w as f64, (v1 - v0) / h as f64);
+        let im = Matrix::new(pw, 0.0, 0.0, -ph, u0, 1.0 - v0).then(&ctm);
         // Much enlarged samples show as the squares they are.
-        let blocky = !img.interpolate && ctm.a.hypot(ctm.b) >= 4.0 * w as f64 && ctm.c.hypot(ctm.d) >= 4.0 * h as f64;
+        let blocky = !img.interpolate && ctm.a.hypot(ctm.b) * pw >= 4.0 && ctm.c.hypot(ctm.d) * ph >= 4.0;
         let quality = if blocky { tiny_skia::FilterQuality::Nearest } else { tiny_skia::FilterQuality::Bilinear };
         let mut paint = Paint::default();
         paint.anti_alias = true;

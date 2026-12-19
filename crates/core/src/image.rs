@@ -17,7 +17,11 @@ pub struct DecodedImage {
     pub stencil: bool,
     /// Asks to be smoothed when enlarged.
     pub interpolate: bool,
+    /// The part of the image this is: left, top, right, bottom, from 0 to 1.
+    pub part: [f64; 4],
 }
+
+pub const WHOLE: [f64; 4] = [0.0, 0.0, 1.0, 1.0];
 
 /// Image source: a stream XObject or an inline image.
 pub enum ImageSource<'a> {
@@ -64,16 +68,18 @@ fn target(w: usize, h: usize, max: Option<(u32, u32)>) -> (usize, usize) {
 }
 
 pub fn decode_image(doc: &Document, src: ImageSource, resources: Option<&Dict>, max: Option<(u32, u32)>) -> Option<DecodedImage> {
-    decode_image_cancellable(doc, src, resources, max, &|| false)
+    decode_image_cancellable(doc, src, resources, max, None, &|| false)
 }
 
-/// As [`decode_image`]; `cancel` is polled during long decodes, which then
+/// As [`decode_image`], but only `part` of the image is needed, if that can
+/// be had; `max` is still the size of all of it. `cancel` is polled during long decodes, which then
 /// return None (a cancelled decode never yields a partial image).
 pub fn decode_image_cancellable(
     doc: &Document,
     src: ImageSource,
     resources: Option<&Dict>,
-    max: Option<(u32, u32)>,
+    mut max: Option<(u32, u32)>,
+    mut part: Option<[f64; 4]>,
     cancel: &(dyn Fn() -> bool + Sync),
 ) -> Option<DecodedImage> {
     let (dict, inline) = match &src {
@@ -151,6 +157,21 @@ pub fn decode_image_cancellable(
     };
     let mut p = Params { w, h, bpc, cs, stencil, decode, color_key };
 
+    if part.is_some() {
+        // A mask has to be cut at the same places.
+        let mask = [dict.get("SMask"), dict.get("Mask")].into_iter().flatten().find_map(|m| doc.resolve(m).as_stream().cloned());
+        let same = mask.is_none_or(|m| {
+            let size = |k| r(m.dict.get(k)).and_then(|v| v.as_i64());
+            let jpx = |c: &[FilterSpec]| c.iter().any(|f| f.filter == Filter::Jpx);
+            size("Width") == Some(w as i64) && size("Height") == Some(h as i64) && !jpx(&chain) && !jpx(&doc.filter_chain(&m.dict))
+        });
+        if !same {
+            part = None;
+            max = max.map(|(a, b)| (a.min(8192), b.min(8192)));
+        }
+    }
+    let mut cut = WHOLE;
+
     // Decode the base image.
     let (tw, th) = target(w, h, max);
     let mut img = match codec.as_ref().map(|c| c.filter) {
@@ -177,10 +198,20 @@ pub fn decode_image_cancellable(
                 }
             }
             p.bpc = 8;
-            let (tw, th) = target(cw, ch, max);
-            convert_rows(&p, &mut std::io::Cursor::new(samples), tw, th, comps)?
+            let mut samples = std::io::Cursor::new(samples);
+            if let Some(part) = part {
+                let win = window(cw, ch, part);
+                cut = win.fractions(cw, ch);
+                let mut r = Crop::new(&mut samples, &win, cw, comps * 8, cancel);
+                (p.w, p.h) = (win.w, win.h);
+                let (tw, th) = target(win.w, win.h, max.map(|m| win.scaled(cw, ch, m)));
+                convert_rows(&p, &mut r, tw, th, comps)?
+            } else {
+                let (tw, th) = target(cw, ch, max);
+                convert_rows(&p, &mut samples, tw, th, comps)?
+            }
         }
-        _ if parallel_ok(doc, &src, &chain, tw, th, &p) => {
+        _ if part.is_none() && parallel_ok(doc, &src, &chain, tw, th, &p) => {
             let ImageSource::Stream(s) = &src else { unreachable!() };
             let raw = doc.stream_raw(s);
             convert_parallel(&p, &raw, tw, th, if p.stencil { 1 } else { ncomp_cs }, &|part| doc.release(part), cancel)?
@@ -192,9 +223,23 @@ pub fn decode_image_cancellable(
                     crate::filters::apply_chain(Box::new(*data), &chain).0
                 }
             };
-            convert_rows(&p, &mut reader, tw, th, if p.stencil { 1 } else { ncomp_cs })?
+            let n = if p.stencil { 1 } else { ncomp_cs };
+            if let Some(part) = part {
+                let win = window(w, h, part);
+                cut = win.fractions(w, h);
+                let mut r = Crop::new(&mut reader, &win, w, n * p.bpc as usize, cancel);
+                (p.w, p.h) = (win.w, win.h);
+                let (tw, th) = target(win.w, win.h, max.map(|m| win.scaled(w, h, m)));
+                convert_rows(&p, &mut r, tw, th, n)?
+            } else {
+                convert_rows(&p, &mut reader, tw, th, n)?
+            }
         }
     };
+    if part.is_some() && cancel() {
+        return None;
+    }
+    img.part = cut;
 
     img.interpolate = r(key(dict, "Interpolate", "I")).and_then(|o| o.as_bool()).unwrap_or(false);
     // Soft mask / stencil mask.
@@ -205,8 +250,8 @@ pub fn decode_image_cancellable(
         };
         if let Some(Object::Stream(ms)) = mask {
             // As fine as it will be seen, or as the image if that is finer.
-            let room = max.map(|(a, b)| (a.max(img.width), b.max(img.height)));
-            if let Some(m) = decode_image_cancellable(doc, ImageSource::Stream(&ms), resources, room, cancel) {
+            let room = if part.is_some() { max } else { max.map(|(a, b)| (a.max(img.width), b.max(img.height))) };
+            if let Some(m) = decode_image_cancellable(doc, ImageSource::Stream(&ms), resources, room, part, cancel) {
                 if m.width > img.width || m.height > img.height {
                     enlarge(&mut img, m.width as usize, m.height as usize);
                 }
@@ -215,6 +260,96 @@ pub fn decode_image_cancellable(
         }
     }
     Some(img)
+}
+
+/// A window of an image, in its pixels.
+struct Window {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+}
+
+/// The pixels needed for `part` of an image, with a few around them to blend
+/// with. Starts at a whole byte whatever the bits per pixel.
+fn window(w: usize, h: usize, part: [f64; 4]) -> Window {
+    let cut = |a: f64, b: f64, n: usize| {
+        let from = ((a * n as f64).floor().max(0.0) as usize).min(n - 1).saturating_sub(2) & !7;
+        (from, ((b * n as f64).ceil().max(0.0) as usize).saturating_add(3).clamp(from + 1, n) - from)
+    };
+    let ((x, ww), (y, wh)) = (cut(part[0], part[2], w), cut(part[1], part[3], h));
+    Window { x, y, w: ww, h: wh }
+}
+
+impl Window {
+    fn fractions(&self, w: usize, h: usize) -> [f64; 4] {
+        let (w, h) = (w as f64, h as f64);
+        [self.x as f64 / w, self.y as f64 / h, (self.x + self.w) as f64 / w, (self.y + self.h) as f64 / h]
+    }
+    /// Size it has when all of the image has size `max`.
+    fn scaled(&self, w: usize, h: usize, max: (u32, u32)) -> (u32, u32) {
+        let f = |part: usize, n: usize, max: u32| (part as f64 / n as f64 * max as f64).ceil().max(1.0) as u32;
+        (f(self.w, w, max.0), f(self.h, h, max.1))
+    }
+}
+
+/// The rows of a window of an image, out of all of its data.
+struct Crop<'a> {
+    from: &'a mut dyn Read,
+    cancel: &'a (dyn Fn() -> bool + Sync),
+    /// Bytes to drop before the first row.
+    before: usize,
+    row: Vec<u8>,
+    /// What of each row is kept, and how much of that has been given out.
+    keep: std::ops::Range<usize>,
+    given: usize,
+    left: usize,
+}
+
+impl<'a> Crop<'a> {
+    fn new(from: &'a mut dyn Read, win: &Window, w: usize, bits: usize, cancel: &'a (dyn Fn() -> bool + Sync)) -> Crop<'a> {
+        let row = (w * bits).div_ceil(8);
+        let keep = win.x * bits / 8..((win.x + win.w) * bits).div_ceil(8);
+        Crop { from, cancel, before: row * win.y, row: vec![0; row], given: keep.len(), keep, left: win.h }
+    }
+}
+
+impl Read for Crop<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.before > 0 {
+            let mut junk = vec![0u8; self.before.min(1 << 20)];
+            while self.before > 0 {
+                let n = self.before.min(junk.len());
+                match if (self.cancel)() { 0 } else { self.from.read(&mut junk[..n])? } {
+                    0 => return Ok(0),
+                    n => self.before -= n,
+                }
+            }
+        }
+        if self.given == self.keep.len() {
+            if self.left == 0 || (self.cancel)() {
+                return Ok(0);
+            }
+            let mut got = 0;
+            while got < self.row.len() {
+                match self.from.read(&mut self.row[got..])? {
+                    0 => break,
+                    n => got += n,
+                }
+            }
+            if got == 0 {
+                return Ok(0);
+            }
+            self.row[got..].fill(0);
+            self.left -= 1;
+            self.given = 0;
+        }
+        let src = &self.row[self.keep.clone()][self.given..];
+        let n = src.len().min(out.len());
+        out[..n].copy_from_slice(&src[..n]);
+        self.given += n;
+        Ok(n)
+    }
 }
 
 /// A single plain Flate filter on a large, downsampled stream image.
@@ -665,7 +800,7 @@ fn convert_rows(p: &Params, r: &mut dyn Read, tw: usize, th: usize, ncomp: usize
             }
         }
     }
-    Some(DecodedImage { width: tw as u32, height: th as u32, rgba: out, stencil: p.stencil, interpolate: false })
+    Some(DecodedImage { width: tw as u32, height: th as u32, rgba: out, stencil: p.stencil, interpolate: false, part: WHOLE })
 }
 
 /// Huge Flate images being downsampled: inflate in parallel and box-filter
@@ -777,7 +912,7 @@ fn convert_parallel(
     for oy in 0..th {
         flush_row(&acc[oy * tw * 5..(oy + 1) * tw * 5], &mut out[oy * tw * 4..(oy + 1) * tw * 4]);
     }
-    Some(DecodedImage { width: tw as u32, height: th as u32, rgba: out, stencil: p.stencil, interpolate: false })
+    Some(DecodedImage { width: tw as u32, height: th as u32, rgba: out, stencil: p.stencil, interpolate: false, part: WHOLE })
 }
 
 /// Give `img` at least w x h samples, so that a finer mask keeps its detail.
@@ -841,6 +976,38 @@ fn apply_alpha(img: &mut DecodedImage, mask: &DecodedImage, stencil: bool) {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn a_window_of_an_image_matches_the_whole() {
+        // 1, 4 and 8 bits, with a mask of the same size and without.
+        for (bits, cs, mask) in [(1, "/DeviceGray", false), (4, "/DeviceRGB", false), (8, "/DeviceCMYK", false), (8, "/DeviceRGB", true)] {
+            let (w, h) = (101usize, 67usize);
+            let n = match cs { "/DeviceGray" => 1, "/DeviceRGB" => 3, _ => 4 };
+            let mut v = 7u32;
+            let mut noise = |len: usize| (0..len).map(|_| { v = v.wrapping_mul(1664525).wrapping_add(1013904223); (v >> 24) as u8 }).collect::<Vec<u8>>();
+            let (data, alpha) = (noise((w * n * bits).div_ceil(8) * h), noise(w * h));
+            let m = if mask { "/SMask 2 0 R" } else { "" };
+            let mut f = format!("%PDF-1.7\n1 0 obj << /Width {w} /Height {h} /BitsPerComponent {bits} /ColorSpace {cs} {m} /Length {} >> stream\n", data.len()).into_bytes();
+            f.extend(&data);
+            f.extend(format!("\nendstream endobj\n2 0 obj << /Width {w} /Height {h} /BitsPerComponent 8 /ColorSpace /DeviceGray /Length {} >> stream\n", alpha.len()).bytes());
+            f.extend(&alpha);
+            f.extend(b"\nendstream endobj\n3 0 obj << /Type /Catalog /Pages 4 0 R >> endobj\n4 0 obj << /Type /Pages /Count 0 /Kids [] >> endobj\ntrailer << /Root 3 0 R >>");
+            let doc = Document::from_bytes(f).unwrap();
+            let Object::Stream(s) = doc.get(crate::ObjRef::new(1, 0)) else { panic!() };
+            let get = |part| decode_image_cancellable(&doc, ImageSource::Stream(&s), None, Some((1000, 1000)), part, &|| false).unwrap();
+            let all = get(None);
+            assert_eq!((all.width, all.height, all.part), (101, 67, WHOLE));
+            for part in [[0.3, 0.4, 0.5, 0.6], [0.0, 0.0, 0.1, 0.1], [0.95, 0.9, 1.0, 1.0]] {
+                let win = get(Some(part));
+                let (x, y) = ((win.part[0] * w as f64).round() as usize, (win.part[1] * h as f64).round() as usize);
+                assert!(win.part[0] <= part[0] && win.part[3] >= part[3] && (win.width as usize) < w);
+                for r in 0..win.height as usize {
+                    let (a, b, n) = (r * win.width as usize * 4, ((y + r) * w + x) * 4, win.width as usize * 4);
+                    assert!(win.rgba[a..a + n] == all.rgba[b..b + n], "{bits} {cs} row {r}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn rgb_spans_match_general_filter_and_parallel_row_fragments() {

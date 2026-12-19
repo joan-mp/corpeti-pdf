@@ -191,9 +191,12 @@ impl ImpostorCache {
     }
 }
 
+/// An image at a size, and which part of it (as f32 bits).
+pub(crate) type ImageKey = (ObjRef, u32, u32, [u32; 4]);
+
 #[derive(Default)]
 pub(crate) struct ImageCache {
-    map: HashMap<(ObjRef, u32, u32), (Arc<DecodedImage>, u64)>,
+    map: HashMap<ImageKey, (Arc<DecodedImage>, u64)>,
     bytes: usize,
     tick: u64,
 }
@@ -201,7 +204,7 @@ pub(crate) struct ImageCache {
 const IMAGE_BUDGET: usize = 256 << 20;
 
 impl ImageCache {
-    pub(crate) fn get(&mut self, k: &(ObjRef, u32, u32)) -> Option<Arc<DecodedImage>> {
+    pub(crate) fn get(&mut self, k: &ImageKey) -> Option<Arc<DecodedImage>> {
         self.tick += 1;
         let t = self.tick;
         self.map.get_mut(k).map(|e| {
@@ -209,7 +212,7 @@ impl ImageCache {
             e.0.clone()
         })
     }
-    pub(crate) fn put(&mut self, k: (ObjRef, u32, u32), v: Arc<DecodedImage>) {
+    pub(crate) fn put(&mut self, k: ImageKey, v: Arc<DecodedImage>) {
         self.tick += 1;
         self.bytes += v.rgba.len();
         self.map.insert(k, (v, self.tick));
