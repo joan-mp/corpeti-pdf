@@ -32,7 +32,7 @@ pub struct Substitute {
 }
 
 /// Pick a substitute from a /BaseFont name and descriptor /Flags.
-pub fn substitute(base: &str, flags: u32) -> Option<Substitute> {
+pub fn substitute(base: &str, flags: u32, heavy: bool) -> Option<Substitute> {
     // Strip a subset tag ("ABCDEF+").
     let name = match base.find('+') {
         Some(6) => &base[7..],
@@ -40,7 +40,7 @@ pub fn substitute(base: &str, flags: u32) -> Option<Substitute> {
     };
     let lower = name.to_ascii_lowercase().replace([' ', '-', ',', '_'], "");
     let bold = lower.contains("bold") || lower.contains("black") || lower.contains("heavy") || lower.contains("semibold")
-        || flags & (1 << 18) != 0;
+        || heavy || flags & (1 << 18) != 0;
     let italic = lower.contains("italic") || lower.contains("oblique") || flags & (1 << 6) != 0;
     let family = if lower.starts_with("symbol") {
         Family::Symbol

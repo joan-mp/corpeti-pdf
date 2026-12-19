@@ -9,6 +9,7 @@ pub mod filters;
 pub mod font;
 pub mod function;
 pub mod geom;
+mod icc;
 pub mod image;
 pub mod inflate;
 pub mod object;

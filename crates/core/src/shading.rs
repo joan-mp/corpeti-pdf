@@ -41,7 +41,11 @@ impl Shading {
         let r = |k: &str| d.get(k).map(|o| doc.resolve(o));
         let ty = r("ShadingType")?.as_i64()? as u32;
         let cs = ColorSpace::parse(doc, &r("ColorSpace")?, resources)?;
-        let func = r("Function").and_then(|f| Function::parse(doc, &f)).map(Arc::new);
+        let func = match r("Function") {
+            // A shading whose function cannot be used is not painted.
+            Some(f) => Some(Arc::new(Function::parse(doc, &f).filter(|f| f.n_in() == if ty == 1 { 2 } else { 1 })?)),
+            None => None,
+        };
         let background = r("Background").and_then(|o| o.f64_array()).map(|v| cs.to_rgb(&v));
         let bbox = r("BBox").and_then(|o| o.f64_array()).and_then(|v| Rect::from_slice(&v));
         let arr = |k: &str| r(k).and_then(|o| o.f64_array());
@@ -93,8 +97,8 @@ impl Shading {
     fn color(&self, comps: &[f64]) -> [f64; 3] {
         match &self.func {
             Some(f) => {
-                let mut out = [0f64; 16];
-                let n = self.cs.n_comps().clamp(1, 16);
+                let mut out = [0f64; 32];
+                let n = self.cs.n_comps().clamp(1, 32);
                 f.eval(comps, &mut out[..n]);
                 self.cs.to_rgb(&out[..n])
             }

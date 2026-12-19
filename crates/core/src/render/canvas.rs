@@ -56,7 +56,7 @@ struct ClipState {
 
 pub enum LayerKind {
     Page,
-    Group { blend: BlendMode, alpha: f32, smask: Option<Arc<SoftMask>>, knockout: bool },
+    Group { blend: BlendMode, alpha: f32, smask: Option<Arc<SoftMask>>, knockout: bool, isolated: bool },
     /// Rendering a soft mask's group.
     MaskBuild { luminosity: bool, backdrop: [f32; 3], transfer: Option<Vec<u8>> },
 }
@@ -69,14 +69,21 @@ struct Layer {
     /// Clip-stack depth of the parent layer when this layer was pushed.
     parent_clip_depth: usize,
     /// Knockout group: each element composites with the group's initial
-    /// backdrop (transparent) instead of the elements before it.
+    /// backdrop instead of the elements before it.
     knockout: bool,
+    /// What lies under a non-isolated group, for blending with. Made when
+    /// first needed: it cannot change while the group is open.
+    backdrop: Option<Pixmap>,
+    /// How much of each pixel the elements cover, whatever their opacity.
+    /// Kept for groups that are elements of a knockout group.
+    shape: Option<Vec<u8>>,
 }
 
-/// Pixels under an element about to be drawn into a knockout layer.
-struct KoSave {
-    r: IRect,
-    old: Vec<u8>,
+impl Layer {
+    /// Whether elements blend only with what is in the layer.
+    fn isolated(&self) -> bool {
+        !matches!(self.kind, LayerKind::Group { isolated: false, .. })
+    }
 }
 
 pub struct Canvas {
@@ -94,7 +101,7 @@ impl Canvas {
         }
         let rect = IRect { x: 0, y: 0, w: w as i32, h: h as i32 };
         Some(Canvas {
-            layers: vec![Layer { pix: Surface::new(pix), rect, kind: LayerKind::Page, clips: vec![ClipState { rect, mask: None, id: 0 }], parent_clip_depth: 0, knockout: false }],
+            layers: vec![Layer { pix: Surface::new(pix), rect, kind: LayerKind::Page, clips: vec![ClipState { rect, mask: None, id: 0 }], parent_clip_depth: 0, knockout: false, backdrop: None, shape: None }],
             next_id: 1,
             combo: None,
         })
@@ -259,68 +266,219 @@ impl Canvas {
         Some(m)
     }
 
-    /// Transform from device space to the top layer's pixel space.
-    pub fn layer_offset(&self) -> Transform {
-        let r = self.top().rect;
-        Transform::from_translate(-r.x as f32, -r.y as f32)
+    /// Draw one element, bounded by `region`, into the top layer. `draw`
+    /// paints it on a surface given the device position of its corner, the
+    /// blend mode and a mask of the surface's size. `opacity` is the part of
+    /// its alpha that is not shape.
+    fn element(
+        &mut self,
+        region: IRect,
+        opacity: f32,
+        blend: BlendMode,
+        smask: Option<&Arc<SoftMask>>,
+        shape: Option<&[u8]>,
+        draw: &dyn Fn(&mut Surface, (i32, i32), BlendMode, Option<&Arc<Mask>>),
+    ) {
+        let r = region.intersect(&self.clip_rect()).intersect(&self.top().rect);
+        if r.is_empty() {
+            return;
+        }
+        let l = self.top();
+        let alone = l.knockout || l.shape.is_some() || blend != BlendMode::SourceOver && !l.isolated();
+        let mask = self.draw_mask(smask);
+        if !alone {
+            let l = self.layers.last_mut().unwrap();
+            return draw(&mut l.pix, (l.rect.x, l.rect.y), blend, mask.as_ref());
+        }
+        // The element by itself.
+        let lr = self.top().rect;
+        let crop = |m: Arc<Mask>| {
+            let mut d = Vec::with_capacity((r.w * r.h) as usize);
+            for y in r.y..r.y + r.h {
+                let a = ((y - lr.y) * lr.w + r.x - lr.x) as usize;
+                d.extend_from_slice(&m.data()[a..a + r.w as usize]);
+            }
+            Arc::new(Mask::from_vec(d, tiny_skia::IntSize::from_wh(r.w as u32, r.h as u32).unwrap()).unwrap())
+        };
+        let on_empty = |m: Option<Arc<Mask>>| {
+            let mut s = Surface::new(Pixmap::new(r.w as u32, r.h as u32).unwrap());
+            draw(&mut s, (r.x, r.y), BlendMode::SourceOver, m.map(crop).as_ref());
+            s.into_pixmap()
+        };
+        let e = on_empty(mask);
+        // Its shape: alpha with every opacity taken out.
+        let shape: Vec<u8> = match shape {
+            Some(s) => s.to_vec(),
+            None if opacity <= 0.0 => vec![0; (r.w * r.h) as usize],
+            None => {
+                let full = smask.map(|_| {
+                    let m = self.draw_mask(None);
+                    on_empty(m)
+                });
+                let k = 255.0 / (255.0 * opacity.min(1.0));
+                full.as_ref().unwrap_or(&e).data().as_chunks::<4>().0.iter().map(|p| (p[3] as f32 * k + 0.5).min(255.0) as u8).collect()
+            }
+        };
+        let blends = blend != BlendMode::SourceOver && !self.top().isolated();
+        if blends {
+            self.make_backdrop(self.layers.len() - 1);
+        }
+        let l = self.layers.last_mut().unwrap();
+        let (n, lw) = (r.w as usize * 4, lr.w as usize * 4);
+        let at = |y: usize| (r.y - lr.y) as usize * lw + y * lw + (r.x - lr.x) as usize * 4;
+        let px = l.pix.px().data_mut();
+        // What it is drawn on: the group so far, or nothing in a knockout.
+        let mut own = Pixmap::new(r.w as u32, r.h as u32).unwrap();
+        if !l.knockout {
+            for (y, o) in own.data_mut().chunks_exact_mut(n).enumerate() {
+                o.copy_from_slice(&px[at(y)..at(y) + n]);
+            }
+        }
+        let paint = PixmapPaint { opacity: 1.0, blend_mode: blend, quality: tiny_skia::FilterQuality::Nearest };
+        let new = if blends {
+            let under = l.backdrop.as_ref().unwrap().data();
+            let mut t = Pixmap::new(r.w as u32, r.h as u32).unwrap();
+            for (y, (t, o)) in t.data_mut().chunks_exact_mut(n).zip(own.data().chunks_exact(n)).enumerate() {
+                t.copy_from_slice(&under[at(y)..at(y) + n]);
+                over(t, o);
+            }
+            t.draw_pixmap(0, 0, e.as_ref(), &paint, Transform::identity(), None);
+            // Take the backdrop out again.
+            for (y, row) in t.data_mut().chunks_exact_mut(n).enumerate() {
+                let i = y * n;
+                let rows = row.as_chunks_mut::<4>().0.iter_mut().zip(under[at(y)..at(y) + n].as_chunks::<4>().0);
+                for ((t, b), (o, e)) in rows.zip(own.data()[i..i + n].as_chunks::<4>().0.iter().zip(e.data()[i..i + n].as_chunks::<4>().0)) {
+                    let a = 255 - div255((255 - o[3] as u32) * (255 - e[3] as u32));
+                    for c in 0..3 {
+                        t[c] = (t[c] as i32 - div255(b[c] as u32 * (255 - a)) as i32).clamp(0, a as i32) as u8;
+                    }
+                    t[3] = a as u8;
+                }
+            }
+            t
+        } else {
+            own.draw_pixmap(0, 0, e.as_ref(), &paint, Transform::identity(), None);
+            own
+        };
+        for (y, row) in new.data().chunks_exact(n).enumerate() {
+            let d = &mut px[at(y)..at(y) + n];
+            if l.knockout {
+                // It replaces what was there as far as its shape goes.
+                let f = &shape[y * r.w as usize..];
+                for ((d, s), &f) in d.as_chunks_mut::<4>().0.iter_mut().zip(row.as_chunks::<4>().0).zip(f) {
+                    for c in 0..4 {
+                        d[c] = (div255(d[c] as u32 * (255 - f as u32)) + s[c] as u32).min(255) as u8;
+                    }
+                }
+            } else {
+                d.copy_from_slice(row);
+            }
+        }
+        if let Some(total) = &mut l.shape {
+            for (y, f) in shape.chunks_exact(r.w as usize).enumerate() {
+                let a = ((r.y - lr.y) as usize + y) * lr.w as usize + (r.x - lr.x) as usize;
+                for (t, &f) in total[a..].iter_mut().zip(f) {
+                    *t = (255 - div255((255 - *t as u32) * (255 - f as u32))) as u8;
+                }
+            }
+        }
+    }
+
+    /// Composite everything below layer `i`, as far as its groups let it see.
+    fn make_backdrop(&mut self, i: usize) {
+        if self.layers[i].backdrop.is_some() {
+            return;
+        }
+        let sees = i > 0 && !self.layers[i - 1].isolated();
+        if sees {
+            self.make_backdrop(i - 1);
+        }
+        let r = self.layers[i].rect;
+        let mut b = Pixmap::new(r.w as u32, r.h as u32).unwrap();
+        if let Some(p) = i.checked_sub(1).map(|i| &mut self.layers[i]) {
+            let pr = p.rect;
+            let v = r.intersect(&pr);
+            p.pix.px();
+            let knockout = p.knockout;
+            let under = p.backdrop.take();
+            let (pw, w, n) = (pr.w as usize, r.w as usize, v.w as usize * 4);
+            for y in v.y..v.y + v.h {
+                let from = ((y - pr.y) as usize * pw + (v.x - pr.x) as usize) * 4;
+                let to = ((y - r.y) as usize * w + (v.x - r.x) as usize) * 4;
+                let d = &mut b.data_mut()[to..to + n];
+                if let Some(u) = under.as_ref().filter(|_| sees) {
+                    d.copy_from_slice(&u.data()[from..from + n]);
+                }
+                // Elements of a knockout group do not see each other.
+                if !knockout {
+                    over(d, &p.pix.px().data()[from..from + n]);
+                }
+            }
+            p.backdrop = under;
+        }
+        self.layers[i].backdrop = Some(b);
     }
 
     /// Fill `rect` (device space) with `paint`, modulated by a coverage
     /// buffer of rect.w x rect.h (and the clip and soft mask).
     pub fn fill_coverage(&mut self, rect: IRect, cov: &[u8], paint: &Paint, smask: Option<&Arc<SoftMask>>) {
-        let ko = self.ko_begin(rect);
-        self.fill_coverage_raw(rect, cov, paint, smask);
-        self.ko_end(ko, paint_opacity(paint));
+        let vis = rect.intersect(&self.clip_rect()).intersect(&self.top().rect);
+        self.element(rect, paint_opacity(paint), paint.blend_mode, smask, None, &|s, (ox, oy), blend, mask| {
+            let (lw, lh) = (s.width() as i32, s.height() as i32);
+            let mut data = vec![0u8; (lw * lh) as usize];
+            for y in vis.y..vis.y + vis.h {
+                let src = ((y - rect.y) * rect.w + (vis.x - rect.x)) as usize;
+                let dst = ((y - oy) * lw + (vis.x - ox)) as usize;
+                let n = vis.w as usize;
+                match mask {
+                    Some(b) => {
+                        for ((d, &c), &m) in data[dst..dst + n].iter_mut().zip(&cov[src..src + n]).zip(&b.data()[dst..dst + n]) {
+                            *d = ((c as u32 * m as u32 + 127) / 255) as u8;
+                        }
+                    }
+                    None => data[dst..dst + n].copy_from_slice(&cov[src..src + n]),
+                }
+            }
+            let mask = Mask::from_vec(data, tiny_skia::IntSize::from_wh(lw as u32, lh as u32).unwrap()).unwrap();
+            if let Some(rr) = tiny_skia::Rect::from_xywh((vis.x - ox) as f32, (vis.y - oy) as f32, vis.w as f32, vis.h as f32) {
+                let paint = Paint { blend_mode: blend, ..paint.clone() };
+                s.px().fill_rect(rr, &paint, Transform::identity(), Some(&mask));
+            }
+        });
     }
 
-    fn fill_coverage_raw(&mut self, rect: IRect, cov: &[u8], paint: &Paint, smask: Option<&Arc<SoftMask>>) {
-        let r = rect.intersect(&self.clip_rect()).intersect(&self.top().rect);
-        if r.is_empty() {
-            return;
-        }
-        let base = self.draw_mask(smask);
-        let l = self.layers.last_mut().unwrap();
-        let (lw, lh) = (l.pix.width() as i32, l.pix.height() as i32);
-        let mut data = vec![0u8; (lw * lh) as usize];
-        for y in r.y..r.y + r.h {
-            let src = ((y - rect.y) * rect.w + (r.x - rect.x)) as usize;
-            let dst = ((y - l.rect.y) * lw + (r.x - l.rect.x)) as usize;
-            let n = r.w as usize;
-            match &base {
-                Some(b) => {
-                    let bm = &b.data()[dst..dst + n];
-                    for ((d, &c), &m) in data[dst..dst + n].iter_mut().zip(&cov[src..src + n]).zip(bm) {
-                        *d = ((c as u32 * m as u32 + 127) / 255) as u8;
-                    }
-                }
-                None => data[dst..dst + n].copy_from_slice(&cov[src..src + n]),
-            }
-        }
-        let mask = Mask::from_vec(data, tiny_skia::IntSize::from_wh(lw as u32, lh as u32).unwrap()).unwrap();
-        if let Some(rr) = tiny_skia::Rect::from_xywh((r.x - l.rect.x) as f32, (r.y - l.rect.y) as f32, r.w as f32, r.h as f32) {
-            l.pix.px().fill_rect(rr, paint, Transform::identity(), Some(&mask));
-        }
+    /// Whether elements need more than drawing in place.
+    pub fn special(&self) -> bool {
+        let l = self.top();
+        l.knockout || l.shape.is_some()
     }
 
     /// Fill a path with a solid color, normal blending.
+    #[allow(clippy::too_many_arguments)]
     pub fn fill_solid(&mut self, path: &UPath, m: &Matrix, bounds: IRect, even_odd: bool, rgb: [f32; 3], alpha: f32, smask: Option<&Arc<SoftMask>>) {
         let Some((r, mask)) = self.solid_target(bounds, smask) else { return };
-        let ko = self.ko_begin(r);
+        let fill = |s: &mut Surface, (ox, oy): (i32, i32), mask| {
+            let m = m.then(&Matrix::translate(-ox as f64, -oy as f64));
+            s.fill(path, &m, IRect { x: r.x - ox, y: r.y - oy, ..r }, even_odd, SolidBlend::new(rgb, alpha), mask);
+        };
+        if self.special() {
+            return self.element(r, alpha, BlendMode::SourceOver, smask, None, &|s, o, _, mask| fill(s, o, mask.cloned()));
+        }
         let l = self.layers.last_mut().unwrap();
-        let (ox, oy) = (l.rect.x, l.rect.y);
-        let m = m.then(&Matrix::translate(-ox as f64, -oy as f64));
-        l.pix.fill(path, &m, IRect { x: r.x - ox, y: r.y - oy, ..r }, even_odd, SolidBlend::new(rgb, alpha), mask);
-        self.ko_end(ko, alpha);
+        fill(&mut l.pix, (l.rect.x, l.rect.y), mask);
     }
 
     /// Draw a cached glyph mask at `rect` in a solid color, normal blending.
     pub(super) fn draw_glyph(&mut self, g: Arc<super::GlyphMask>, rect: IRect, rgb: [f32; 3], alpha: f32, smask: Option<&Arc<SoftMask>>) {
         let Some((r, mask)) = self.solid_target(rect, smask) else { return };
-        let ko = self.ko_begin(r);
+        let glyph = |s: &mut Surface, (ox, oy): (i32, i32), mask| {
+            s.glyph(g.clone(), (rect.x - ox, rect.y - oy), IRect { x: r.x - ox, y: r.y - oy, ..r }, SolidBlend::new(rgb, alpha), mask);
+        };
+        if self.special() {
+            return self.element(r, alpha, BlendMode::SourceOver, smask, None, &|s, o, _, mask| glyph(s, o, mask.cloned()));
+        }
         let l = self.layers.last_mut().unwrap();
-        let (ox, oy) = (l.rect.x, l.rect.y);
-        l.pix.glyph(g, (rect.x - ox, rect.y - oy), IRect { x: r.x - ox, y: r.y - oy, ..r }, SolidBlend::new(rgb, alpha), mask);
-        self.ko_end(ko, alpha);
+        glyph(&mut l.pix, (l.rect.x, l.rect.y), mask);
     }
 
     /// The visible part of `bounds` and the mask to draw it through. A
@@ -335,32 +493,19 @@ impl Canvas {
     }
 
     pub fn fill_path(&mut self, path: &Path, rule: FillRule, paint: &Paint, smask: Option<&Arc<SoftMask>>, ts: Transform) {
-        if self.clip_is_empty() {
-            return;
-        }
-        let ko = if self.top().knockout { self.ko_begin(device_bounds(path, ts, 1.0)) } else { None };
-        let mask = self.draw_mask(smask);
-        let off = self.layer_offset();
-        let l = self.layers.last_mut().unwrap();
-        l.pix.px().fill_path(path, paint, rule, ts.post_concat(off), mask.as_deref());
-        self.ko_end(ko, paint_opacity(paint));
+        self.element(device_bounds(path, ts, 1.0), paint_opacity(paint), paint.blend_mode, smask, None, &|s, (ox, oy), blend, mask| {
+            let paint = Paint { blend_mode: blend, ..paint.clone() };
+            s.px().fill_path(path, &paint, rule, ts.post_translate(-ox as f32, -oy as f32), mask.map(|m| &**m));
+        });
     }
 
     pub fn stroke_path(&mut self, path: &Path, paint: &Paint, stroke: &tiny_skia::Stroke, smask: Option<&Arc<SoftMask>>, ts: Transform) {
-        if self.clip_is_empty() {
-            return;
-        }
-        let ko = if self.top().knockout {
-            let sc = (ts.sx.abs() + ts.kx.abs()).max(ts.sy.abs() + ts.ky.abs());
-            self.ko_begin(device_bounds(path, ts, stroke.width * sc * stroke.miter_limit.max(1.0) + 2.0))
-        } else {
-            None
-        };
-        let mask = self.draw_mask(smask);
-        let off = self.layer_offset();
-        let l = self.layers.last_mut().unwrap();
-        l.pix.px().stroke_path(path, paint, stroke, ts.post_concat(off), mask.as_deref());
-        self.ko_end(ko, paint_opacity(paint));
+        let sc = (ts.sx.abs() + ts.kx.abs()).max(ts.sy.abs() + ts.ky.abs());
+        let bounds = device_bounds(path, ts, stroke.width * sc * stroke.miter_limit.max(1.0) + 2.0);
+        self.element(bounds, paint_opacity(paint), paint.blend_mode, smask, None, &|s, (ox, oy), blend, mask| {
+            let paint = Paint { blend_mode: blend, ..paint.clone() };
+            s.px().stroke_path(path, &paint, stroke, ts.post_translate(-ox as f32, -oy as f32), mask.map(|m| &**m));
+        });
     }
 
     /// Composite a premultiplied RGBA buffer covering device rect `r`.
@@ -370,12 +515,14 @@ impl Canvas {
         }
         let Some(size) = tiny_skia::IntSize::from_wh(r.w as u32, r.h as u32) else { return };
         let Some(pm) = Pixmap::from_vec(data, size) else { return };
-        let ko = self.ko_begin(r);
-        let mask = self.draw_mask(smask);
-        let l = self.layers.last_mut().unwrap();
-        let paint = PixmapPaint { opacity: alpha, blend_mode: blend, quality: tiny_skia::FilterQuality::Nearest };
-        l.pix.px().draw_pixmap(r.x - l.rect.x, r.y - l.rect.y, pm.as_ref(), &paint, Transform::identity(), mask.as_deref());
-        self.ko_end(ko, alpha);
+        self.draw_pixmap(r, &pm, alpha, blend, smask, None);
+    }
+
+    fn draw_pixmap(&mut self, r: IRect, pm: &Pixmap, alpha: f32, blend: BlendMode, smask: Option<&Arc<SoftMask>>, shape: Option<&[u8]>) {
+        self.element(r, alpha, blend, smask, shape, &|s, (ox, oy), blend, mask| {
+            let paint = PixmapPaint { opacity: alpha, blend_mode: blend, quality: tiny_skia::FilterQuality::Nearest };
+            s.px().draw_pixmap(r.x - ox, r.y - oy, pm.as_ref(), &paint, Transform::identity(), mask.map(|m| &**m));
+        });
     }
 
     /// Begin a transparency group (or a soft-mask build) covering `bounds`.
@@ -410,7 +557,8 @@ impl Canvas {
         let depth = parent.clips.len();
         let id = self.new_id();
         let knockout = matches!(kind, LayerKind::Group { knockout: true, .. });
-        self.layers.push(Layer { pix: Surface::new(pix), rect, kind, clips: vec![ClipState { rect: pc.rect.intersect(&rect), mask, id }], parent_clip_depth: depth, knockout });
+        let shape = (matches!(kind, LayerKind::Group { .. }) && self.special()).then(|| vec![0; (rect.w * rect.h) as usize]);
+        self.layers.push(Layer { pix: Surface::new(pix), rect, kind, clips: vec![ClipState { rect: pc.rect.intersect(&rect), mask, id }], parent_clip_depth: depth, knockout, backdrop: None, shape });
     }
 
     /// End a group: composite it onto the layer below.
@@ -418,16 +566,18 @@ impl Canvas {
         if self.layers.len() < 2 {
             return;
         }
-        let mut l = self.layers.pop().unwrap();
+        let l = self.layers.pop().unwrap();
         let LayerKind::Group { blend, alpha, smask, .. } = l.kind else { return };
         let below = self.layers.last_mut().unwrap();
         below.clips.truncate(l.parent_clip_depth.max(1));
-        let ko = self.ko_begin(l.rect);
-        let mask = self.draw_mask(smask.as_ref());
-        let below = self.layers.last_mut().unwrap();
-        let paint = PixmapPaint { opacity: alpha, blend_mode: blend, quality: tiny_skia::FilterQuality::Nearest };
-        below.pix.px().draw_pixmap(l.rect.x - below.rect.x, l.rect.y - below.rect.y, l.pix.px().as_ref(), &paint, Transform::identity(), mask.as_deref());
-        self.ko_end(ko, alpha);
+        let (r, shape) = (l.rect, l.shape);
+        // Shape covers the layer; elements are cut to what is visible.
+        let v = r.intersect(&self.clip_rect()).intersect(&self.top().rect);
+        let shape = shape.map(|s| (v.y..v.y + v.h).flat_map(|y| {
+            let a = ((y - r.y) * r.w + v.x - r.x) as usize;
+            s[a..a + v.w as usize].iter().copied()
+        }).collect::<Vec<u8>>());
+        self.draw_pixmap(r, &l.pix.into_pixmap(), alpha, blend, smask.as_ref(), shape.as_deref());
     }
 
     /// End a soft-mask build and return the mask.
@@ -471,63 +621,20 @@ impl Canvas {
     pub fn set_knockout(&mut self, on: bool) {
         self.layers.last_mut().unwrap().knockout = on;
     }
+}
 
-    /// Before drawing an element bounded by `region` into a knockout layer:
-    /// save the pixels it may touch and reset them to the initial backdrop.
-    fn ko_begin(&mut self, region: IRect) -> Option<KoSave> {
-        let clip = self.clip_rect();
-        let l = self.layers.last_mut().unwrap();
-        if !l.knockout {
-            return None;
-        }
-        let r = region.intersect(&clip).intersect(&l.rect);
-        let lw = l.pix.width() as usize;
-        let mut old = Vec::with_capacity((r.w.max(0) * r.h.max(0) * 4) as usize);
-        if !r.is_empty() {
-            let px = l.pix.px().data_mut();
-            for y in r.y..r.y + r.h {
-                let a = (((y - l.rect.y) as usize) * lw + (r.x - l.rect.x) as usize) * 4;
-                let row = &mut px[a..a + r.w as usize * 4];
-                old.extend_from_slice(row);
-                row.fill(0);
-            }
-        }
-        Some(KoSave { r, old })
-    }
+#[inline(always)]
+fn div255(v: u32) -> u32 {
+    (v + 128 + (v + 128 >> 8)) >> 8
+}
 
-    /// After the element is drawn: where it has shape, it replaces what was
-    /// there. Shape is recovered from alpha over the element's constant
-    /// opacity; at anti-aliased edges the two blend in proportion.
-    fn ko_end(&mut self, save: Option<KoSave>, opacity: f32) {
-        let Some(KoSave { r, old }) = save else { return };
-        if r.is_empty() {
-            return;
+/// Premultiplied `s` over `d`.
+pub(super) fn over(d: &mut [u8], s: &[u8]) {
+    for (d, s) in d.as_chunks_mut::<4>().0.iter_mut().zip(s.as_chunks::<4>().0) {
+        let a = 255 - s[3] as u32;
+        for c in 0..4 {
+            d[c] = (s[c] as u32 + div255(d[c] as u32 * a)).min(255) as u8;
         }
-        let l = self.layers.last_mut().unwrap();
-        let lw = l.pix.width() as usize;
-        let px = l.pix.px().data_mut();
-        let op = opacity.clamp(0.0, 1.0);
-        let inv_op = if op > 0.0 { 1.0 / op } else { 0.0 };
-        let mut k = 0;
-        for y in r.y..r.y + r.h {
-            let a = (((y - l.rect.y) as usize) * lw + (r.x - l.rect.x) as usize) * 4;
-            for (d, o) in px[a..a + r.w as usize * 4].chunks_exact_mut(4).zip(old[k..k + r.w as usize * 4].chunks_exact(4)) {
-                let f = if op >= 1.0 { d[3] as u32 } else { ((d[3] as f32 * inv_op + 0.5) as u32).min(255) };
-                if f >= 255 {
-                    continue;
-                }
-                for c in 0..4 {
-                    // d = o + (d - o) * f  (premultiplied lerp)
-                    let v = o[c] as i32 + ((d[c] as i32 - o[c] as i32) * f as i32 + 127) / 255;
-                    d[c] = v.clamp(0, 255) as u8;
-                }
-            }
-            k += r.w as usize * 4;
-        }
-    }
-
-    pub fn layer_count(&self) -> usize {
-        self.layers.len()
     }
 }
 

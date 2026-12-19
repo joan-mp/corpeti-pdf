@@ -15,6 +15,8 @@ pub struct DecodedImage {
     /// Premultiplied RGBA, top row first. For stencil masks only alpha matters.
     pub rgba: Vec<u8>,
     pub stencil: bool,
+    /// Asks to be smoothed when enlarged.
+    pub interpolate: bool,
 }
 
 /// Image source: a stream XObject or an inline image.
@@ -90,7 +92,7 @@ pub fn decode_image_cancellable(
         ImageSource::Inline(d, _) => {
             let mut d2 = Dict::new();
             if let Some(f) = key(d, "Filter", "F") {
-                let f = match f.as_name() {
+                let long = |f: &Object| match f.as_name() {
                     Some(b"AHx") => Object::name("ASCIIHexDecode"),
                     Some(b"A85") => Object::name("ASCII85Decode"),
                     Some(b"LZW") => Object::name("LZWDecode"),
@@ -99,6 +101,10 @@ pub fn decode_image_cancellable(
                     Some(b"CCF") => Object::name("CCITTFaxDecode"),
                     Some(b"DCT") => Object::name("DCTDecode"),
                     _ => f.clone(),
+                };
+                let f = match doc.resolve(f) {
+                    Object::Array(a) => Object::Array(Arc::new(a.iter().map(long).collect())),
+                    f => long(&f),
                 };
                 d2.insert("Filter", f);
             }
@@ -183,16 +189,21 @@ pub fn decode_image_cancellable(
         }
     };
 
+    img.interpolate = r(key(dict, "Interpolate", "I")).and_then(|o| o.as_bool()).unwrap_or(false);
     // Soft mask / stencil mask.
     if !p.stencil {
-        if let Some(sm) = r(dict.get("SMask")).and_then(|o| o.as_stream().cloned()) {
-            if let Some(m) = decode_image_cancellable(doc, ImageSource::Stream(&sm), resources, Some((img.width, img.height)), cancel) {
-                apply_alpha(&mut img, &m, false);
-            }
-        } else if let Some(Object::Stream(ms)) = r(dict.get("Mask")) {
-            if let Some(m) = decode_image_cancellable(doc, ImageSource::Stream(&ms), resources, Some((img.width, img.height)), cancel) {
-                // Stencil mask: alpha = painted where sample says so.
-                apply_alpha(&mut img, &m, true);
+        let (mask, hard) = match r(dict.get("SMask")).filter(|o| o.as_stream().is_some()) {
+            Some(m) => (Some(m), false),
+            None => (r(dict.get("Mask")), true),
+        };
+        if let Some(Object::Stream(ms)) = mask {
+            // As fine as it will be seen, or as the image if that is finer.
+            let room = max.map(|(a, b)| (a.max(img.width), b.max(img.height)));
+            if let Some(m) = decode_image_cancellable(doc, ImageSource::Stream(&ms), resources, room, cancel) {
+                if m.width > img.width || m.height > img.height {
+                    enlarge(&mut img, m.width as usize, m.height as usize);
+                }
+                apply_alpha(&mut img, &m, hard);
             }
         }
     }
@@ -364,7 +375,10 @@ struct RowConv<'p> {
     single_lut: Option<Vec<[u8; 4]>>,
     cs: ColorSpace,
     fast_rgb: bool,
-    fast_cmyk: bool,
+    /// Plain CMYK, or all of it inverted.
+    fast_cmyk: Option<bool>,
+    /// Table of sRGB over the raw sample values, for colors slow to convert.
+    grid: Option<(Vec<usize>, Vec<f32>)>,
     /// Every converted pixel is opaque.
     opaque: bool,
 }
@@ -392,9 +406,31 @@ impl<'p> RowConv<'p> {
         let cs = p.cs.clone().unwrap_or(ColorSpace::Gray);
         let identity_decode = p.decode.iter().all(|&(a, b)| a == 0.0 && b == 1.0);
         let fast_rgb = bpc == 8 && matches!(cs, ColorSpace::Rgb) && identity_decode;
-        let fast_cmyk = bpc == 8 && matches!(cs, ColorSpace::Cmyk) && identity_decode;
+        let inverted = p.decode.len() >= 4 && p.decode.iter().all(|&(a, b)| a == 1.0 && b == 0.0);
+        let fast_cmyk = (bpc == 8 && ncomp == 4 && matches!(cs, ColorSpace::Cmyk) && (identity_decode || inverted)).then_some(inverted);
+        let side = if ncomp == 3 { 33 } else { 17 };
+        let cells = (side as usize).pow(ncomp.min(4) as u32);
+        let slow = !fast_rgb && fast_cmyk.is_none() && !(matches!(cs, ColorSpace::Rgb) && bpc == 8);
+        let grid = (slow && matches!(ncomp, 3 | 4) && cs.n_comps() == ncomp && p.w * p.h > cells * 2).then(|| {
+            use rayon::prelude::*;
+            let mut t = vec![0f32; cells * 3];
+            t.par_chunks_mut(3 * side).enumerate().for_each(|(i, row)| {
+                for (j, o) in row.chunks_exact_mut(3).enumerate() {
+                    let mut k = i * side + j;
+                    let mut c = [0f64; 4];
+                    for n in (0..ncomp).rev() {
+                        let (d0, d1) = p.decode.get(n).copied().unwrap_or((0.0, 1.0));
+                        c[n] = d0 + (k % side) as f64 / (side - 1) as f64 * (d1 - d0);
+                        k /= side;
+                    }
+                    let rgb = cs.to_rgb(&c[..ncomp]);
+                    (o[0], o[1], o[2]) = (rgb[0] as f32, rgb[1] as f32, rgb[2] as f32);
+                }
+            });
+            (vec![side; ncomp], t)
+        });
         let opaque = p.color_key.is_none() && !p.stencil;
-        RowConv { p, w: p.w, bpc, ncomp, row_bytes, single_lut, cs, fast_rgb, fast_cmyk, opaque }
+        RowConv { p, w: p.w, bpc, ncomp, row_bytes, single_lut, cs, fast_rgb, fast_cmyk, grid, opaque }
     }
 
     fn decode_val(p: &Params, bpc: usize, c: usize, raw: u32) -> f64 {
@@ -427,13 +463,26 @@ impl<'p> RowConv<'p> {
                 d[..3].copy_from_slice(s);
                 d[3] = 255;
             }
-        } else if self.fast_cmyk {
+        } else if let Some(inv) = self.fast_cmyk {
+            let flip = if inv { 255 } else { 0 };
+            let ink = |v: u8| (v ^ flip) as f32 * (1.0 / 255.0);
             for (d, c) in rgba_row.chunks_exact_mut(4).zip(row.chunks_exact(4)).take(w) {
-                let k = 255 - c[3] as u32;
-                d[0] = ((255 - c[0] as u32) * k / 255) as u8;
-                d[1] = ((255 - c[1] as u32) * k / 255) as u8;
-                d[2] = ((255 - c[2] as u32) * k / 255) as u8;
-                d[3] = 255;
+                let o = crate::color::mix_inks(ink(c[0]), ink(c[1]), ink(c[2]), ink(c[3]));
+                d.copy_from_slice(&[(o[0] * 255.0 + 0.5) as u8, (o[1] * 255.0 + 0.5) as u8, (o[2] * 255.0 + 0.5) as u8, 255]);
+            }
+        } else if let Some((sides, table)) = &self.grid {
+            let k = 1.0 / ((1u32 << bpc.min(8)) - 1) as f64;
+            let mut last = ([0u32; 4], [0u8; 4]);
+            for (x, d) in rgba_row.chunks_exact_mut(4).enumerate().take(w) {
+                let mut raw = [0u32; 4];
+                for c in 0..ncomp {
+                    raw[c] = self.raw_at(row, x * ncomp + c);
+                }
+                if x == 0 || raw != last.0 {
+                    let o = crate::icc::simplex(sides, table, &raw.map(|v| v as f64 * k));
+                    last = (raw, [(o[0] * 255.0 + 0.5) as u8, (o[1] * 255.0 + 0.5) as u8, (o[2] * 255.0 + 0.5) as u8, 255]);
+                }
+                d.copy_from_slice(&last.1);
             }
         } else if let Some(lut) = &self.single_lut {
             if bpc == 8 {
@@ -606,7 +655,7 @@ fn convert_rows(p: &Params, r: &mut dyn Read, tw: usize, th: usize, ncomp: usize
             }
         }
     }
-    Some(DecodedImage { width: tw as u32, height: th as u32, rgba: out, stencil: p.stencil })
+    Some(DecodedImage { width: tw as u32, height: th as u32, rgba: out, stencil: p.stencil, interpolate: false })
 }
 
 /// Huge Flate images being downsampled: inflate in parallel and box-filter
@@ -718,7 +767,41 @@ fn convert_parallel(
     for oy in 0..th {
         flush_row(&acc[oy * tw * 5..(oy + 1) * tw * 5], &mut out[oy * tw * 4..(oy + 1) * tw * 4]);
     }
-    Some(DecodedImage { width: tw as u32, height: th as u32, rgba: out, stencil: p.stencil })
+    Some(DecodedImage { width: tw as u32, height: th as u32, rgba: out, stencil: p.stencil, interpolate: false })
+}
+
+/// Give `img` at least w x h samples, so that a finer mask keeps its detail.
+fn enlarge(img: &mut DecodedImage, w: usize, h: usize) {
+    let (iw, ih) = (img.width as usize, img.height as usize);
+    let (w, h) = (w.max(iw), h.max(ih));
+    let smooth = img.interpolate || w < iw * 4 || h < ih * 4;
+    // Nearest samples and the weight (of 256) of the second.
+    let axis = |n: usize, from: usize| -> Vec<(usize, usize, u32)> {
+        (0..n)
+            .map(|i| {
+                if !smooth {
+                    let k = i * from / n;
+                    return (k, k, 0);
+                }
+                let p = ((i as f64 + 0.5) * from as f64 / n as f64 - 0.5).clamp(0.0, (from - 1) as f64);
+                (p as usize, (p as usize + 1).min(from - 1), (p.fract() * 256.0) as u32)
+            })
+            .collect()
+    };
+    let (ax, ay) = (axis(w, iw), axis(h, ih));
+    let src = img.rgba.as_chunks::<4>().0;
+    let mut out = Vec::with_capacity(w * h * 4);
+    for &(y0, y1, fy) in &ay {
+        for &(x0, x1, fx) in &ax {
+            let (a, b, c, d) = (src[y0 * iw + x0], src[y0 * iw + x1], src[y1 * iw + x0], src[y1 * iw + x1]);
+            out.extend((0..4).map(|k| {
+                let top = a[k] as u32 * (256 - fx) + b[k] as u32 * fx;
+                let bot = c[k] as u32 * (256 - fx) + d[k] as u32 * fx;
+                ((top * (256 - fy) + bot * fy + 32768) >> 16) as u8
+            }));
+        }
+    }
+    (img.width, img.height, img.rgba) = (w as u32, h as u32, out);
 }
 
 /// Multiply `img` alpha by the luminance (or stencil alpha) of `mask`, resampled.

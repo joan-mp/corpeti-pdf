@@ -141,6 +141,8 @@ pub struct Cff {
     privs: Vec<Private>,
     fd_select: FdSelect,
     pub matrix: [f64; 6],
+    /// Per private dictionary: size relative to `matrix`.
+    sizes: Vec<f32>,
     pub is_cid: bool,
 }
 
@@ -176,7 +178,8 @@ impl Cff {
         let top = tops.get(d, 0)?;
         let mut cs_off = None;
         let mut priv_ = None;
-        let mut matrix = [0.001, 0.0, 0.0, 0.001, 0.0, 0.0];
+        let mut matrix = [0.0f64; 6];
+        let mut sizes = Vec::new();
         let mut is_cid = false;
         let mut fd_array = None;
         let mut fd_sel = None;
@@ -196,11 +199,20 @@ impl Cff {
             if let Some((fds, _)) = Index::parse(d, fa) {
                 for i in 0..fds.count {
                     let fd = fds.get(d, i).unwrap_or(&[]);
-                    let mut pr = None;
-                    parse_dict(fd, |op, a| {
-                        if op == 18 && a.len() >= 2 {
-                            pr = Some((a[0] as usize, a[1] as usize));
-                        }
+                    let (mut pr, mut m) = (None, [0.0f64; 6]);
+                    parse_dict(fd, |op, a| match op {
+                        18 if a.len() >= 2 => pr = Some((a[0] as usize, a[1] as usize)),
+                        1207 if a.len() >= 6 => m.copy_from_slice(&a[..6]),
+                        _ => {}
+                    });
+                    // One of the two matrices usually is the identity or absent.
+                    let (own, top) = (m[0].abs(), matrix[0].abs());
+                    sizes.push(if own == 0.0 {
+                        if top == 0.0 { 0.001 } else { top }
+                    } else if top == 0.0 || own * top < 1e-5 {
+                        own
+                    } else {
+                        own * top
                     });
                     privs.push(pr.map(|(s, o)| parse_private(d, s, o)).unwrap_or_default());
                 }
@@ -220,9 +232,11 @@ impl Cff {
             privs.push(priv_.map(|(s, o)| parse_private(d, s, o)).unwrap_or_default());
         }
         if matrix.iter().any(|v| !v.is_finite()) || matrix[0] == 0.0 && matrix[1] == 0.0 {
-            matrix = [0.001, 0.0, 0.0, 0.001, 0.0, 0.0];
+            let k = sizes.first().copied().filter(|k| k.is_finite()).unwrap_or(0.001);
+            matrix = [k, 0.0, 0.0, k, 0.0, 0.0];
         }
-        Some(Cff { data, charstrings, gsubrs, privs, fd_select, matrix, is_cid })
+        let sizes = sizes.iter().map(|k| (k / matrix[0].abs()) as f32).map(|k| if k.is_finite() && k > 0.0 { k } else { 1.0 }).collect();
+        Some(Cff { data, charstrings, gsubrs, privs, fd_select, matrix, sizes, is_cid })
     }
 
     pub fn num_glyphs(&self) -> u32 {
@@ -259,11 +273,18 @@ impl Cff {
     /// `seac` maps a StandardEncoding code to a gid (for accented composites).
     pub fn outline(&self, gid: u32, pb: &mut PathBuilder, seac: &dyn Fn(u8) -> Option<u32>) -> Option<f64> {
         let cs = self.charstrings.get(&self.data, gid)?;
-        let pr = self.privs[self.fd_of(gid)];
-        let mut st = State::new(self, pr, pb);
+        let fd = self.fd_of(gid);
+        let pr = self.privs[fd];
+        let size = self.sizes.get(fd).copied().unwrap_or(1.0);
+        let mut own = PathBuilder::new();
+        let mut st = State::new(self, pr, if size == 1.0 { &mut *pb } else { &mut own });
         st.run(cs, 0, seac, 0);
         st.finish();
-        Some(st.width.unwrap_or(pr.default_w))
+        let width = st.width.unwrap_or(pr.default_w);
+        if let Some(p) = own.finish().and_then(|p| p.transform(tiny_skia::Transform::from_scale(size, size))) {
+            pb.push_path(&p);
+        }
+        Some(width * size as f64)
     }
 }
 

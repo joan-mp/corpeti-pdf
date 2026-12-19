@@ -44,7 +44,8 @@ impl Interp<'_> {
             }
             let Some(d) = dict(doc, Some(o)) else { continue };
             let flags = d.get("F").and_then(|o| doc.resolve(o).as_i64()).unwrap_or(0);
-            let sub = d.name("Subtype");
+            let sub = d.name("Subtype").map(|n| n.to_vec());
+            let sub = sub.as_deref();
             if flags & (HIDDEN | NO_VIEW) != 0 || sub == Some(b"Popup") || d.get("OC").is_some_and(|oc| !self.shows(oc)) {
                 continue;
             }
@@ -63,7 +64,12 @@ impl Interp<'_> {
                 let fit = Matrix::new(sx, 0.0, 0.0, sy, rect.x0 - b.x0 * sx, rect.y0 - b.y0 * sy);
                 self.concat(&fit);
                 self.draw_form(&ap, id);
-            } else if let Some(g) = a.synthesize(self) {
+                if sub != Some(b"Link") {
+                    continue;
+                }
+                self.reset();
+            }
+            if let Some(g) = a.synthesize(self) {
                 let alpha = a.num("CA").unwrap_or(1.0);
                 self.run_made_up(g.ops.into_bytes(), g.resources, alpha as f32, g.multiply);
             }

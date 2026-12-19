@@ -64,6 +64,12 @@ pub struct Font {
     cid_widths: Vec<(u32, u32, f64)>,
     default_width: f64,
     pub vertical: bool,
+    /// Vertical writing: default position and advance, and those of
+    /// (first cid, last cid, advance, position x, y), in ems.
+    dw2: (f64, f64),
+    w2: Vec<(u32, u32, f64, f64, f64)>,
+    /// Per code: horizontal scale that fits a substitute to its width.
+    squeeze: Vec<f32>,
     pub type3: Option<Type3>,
     cache: Mutex<HashMap<u32, Option<Arc<Path>>>>,
     cff_cid_to_gid: Option<HashMap<u16, u16>>,
@@ -77,6 +83,7 @@ pub struct Font {
 #[derive(Clone, Copy, Debug)]
 pub struct Char {
     pub code: u32,
+    pub cid: u32,
     pub glyph: GlyphId,
     /// Horizontal advance in text space units (before font size).
     pub width: f64,
@@ -156,6 +163,9 @@ impl Font {
             cid_widths: Vec::new(),
             default_width: 1.0,
             vertical: false,
+            dw2: (0.88, -1.0),
+            w2: Vec::new(),
+            squeeze: Vec::new(),
             type3: None,
             cache: Mutex::new(HashMap::new()),
             cff_cid_to_gid: None,
@@ -168,7 +178,7 @@ impl Font {
     fn load_program(doc: &Document, desc: Option<&Dict>, base: &str) -> (Program, Option<std14::Family>) {
         if let Some(fd) = desc {
             let usable = |d: &[u8]| ttf_parser::Face::parse(d, 0).is_ok();
-            if let Some(d) = stream_bytes(doc, fd.get("FontFile2")).filter(|d| usable(d)) {
+            if let Some(d) = stream_bytes(doc, fd.get("FontFile2")).map(sort_glyphs).filter(|d| usable(d)) {
                 return (Program::Sfnt(Arc::from(d)), None);
             }
             if let Some(o) = fd.get("FontFile3") {
@@ -196,7 +206,8 @@ impl Font {
             }
         }
         let flags = desc.and_then(|d| d.get("Flags")).and_then(|o| doc.resolve(o).as_i64()).unwrap_or(0) as u32;
-        match std14::substitute(base, flags) {
+        let num = |k: &str| desc.and_then(|d| d.get(k)).and_then(|o| doc.resolve(o).as_f64()).unwrap_or(0.0);
+        match std14::substitute(base, flags, num("StemV") >= 150.0 || num("FontWeight") >= 600.0) {
             Some(s) => (Program::Sfnt(s.data), Some(s.family)),
             None => (Program::None, None),
         }
@@ -221,7 +232,9 @@ impl Font {
                 }
             }
             Program::Cff(d) => {
-                if let Some(t) = ttf_parser::cff::Table::parse(d) {
+                if let Some(m) = f.cff.as_ref().map(|c| c.matrix) {
+                    f.matrix = Matrix::new(m[0], m[1], m[2], m[3], m[4], m[5]);
+                } else if let Some(t) = ttf_parser::cff::Table::parse(d) {
                     let m = t.matrix();
                     f.matrix = Matrix::new(m.sx as f64, m.ky as f64, m.kx as f64, m.sy as f64, m.tx as f64, m.ty as f64);
                 }
@@ -341,10 +354,19 @@ impl Font {
                 }
             }
         }
+        let any = f.widths.iter().any(|&w| w > 0.0);
+        if any && subst.is_some() {
+            f.squeeze = (0..256)
+                .map(|c| match f.program_advance(c as u32) {
+                    Some(adv) if f.has_widths[c] && f.widths[c] > 0.0 && f.widths[c] < adv * 0.98 => (f.widths[c] / adv).max(0.3) as f32,
+                    _ => 1.0,
+                })
+                .collect();
+        }
         for c in 0..256 {
             if !f.has_widths[c] {
-                if let Some(m) = missing.filter(|_| f.widths.iter().any(|&w| w > 0.0)) {
-                    f.widths[c] = m / 1000.0;
+                if any {
+                    f.widths[c] = missing.unwrap_or(0.0) / 1000.0;
                 } else if let Some(adv) = f.program_advance(c as u32) {
                     f.widths[c] = adv;
                 }
@@ -449,7 +471,9 @@ impl Font {
                 }
             }
             Program::Cff(d) => {
-                if let Some(t) = ttf_parser::cff::Table::parse(d) {
+                if let Some(m) = f.cff.as_ref().map(|c| c.matrix) {
+                    f.matrix = Matrix::new(m[0], m[1], m[2], m[3], m[4], m[5]);
+                } else if let Some(t) = ttf_parser::cff::Table::parse(d) {
                     let m = t.matrix();
                     f.matrix = Matrix::new(m.sx as f64, m.ky as f64, m.kx as f64, m.sy as f64, m.tx as f64, m.ty as f64);
                 }
@@ -463,6 +487,30 @@ impl Font {
                 f.cid_to_gid = Some(d.chunks(2).map(|c| u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)])).collect());
             }
             _ => {}
+        }
+        let nums = |o: &Object| o.as_f64().map(|v| v / 1000.0);
+        if let Some([y, w]) = r(cd, "DW2").and_then(|o| o.f64_array()).as_deref() {
+            f.dw2 = (y / 1000.0, w / 1000.0);
+        }
+        if let Some(Object::Array(w)) = r(cd, "W2") {
+            let items: Vec<Object> = w.iter().map(|o| doc.resolve(o)).collect();
+            let mut i = 0;
+            while let Some(c0) = items.get(i).and_then(|o| o.as_i64()) {
+                if let Some(Object::Array(v)) = items.get(i + 1) {
+                    let v: Vec<f64> = v.iter().filter_map(|o| nums(&doc.resolve(o))).collect();
+                    for (k, v) in v.chunks_exact(3).enumerate() {
+                        let c = (c0 as u32).saturating_add(k as u32);
+                        f.w2.push((c, c, v[0], v[1], v[2]));
+                    }
+                    i += 2;
+                } else {
+                    let v: Vec<f64> = items.iter().skip(i + 2).take(3).filter_map(nums).collect();
+                    if let (Some(c1), &[w, x, y]) = (items.get(i + 1).and_then(|o| o.as_i64()), &v[..]) {
+                        f.w2.push((c0 as u32, c1 as u32, w, x, y));
+                    }
+                    i += 5;
+                }
+            }
         }
         f.default_width = r(cd, "DW").and_then(|o| o.as_f64()).unwrap_or(1000.0) / 1000.0;
         if let Some(Object::Array(w)) = r(cd, "W") {
@@ -530,12 +578,26 @@ impl Font {
                 Some(b) => b.glyph(code, cid),
                 None => self.cid_glyph(cid),
             };
-            return Char { code, glyph, width, is_space: one_byte && code == 32 };
+            return Char { code, cid, glyph, width, is_space: one_byte && code == 32 };
         }
         let code = s[*pos] as u32;
         *pos += 1;
         let glyph = if self.kind == Kind::Simple { self.code_gid[code as usize] } else { code };
-        Char { code, glyph, width: self.widths[code as usize], is_space: code == 32 }
+        Char { code, cid: code, glyph, width: self.widths[code as usize], is_space: code == 32 }
+    }
+
+    /// Advance (negative: downwards) and position vector in vertical writing.
+    pub fn vertical_metrics(&self, cid: u32, width: f64) -> (f64, f64, f64) {
+        match self.w2.iter().find(|w| cid >= w.0 && cid <= w.1) {
+            Some(&(_, _, w, x, y)) => (w, x, y),
+            None => (self.dw2.1, width / 2.0, self.dw2.0),
+        }
+    }
+
+    /// Horizontal scale for drawing a character of a simple font.
+    #[inline]
+    pub fn squeeze(&self, code: u32) -> f64 {
+        self.squeeze.get(code as usize).map_or(1.0, |&s| s as f64)
     }
 
     fn cid_width(&self, cid: u32) -> f64 {
@@ -743,4 +805,56 @@ fn cff_cid_map(data: &[u8]) -> Option<HashMap<u16, u16>> {
         }
     }
     any.then_some(m)
+}
+
+/// Glyph data may be stored in any order, though `loca` then has entries
+/// that end before they start. Such a glyph goes on as far as it needs:
+/// store each one again, in order.
+fn sort_glyphs(d: Vec<u8>) -> Vec<u8> {
+    fn sorted(d: &[u8]) -> Option<Vec<u8>> {
+        let face = ttf_parser::RawFace::parse(d, 0).ok()?;
+        let table = |t: &[u8; 4]| face.table(ttf_parser::Tag::from_bytes(t));
+        let (loca, glyf, head) = (table(b"loca")?, table(b"glyf")?, table(b"head")?);
+        let long = *head.get(51)? != 0;
+        let at: Vec<usize> = if long { loca.as_chunks::<4>().0.iter().map(|b| u32::from_be_bytes(*b) as usize).collect() } else { loca.as_chunks::<2>().0.iter().map(|b| u16::from_be_bytes(*b) as usize * 2).collect() };
+        if at.windows(2).all(|w| w[0] <= w[1]) {
+            return None;
+        }
+        let mut starts: Vec<usize> = at.clone();
+        starts.sort_unstable();
+        starts.dedup();
+        let (mut body, mut index) = (Vec::with_capacity(glyf.len()), Vec::with_capacity(at.len() * 4));
+        for w in at.windows(2) {
+            index.extend((body.len() as u32).to_be_bytes());
+            let end = if w[1] >= w[0] { w[1] } else { starts[starts.partition_point(|&s| s <= w[0])..].first().copied().unwrap_or(glyf.len()) };
+            body.extend_from_slice(glyf.get(w[0]..end.min(glyf.len())).unwrap_or(&[]));
+            body.resize(body.len().next_multiple_of(4), 0);
+        }
+        index.extend((body.len() as u32).to_be_bytes());
+        let mut head = head.to_vec();
+        head[50..52].copy_from_slice(&[0, 1]);
+        let mut out = d.get(..12)?.to_vec();
+        let count = face.table_records.len() as usize;
+        let mut pos = 12 + count * 16;
+        let mut data = Vec::new();
+        for r in face.table_records {
+            let tag = r.tag.to_bytes();
+            let t = match &tag {
+                b"glyf" => &body[..],
+                b"loca" => &index[..],
+                b"head" => &head[..],
+                _ => face.table(r.tag).unwrap_or(&[]),
+            };
+            out.extend(tag);
+            for v in [0, pos as u32, t.len() as u32] {
+                out.extend(v.to_be_bytes());
+            }
+            data.extend_from_slice(t);
+            data.resize(data.len().next_multiple_of(4), 0);
+            pos = 12 + count * 16 + data.len();
+        }
+        out.extend(data);
+        Some(out)
+    }
+    sorted(&d).unwrap_or(d)
 }

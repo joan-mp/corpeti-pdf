@@ -2,6 +2,7 @@
 
 use crate::document::Document;
 use crate::function::Function;
+use crate::icc::{self, Icc};
 use crate::object::{Dict, Object};
 use std::sync::Arc;
 
@@ -10,7 +11,9 @@ pub enum ColorSpace {
     Gray,
     Rgb,
     Cmyk,
-    Lab { wp: [f64; 3], range: [f64; 4] },
+    Lab { range: [f64; 4] },
+    /// Defined by a profile or by CIE coordinates.
+    Cie(Arc<Icc>),
     Indexed { base: Arc<ColorSpace>, hival: usize, lookup: Arc<[u8]> },
     Separation { alt: Arc<ColorSpace>, func: Option<Arc<Function>>, none: bool, all: bool },
     DeviceN { n: usize, alt: Arc<ColorSpace>, func: Option<Arc<Function>> },
@@ -24,6 +27,7 @@ impl ColorSpace {
             ColorSpace::Rgb => 3,
             ColorSpace::Cmyk => 4,
             ColorSpace::Lab { .. } => 3,
+            ColorSpace::Cie(c) => c.n,
             ColorSpace::Indexed { .. } => 1,
             ColorSpace::Separation { .. } => 1,
             ColorSpace::DeviceN { n, .. } => *n,
@@ -34,6 +38,7 @@ impl ColorSpace {
     pub fn initial_color(&self) -> Vec<f64> {
         match self {
             ColorSpace::Cmyk => vec![0.0, 0.0, 0.0, 1.0],
+            ColorSpace::Cie(c) if c.n == 4 => vec![0.0, 0.0, 0.0, 1.0],
             ColorSpace::Lab { range, .. } => vec![0.0, 0.0f64.clamp(range[0], range[1]), 0.0f64.clamp(range[2], range[3])],
             ColorSpace::Separation { .. } | ColorSpace::DeviceN { .. } => vec![1.0; self.n_comps()],
             _ => vec![0.0; self.n_comps()],
@@ -63,7 +68,8 @@ impl ColorSpace {
             }
             ColorSpace::Rgb => [g(0).clamp(0.0, 1.0), g(1).clamp(0.0, 1.0), g(2).clamp(0.0, 1.0)],
             ColorSpace::Cmyk => cmyk_to_rgb(g(0), g(1), g(2), g(3)),
-            ColorSpace::Lab { wp, range } => lab_to_rgb(g(0), g(1).clamp(range[0], range[1]), g(2).clamp(range[2], range[3]), wp),
+            ColorSpace::Lab { range } => icc::lab_to_rgb(g(0), g(1).clamp(range[0], range[1]), g(2).clamp(range[2], range[3])),
+            ColorSpace::Cie(p) => p.to_rgb(c),
             ColorSpace::Indexed { base, hival, lookup } => {
                 let i = (g(0).round().max(0.0) as usize).min(*hival);
                 let n = base.n_comps();
@@ -88,8 +94,8 @@ impl ColorSpace {
                 }
                 match func {
                     Some(f) => {
-                        let mut out = [0f64; 8];
-                        let n = alt.n_comps().min(8);
+                        let mut out = [0f64; 32];
+                        let n = alt.n_comps().min(32);
                         f.eval(&[g(0)], &mut out[..n]);
                         alt.to_rgb(&out[..n])
                     }
@@ -101,8 +107,8 @@ impl ColorSpace {
             }
             ColorSpace::DeviceN { n, alt, func } => match func {
                 Some(f) => {
-                    let mut out = [0f64; 8];
-                    let m = alt.n_comps().min(8);
+                    let mut out = [0f64; 32];
+                    let m = alt.n_comps().min(32);
                     f.eval(&c[..(*n).min(c.len())], &mut out[..m]);
                     alt.to_rgb(&out[..m])
                 }
@@ -143,32 +149,57 @@ impl ColorSpace {
             Object::Array(a) => {
                 let fam = a.first().and_then(|o| o.as_name())?;
                 match fam {
-                    b"DeviceGray" | b"G" | b"CalGray" => Some(ColorSpace::Gray),
-                    b"DeviceRGB" | b"RGB" | b"CalRGB" => Some(ColorSpace::Rgb),
+                    b"DeviceGray" | b"G" => Some(ColorSpace::Gray),
+                    b"DeviceRGB" | b"RGB" => Some(ColorSpace::Rgb),
                     b"DeviceCMYK" | b"CMYK" => Some(ColorSpace::Cmyk),
+                    b"CalGray" | b"CalRGB" => {
+                        let d = doc.resolve(a.get(1).unwrap_or(&Object::Null));
+                        let nums = |k: &str| d.as_dict().and_then(|d| d.get(k)).and_then(|o| doc.resolve(o).f64_array());
+                        let arr = |k: &str| nums(k).and_then(|v| <[f64; 3]>::try_from(v).ok());
+                        let white = arr("WhitePoint").filter(|w| w[0] > 0.0 && w[1] > 0.0 && w[2] > 0.0).unwrap_or([0.9505, 1.0, 1.089]);
+                        let gray = fam == b"CalGray";
+                        let icc = if gray {
+                            let g = d.as_dict().and_then(|d| d.get("Gamma")).and_then(|o| doc.resolve(o).as_f64()).unwrap_or(1.0);
+                            Icc::cal_gray(g.max(0.01))
+                        } else {
+                            let m = nums("Matrix").and_then(|v| v.try_into().ok()).unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+                            Icc::cal_rgb(white, arr("Gamma").unwrap_or([1.0; 3]).map(|g| g.max(0.01)), m)
+                        };
+                        Some(if icc.is_srgb() { [ColorSpace::Rgb, ColorSpace::Gray][gray as usize].clone() } else { ColorSpace::Cie(Arc::new(icc)) })
+                    }
                     b"Lab" => {
                         let d = a.get(1).map(|o| doc.resolve(o));
-                        let d = d.as_ref().and_then(|o| o.as_dict());
-                        let wp = d.and_then(|d| d.get("WhitePoint")).and_then(|o| o.f64_array()).unwrap_or(vec![0.9505, 1.0, 1.089]);
-                        let range = d.and_then(|d| d.get("Range")).and_then(|o| o.f64_array()).unwrap_or(vec![-100.0, 100.0, -100.0, 100.0]);
-                        Some(ColorSpace::Lab {
-                            wp: [wp[0], wp.get(1).copied().unwrap_or(1.0), wp.get(2).copied().unwrap_or(1.089)],
-                            range: [range[0], range[1], range[2], range[3]],
-                        })
+                        let range = d.as_ref().and_then(|o| o.as_dict()?.get("Range")).and_then(|o| doc.resolve(o).f64_array()).and_then(|v| v.try_into().ok());
+                        Some(ColorSpace::Lab { range: range.unwrap_or([-100.0, 100.0, -100.0, 100.0]) })
                     }
                     b"ICCBased" => {
                         let s = a.get(1).map(|o| doc.resolve(o))?;
                         let d = s.as_dict()?;
-                        if let Some(alt) = d.get("Alternate") {
-                            if let Some(cs) = Self::parse_depth(doc, alt, resources, depth + 1) {
-                                return Some(cs);
+                        let alt = || Self::parse_depth(doc, d.get("Alternate")?, resources, depth + 1).filter(|c| !matches!(c, ColorSpace::Pattern { .. }));
+                        let n = d.get("N").and_then(|o| doc.resolve(o).as_i64());
+                        let n = n.filter(|n| matches!(n, 1 | 3 | 4)).map(|n| n as usize).or_else(|| Some(alt()?.n_comps())).unwrap_or(3);
+                        let load = || Icc::parse(&doc.decode_stream(s.as_stream()?).ok()?, n).map(Arc::new);
+                        let icc = match a[1].as_ref() {
+                            Some(r) => {
+                                let hit = doc.profiles.lock().get(&r).cloned();
+                                hit.unwrap_or_else(|| {
+                                    let p = load();
+                                    doc.profiles.lock().insert(r, p.clone());
+                                    p
+                                })
                             }
-                        }
-                        match d.get("N").and_then(|o| doc.resolve(o).as_i64()).unwrap_or(3) {
-                            1 => Some(ColorSpace::Gray),
-                            4 => Some(ColorSpace::Cmyk),
-                            _ => Some(ColorSpace::Rgb),
-                        }
+                            None => load(),
+                        };
+                        let plain = || match n {
+                            1 => ColorSpace::Gray,
+                            4 => ColorSpace::Cmyk,
+                            _ => ColorSpace::Rgb,
+                        };
+                        Some(match icc {
+                            Some(p) if p.n == n && !p.is_srgb() => ColorSpace::Cie(p),
+                            Some(_) => plain(),
+                            None => alt().filter(|c| c.n_comps() == n).unwrap_or_else(plain),
+                        })
                     }
                     b"Indexed" | b"I" => {
                         let base = Self::parse_depth(doc, a.get(1)?, resources, depth + 1)?;
@@ -206,28 +237,43 @@ impl ColorSpace {
     }
 }
 
-/// CMYK to sRGB. A cheap but reasonable approximation of a SWOP-ish conversion.
-pub fn cmyk_to_rgb(c: f64, m: f64, y: f64, k: f64) -> [f64; 3] {
-    let (c, m, y, k) = (c.clamp(0.0, 1.0), m.clamp(0.0, 1.0), y.clamp(0.0, 1.0), k.clamp(0.0, 1.0));
-    [(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k)]
+/// sRGB of every mix of full inks on coated paper (bit 3: C, 2: M, 1: Y, 0: K).
+const INKS: [[f32; 3]; 16] = [
+    [1.0, 1.0, 1.0],
+    [0.1373, 0.1216, 0.1255],
+    [1.0, 0.9490, 0.0],
+    [0.1098, 0.1020, 0.0],
+    [0.9255, 0.0, 0.5490],
+    [0.1412, 0.0, 0.0],
+    [0.9294, 0.1098, 0.1412],
+    [0.1333, 0.0, 0.0],
+    [0.0, 0.6784, 0.9373],
+    [0.0, 0.0588, 0.1412],
+    [0.0, 0.6510, 0.3137],
+    [0.0, 0.0745, 0.0],
+    [0.1804, 0.1922, 0.5725],
+    [0.0, 0.0, 0.0078],
+    [0.2118, 0.2119, 0.2235],
+    [0.0, 0.0, 0.0],
+];
+
+/// CMYK to sRGB: partial inks cover paper at random, so each mix shows in
+/// proportion to the chance of it (Neugebauer).
+#[inline(always)]
+pub fn mix_inks(c: f32, m: f32, y: f32, k: f32) -> [f32; 3] {
+    let mut o = [0f32; 3];
+    let pair = |v: f32| [1.0 - v, v];
+    let (c, m, y, k) = (pair(c), pair(m), pair(y), pair(k));
+    for i in 0..16 {
+        let w = c[i >> 3] * m[i >> 2 & 1] * y[i >> 1 & 1] * k[i & 1];
+        o[0] += w * INKS[i][0];
+        o[1] += w * INKS[i][1];
+        o[2] += w * INKS[i][2];
+    }
+    o
 }
 
-fn lab_to_rgb(l: f64, a: f64, b: f64, wp: &[f64; 3]) -> [f64; 3] {
-    let fy = (l + 16.0) / 116.0;
-    let fx = fy + a / 500.0;
-    let fz = fy - b / 200.0;
-    let g = |t: f64| if t > 6.0 / 29.0 { t * t * t } else { 108.0 / 841.0 * (t - 4.0 / 29.0) };
-    let (x, y, z) = (wp[0] * g(fx), wp[1] * g(fy), wp[2] * g(fz));
-    let r = 3.2406 * x - 1.5372 * y - 0.4986 * z;
-    let gg = -0.9689 * x + 1.8758 * y + 0.0415 * z;
-    let bb = 0.0557 * x - 0.2040 * y + 1.0570 * z;
-    let gamma = |v: f64| {
-        let v = v.clamp(0.0, 1.0);
-        if v <= 0.0031308 {
-            12.92 * v
-        } else {
-            1.055 * v.powf(1.0 / 2.4) - 0.055
-        }
-    };
-    [gamma(r), gamma(gg), gamma(bb)]
+pub fn cmyk_to_rgb(c: f64, m: f64, y: f64, k: f64) -> [f64; 3] {
+    let f = |v: f64| v.clamp(0.0, 1.0) as f32;
+    mix_inks(f(c), f(m), f(y), f(k)).map(|v| v.min(1.0) as f64)
 }

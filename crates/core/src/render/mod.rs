@@ -31,6 +31,8 @@ pub struct ResourceCache {
     pub(crate) tiles: Mutex<TileCache>,
     /// Mean color of each colored tiling pattern.
     pub(crate) averages: Mutex<HashMap<ObjRef, [u8; 4]>>,
+    /// Whether each group form uses blend modes.
+    pub(crate) blends: Mutex<HashMap<ObjRef, bool>>,
     layers: std::sync::OnceLock<layers::Layers>,
 }
 
@@ -282,7 +284,9 @@ impl Renderer {
         if cancel.is_set() {
             return None;
         }
-        let mut canvas = canvas::Canvas::new(w, h, Some([255, 255, 255, 255]))?;
+        // A page is a group of its own: nothing blends with the paper.
+        let apart = page.resources.as_ref().is_some_and(|r| interp::blends(&self.doc, r, &mut Default::default(), 0));
+        let mut canvas = canvas::Canvas::new(w, h, (!apart).then_some([255; 4]))?;
         {
             let check = || cancel.is_set();
             let mut it = interp::Interp::new(&self.doc, &self.cache, &mut canvas, m, &check);
@@ -292,7 +296,14 @@ impl Renderer {
         if cancel.is_set() {
             return None;
         }
-        Some(RenderedPage { width: w, height: h, pixmap: canvas.into_pixmap() })
+        let mut pixmap = canvas.into_pixmap();
+        if apart {
+            let mut paper = tiny_skia::Pixmap::new(w.max(1), h.max(1))?;
+            paper.data_mut().fill(255);
+            canvas::over(paper.data_mut(), pixmap.data());
+            pixmap = paper;
+        }
+        Some(RenderedPage { width: w, height: h, pixmap })
     }
 }
 

@@ -494,3 +494,57 @@ mod tests {
         assert_eq!(o[0], 0.0);
     }
 }
+
+/// Whether the program certainly takes more from the stack than there is.
+pub fn underflows(src: &[u8], n_in: usize) -> bool {
+    /// Stack depth afterwards; Err(true): underflow, Err(false): unknown.
+    fn run(b: &[Node], mut d: usize) -> Result<usize, bool> {
+        let mut last: Option<&Node> = None;
+        let mut blocks: Vec<&[Node]> = Vec::new();
+        for n in b {
+            let (need, give) = match n {
+                Node::V(_) => (0, 1),
+                Node::Block(b) => {
+                    blocks.push(b);
+                    (0, 0)
+                }
+                Node::If | Node::IfElse => {
+                    d = d.checked_sub(1).ok_or(true)?;
+                    let k = if matches!(n, Node::If) { 1 } else { 2 };
+                    let from = blocks.len().checked_sub(k).ok_or(true)?;
+                    let a = run(blocks[from], d)?;
+                    let b = if k == 2 { run(blocks[from + 1], d)? } else { d };
+                    if a != b {
+                        return Err(false);
+                    }
+                    d = a;
+                    blocks.truncate(from);
+                    (0, 0)
+                }
+                Node::Op(op) => {
+                    use OpCode::*;
+                    match op {
+                        Abs | Ceiling | Cos | Cvi | Cvr | Floor | Ln | Log | Neg | Round | Sin | Sqrt | Truncate | Not => (1, 1),
+                        Add | Atan | Div | Exp | Idiv | Mod | Mul | Sub | And | Bitshift | Eq | Ge | Gt | Le | Lt | Ne | Or | Xor => (2, 1),
+                        Dup => (1, 2),
+                        Exch => (2, 2),
+                        Pop => (1, 0),
+                        Index => (1, 1),
+                        Roll => (2, 0),
+                        Copy => match last {
+                            Some(Node::V(V::I(n))) if *n >= 0 && *n < 100 => (1 + *n as usize, 2 * *n as usize),
+                            _ => return Err(false),
+                        },
+                    }
+                }
+            };
+            d = d.checked_sub(need).ok_or(true)? + give;
+            last = Some(n);
+        }
+        Ok(d)
+    }
+    match parse_block(src, &mut 0, 0).as_deref() {
+        Some([Node::Block(b), ..]) => run(b, n_in) == Err(true),
+        _ => false,
+    }
+}

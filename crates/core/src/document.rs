@@ -172,6 +172,8 @@ pub struct Document {
     objstms: Mutex<ObjStmCache>,
     crypt: Option<Decryptor>,
     repaired: AtomicBool,
+    /// Color profiles by object (None: unusable).
+    pub(crate) profiles: Mutex<HashMap<crate::object::ObjRef, Option<Arc<crate::icc::Icc>>>>,
     pub pages: PageTree,
 }
 
@@ -216,6 +218,7 @@ impl Document {
             objstms: Mutex::new(ObjStmCache { map: HashMap::new(), bytes: 0, tick: 0, budget: 64 << 20 }),
             crypt: None,
             repaired: AtomicBool::new(repaired),
+            profiles: Default::default(),
             pages: PageTree::default(),
         };
         // A catalog that doesn't resolve means a lying xref: repair.

@@ -178,7 +178,7 @@ impl CMap {
         let mut code = 0u32;
         for n in 1..=4usize.min(rest.len()) {
             let v = be(&rest[..n]);
-            if self.codespace.iter().any(|&(nb, lo, hi)| nb as usize == n && v >= lo && v <= hi) {
+            if self.codespace.iter().any(|&(nb, lo, hi)| nb as usize == n && (0..n).all(|i| (lo >> (i * 8) & 255..=hi >> (i * 8) & 255).contains(&(v >> (i * 8) & 255)))) {
                 n_match = n;
                 code = v;
                 break;

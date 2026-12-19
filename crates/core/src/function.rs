@@ -130,6 +130,9 @@ impl Function {
                 let s = obj.as_stream()?;
                 let range = pairs(r("Range").as_ref())?;
                 let code = doc.decode_stream(s).ok()?;
+                if crate::ps::underflows(&code, domain.len()) {
+                    return None;
+                }
                 let prog = PsProgram::compile(&code, domain.len(), range.len())?;
                 let t = std::time::Instant::now();
                 let fast = crate::psc::Compiled::compile(&code, domain.len(), range.len()).map(Arc::new);
