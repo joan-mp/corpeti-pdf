@@ -1,6 +1,6 @@
 # corpeti-pdf — handoff notes
 
-Last updated 2026-12-18. Written so another agent can resume without the
+Last updated 2026-12-19. Written so another agent can resume without the
 original conversation.
 
 ## 1. Goal and ground rules
@@ -26,6 +26,9 @@ Load time has hard limits.
 
 ### Rules
 
+- **Universality first (user, 2026-12-19).** The reader must work on any PDF,
+  not score on the arena. The pdf.js corpus (§3e) and `sys_set` decide
+  priorities and trade-offs; the arena only measures speed.
 - **Benchmark fairness:** the pdf-arena regenerates its PDFs with random
   seeds. Never tailor code to an arena file, seed or generator style. Every
   optimization must be generic.
@@ -41,7 +44,8 @@ Load time has hard limits.
 - **Machine state:** the laptop is often on battery (powersave governor,
   ~600 MHz). Absolute timings then drift about 2× slower. Compare A/B runs
   back to back, and never benchmark two things concurrently.
-- **Profiling:** `perf` is blocked. Use these instead:
+- **Profiling:** `perf record -e cycles:u` works (the `fast` profile keeps
+  line tables). Also:
   - `CORPETI_TRACE=1`: phase timings.
   - `CORPETI_OPPROF=1`: time per operator at content depth 0.
 
@@ -69,19 +73,25 @@ The workspace `Cargo.toml` has two crates. `.cargo/config.toml` sets
 | `image.rs` | `decode_image` and `decode_image_cancellable`; `RowConv`; box-filter downsampling while decoding; `convert_parallel` (sink-mode parallel inflate plus parallel downsample for big Flate images); JPEG, JPX and JBIG2 |
 | `color.rs`, `function.rs` | colour spaces, PDF functions (types 0, 2, 3, 4) |
 | `ps.rs`, `psc.rs` | PostScript calculator: interpreter, and `psc`, which compiles to SSA with loop rerolling and Brent cycle detection |
-| `shading.rs` | shading types 1–7 (type 4 strip bug fixed); `TriRaster` samples pixel centres only (see failures) |
-| `font/` | own CFF engine (`cff.rs`), Type 1, TrueType, Type 3, CMaps, encodings, std14 substitutes; `Font.uid` for glyph caching |
+| `shading.rs`, `mesh.rs` | shading types 1–3; types 4–7 with 16 samples per pixel, front to back, in parallel tiles |
+| `font/` | own CFF engine (`cff.rs`), Type 1, TrueType, Type 3, CMaps, encodings, std14 substitutes; `fallback.rs` takes codes of composite fonts that are not embedded to Unicode and finds a system font; `Font.uid` for glyph caching |
 | `render/mod.rs` | `Renderer`; `Cancel`; `ResourceCache` (image LRU, `ImpostorCache` 256 MB, `GlyphCache` 64 MB) |
 | `render/interp.rs` | content interpreter, listed below |
+| `render/fill.rs`, `render/surface.rs` | own fill engine (signed area, or 16 winding samples when subpaths wind against each other); each layer queues solid shapes and glyphs and draws them in parallel bands |
+| `render/annots.rs` | annotations and form fields; makes an appearance when there is none |
+| `render/layers.rs` | optional content groups and memberships |
 | `render/canvas.rs` | layer stack over tiny-skia `Pixmap`s, listed below |
 | `render/raster.rs` | exact signed-area accumulation rasterizer: parallel 16-row bands, Area and Density modes, thin-stroke deposit; `is_single_convex` |
 | `render/path.rs` | `UPath` stores verbs and f64 points separately. Use `segments()` and `len()` in place of the old `.segs` field. |
 
 What `render/interp.rs` handles:
 
-- `fill_path`, in order: tiny convex path; more than 20k segments goes to the
-  accumulation raster; otherwise tiny-skia.
-- Strokes.
+- `fill_path`: more than 20k segments goes to the accumulation raster, normal
+  blending to the fill engine, the rest to tiny-skia.
+- Strokes. Below one pixel they are drawn one pixel wide, snapped to the grid
+  when horizontal or vertical, with the square root of their width as opacity
+  (chosen on the pdf.js corpus). Pattern tiles and huge paths keep exact
+  coverage.
 - Glyph cache path.
 - `draw_form`: groups, the impostor cache for isolated groups, and knockout.
 - Patterns: per-copy save/restore and exact deep-zoom tiling.
@@ -91,7 +101,7 @@ What `render/canvas.rs` handles:
 
 - clip masks;
 - soft masks (`MaskBuild` / `pop_mask`);
-- `blend_solid_coverage`, which has a fast path for opaque runs;
+- `fill_solid` and `draw_glyph`, which queue on the layer's `Surface`;
 - `fill_coverage`;
 - knockout (`ko_begin` / `ko_end`, see §5).
 
@@ -171,17 +181,20 @@ Reference diffs (mean, lower is better) must not regress:
 
 | Page | Mean diff |
 |---|---|
-| babel_p1 | 8.309 |
-| babel_p2 | 7.059 |
+| babel_p1 | 2.421 |
+| babel_p2 | 2.148 |
 | oraculo_p1 | 0.036 |
-| guiones_p1 | 2.832 |
+| guiones_p1 | 2.780 |
 | ovillo_p1 | 0.782 |
 
 ### b) Real-document regression vs poppler
 
 Run `python3 bench/compare.py <outdir> $(cat bench/sys_set.txt)`. It covers
-24 pages of system documentation PDFs. Average the first column. The historical target is **3.34**. The unchanged 537d94c build measured
-**3.547** on this system. Check the actual baseline alongside that target.
+24 pages of system documentation PDFs. Average the first column. Currently **3.235**.
+
+`bench/check.sh [binary]` runs a), b) and d) together in a few seconds
+(correctness only, not timing). It defaults to the quick build,
+`cargo build --profile fast`.
 
 ### c) Own synthetic stress suite (the user's idea)
 
@@ -239,6 +252,29 @@ Engines disagree among themselves, so judge against truth instead.
   - Before the blend fixes, corpeti failed Hue/Color pair 2 (error 10.5)
     and knockout overlap (51).
 
+### e) pdf.js corpus vs poppler
+
+1,132 small PDFs from bug reports, many of them broken. They are not ours:
+keep them outside the repo.
+
+```sh
+cd ~/projects/corpeti-bench/corpus   # git clone --depth 1 --sparse mozilla/pdf.js pdfjs
+python3 bench/corpus.py ~/projects/corpeti-bench/corpus/pdfjs/test/pdfs \
+  --work ~/projects/corpeti-bench/corpus/out     # about 30 s
+```
+
+| | 2026-12-19 first run | now |
+|---|---|---|
+| similar to poppler | 742 | 847 |
+| different | 355 | 253 |
+| panics in the engine / hangs | 3 / 0 | 0 / 0 |
+| does not open (password or damaged) | 16 | 16 |
+
+"CRASH" in the report includes the CLI's own exit on a missing password or
+page. "Different" does not mean wrong: poppler fails many JBIG2, JPEG 2000 and
+non-embedded font files that we draw. Look at both images before changing
+anything. Only page 1 is checked.
+
 ## 4. Commit history
 
 | Commit | Contents |
@@ -273,41 +309,42 @@ Engines disagree among themselves, so judge against truth instead.
 
 ## 6. Known failure points (by priority)
 
-1. **Type 4–7 mesh anti-aliasing.** `TriRaster` samples pixel centres only,
-   so sub-pixel triangles vanish. corpeti is the outlier on the meshes case
-   (small scale: c-p 8.1, c-g 6.2, p-g 2.9).
-
-   Fix: use `raster.rs` area coverage as the triangle mask, with Gouraud
-   colour. This also likely affects arena malla.
+1. **Corpus differences not yet explained or fixed** (§3e). Known real ones:
+   - vertical text with fallback fonts is misplaced
+     (`vertical_rotated_fallback_glyphs`);
+   - substitutes wider than the PDF's widths overlap (`bug1671312_*`);
+   - clipping to text with CFF CID fonts (`text_clip_cff_cid`);
+   - an xref table with junk inside loses objects (`filled-background`);
+   - black image in `issue6931_reduced`, filled shapes in `issue13561_reduced`,
+     blank `issue14200`;
+   - CalRGB/CalGray and transfer functions are ignored or approximate;
+   - `issue19517` takes 6.8 s.
 2. **Memory use** remains an issue on large images, dense paths and
    the 30k-font stress case. Use the latest measurements in
    [the Arena comparison](bench/ARENA.md) for the first two.
-3. **The aes case is raster-bound, not crypto-bound.** About 99% of the time
-   goes to `f` with 60k large triangles. That points to big-fill overdraw:
-   the accumulation resolve loop is unvectorized, and tiny-skia is 2.3×
-   faster than our exact-area raster on big convex fills, so the ≤ 24 px
-   limit stays. To measure crypto on its own, use `lexbench` on the aes file
-   or shrink its geometry in synth.
+3. **Patterns and shadings still go through tiny-skia.** The tile is sampled
+   over the whole bounding box and then sampled again through the path (63% of
+   babel p2). Make them a paint of the fill engine so only covered pixels are
+   computed.
 4. **Non-isolated groups** with alpha or blend are rendered as isolated
    layers, which is an approximation.
-5. **Dashed strokes.** Guiones spends almost its entire render time in
-   the stroke operator. Compare accuracy with the numerical reference.
+5. **Fallback fonts, CMaps and CID tables come from fixed system paths.** On a
+   system without them CJK text is blank. Bundle or discover them.
 6. **Revisions open is 0.20 s for 100k updates,** O(N) by nature of the
    `/Prev` chain. A possible improvement is a persistent sidecar index
    cache, or lazily walking older sections only on lookup misses.
-7. Glyph cache vs poppler on real documents: OK (delta −2.5). Babel p1/p2
-   diffs (8.3 / 7.1) are the largest arena diffs and were never root-caused.
 
 ## 7. Pending roadmap
 
 - Re-run the full three-engine synthetic suite and update the table.
-- Mesh AA (§6.1); memory work (§6.2); overdraw and large-fill speed
-  (vectorize the resolve loop, AVX-512).
+- Corpus gaps (§6.1), then pages past the first; memory work (§6.2).
 - Faster deflate block finder (parallel inflate is about 1.7–2.8 GB/s now;
   sequential is about 300–414 MB/s).
-- Speed up malla and infinito.
-- **Viewer GUI** (winit + softbuffer): progressive/tiled rendering, cancel on
-  navigation, prefetch neighbouring pages, a tile cache.
+- Speed up infinito, abismo, ovillo and oraculo.
+- **Viewer GUI**: progressive/tiled rendering, cancel on navigation, prefetch
+  neighbouring pages, a tile cache. The GPU belongs here, for compositing, pan
+  and zoom; page rendering is dominated by parsing and inflate, and starting a
+  GPU context may cost more than an ordinary page (1.5 to 20 ms).
 - **Portability:**
   - ARM NEON paths;
   - macOS and Windows (`Source::release` is unix-only; Windows needs
@@ -320,7 +357,8 @@ Engines disagree among themselves, so judge against truth instead.
 
 - Always check, before committing:
   - arena diffs (§3a);
-  - `sys_set` mean ≤ 3.34 (§3b);
+  - `sys_set` mean ≤ 3.24 (§3b);
+  - the pdf.js corpus: nothing worse than the previous report (§3e);
   - `cargo test --release`;
   - the relevant validator (§3d).
 - When a speed change risks output changes, compare PPMs bit for bit

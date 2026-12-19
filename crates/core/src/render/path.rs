@@ -141,6 +141,54 @@ impl UPath {
         self.close();
     }
 
+    /// If every segment is horizontal or vertical, move each onto the middle
+    /// of its row or column of pixels, so that one-pixel lines come out
+    /// sharp. Open ends keep their place along the line.
+    pub fn snap_to_pixels(&mut self) {
+        // Which coordinates of each point lie on a vertical / horizontal line.
+        let mut on = vec![(false, false); self.points.len()];
+        let (mut start, mut i) = (0, 0);
+        let mut join = |a: usize, b: usize| {
+            let (p, q) = (self.points[a], self.points[b]);
+            let (dx, dy) = ((p.0 - q.0).abs(), (p.1 - q.1).abs());
+            if dx.min(dy) >= 0.01 {
+                return false;
+            }
+            if dx > dy {
+                (on[a].1, on[b].1) = (true, true);
+            } else if dy > dx {
+                (on[a].0, on[b].0) = (true, true);
+            }
+            true
+        };
+        for v in &self.verbs {
+            let ok = match v {
+                Verb::Move => {
+                    start = i;
+                    i += 1;
+                    true
+                }
+                Verb::Line => {
+                    i += 1;
+                    i < 2 || join(i - 2, i - 1)
+                }
+                Verb::Close => i == 0 || join(i - 1, start),
+                _ => false,
+            };
+            if !ok {
+                return;
+            }
+        }
+        for (p, on) in self.points.iter_mut().zip(on) {
+            if on.0 {
+                p.0 = p.0.floor() + 0.5;
+            }
+            if on.1 {
+                p.1 = p.1.floor() + 0.5;
+            }
+        }
+    }
+
     /// The outline of a path made of one open segment stroked `w` wide.
     /// None for anything else.
     pub fn segment_quad(&self, w: f64, square: bool) -> Option<UPath> {

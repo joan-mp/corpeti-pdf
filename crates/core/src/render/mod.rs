@@ -325,4 +325,57 @@ endobj".to_vec()).unwrap();
         let img = renderer.render(&page, 4, 4, &Cancel::default()).unwrap();
         assert!(img.pixmap.data().chunks_exact(4).all(|p| p == [255, 0, 0, 255]));
     }
+
+    fn draw(objects: &str) -> Vec<[u8; 4]> {
+        let doc = Document::from_bytes(format!("%PDF-1.7\n{objects}").into_bytes()).unwrap();
+        let page = doc.pages.page(&doc, 0).unwrap();
+        let r = Renderer::new(doc).render(&page, 8, 8, &Cancel::default()).unwrap();
+        r.pixmap.data().as_chunks::<4>().0.to_vec()
+    }
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const WHITE: [u8; 4] = [255; 4];
+
+    #[test]
+    fn annotations_use_or_get_an_appearance() {
+        let px = draw("1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj
+3 0 obj << /Type /Page /MediaBox [0 0 8 8] /Annots [4 0 R 6 0 R 7 0 R] >> endobj
+4 0 obj << /Subtype /Stamp /Rect [0 4 4 8] /AP << /N 5 0 R >> >> endobj
+5 0 obj << /Subtype /Form /BBox [0 0 1 1] /Length 19 >> stream
+1 0 0 rg 0 0 1 1 re f
+endstream endobj
+6 0 obj << /Subtype /Square /Rect [4 0 8 4] /IC [1 0 0] /BS << /W 0 >> >> endobj
+7 0 obj << /Subtype /Square /Rect [0 0 4 4] /IC [1 0 0] /F 2 >> endobj");
+        assert_eq!([px[0], px[7], px[7 * 8], px[7 * 8 + 7]], [RED, WHITE, WHITE, RED]);
+    }
+
+    #[test]
+    fn hidden_layers_are_not_drawn() {
+        let px = draw("1 0 obj << /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R 6 0 R] /D << /OFF [5 0 R] >> >> >> endobj
+2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj
+3 0 obj << /Type /Page /MediaBox [0 0 8 8] /Contents 4 0 R /Resources << /Properties << /A 5 0 R /B 6 0 R >> >> >> endobj
+4 0 obj << /Length 91 >> stream
+1 0 0 rg /OC /A BDC /X BMC 0 0 4 8 re f EMC 0 0 4 8 re f EMC /OC /B BDC 4 0 4 8 re f EMC
+endstream endobj
+5 0 obj << /Type /OCG >> endobj
+6 0 obj << /Type /OCG >> endobj");
+        assert_eq!([px[0], px[7]], [WHITE, RED]);
+    }
+
+    #[test]
+    fn hairlines_stay_visible_and_streams_keep_outer_states() {
+        let px = draw("1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj
+3 0 obj << /Type /Page /MediaBox [0 0 8 8] /Contents 4 0 R /Resources << /XObject << /F 5 0 R >> >> >> endobj
+4 0 obj << /Length 46 >> stream
+0 w 0 4 m 8 4 l S q 1 0 0 1 4 6 cm /F Do Q    
+endstream endobj
+5 0 obj << /Subtype /Form /BBox [0 0 4 2] /Length 25 >> stream
+Q 1 0 0 rg 0 0 4 2 re f  
+endstream endobj");
+        // One sharp row, whatever the width.
+        assert_eq!([px[3 * 8], px[4 * 8], px[5 * 8]], [WHITE, [0, 0, 0, 255], WHITE]);
+        assert_eq!([px[0], px[7]], [WHITE, RED]);
+    }
 }

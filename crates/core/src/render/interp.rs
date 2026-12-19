@@ -743,7 +743,38 @@ impl<'a> Interp<'a> {
         self.canvas.fill_path(&dp, rule, &paint, sm.as_ref(), Transform::identity());
     }
 
+    /// Lines are at least a pixel wide, as readers expect of tables and
+    /// plans. Not inside pattern tiles or in huge drawings, where exact
+    /// coverage keeps dense line work from turning into a blot.
     fn stroke_path(&mut self, path: &UPath) {
+        let ctm = self.gs.ctm;
+        if self.fine || path.len() > 20_000 || self.gs.line_width * ctm.max_scale() >= 1.0 {
+            return self.stroke_exact(path);
+        }
+        let Some(dp) = path.to_device(&ctm, &self.device_rect) else { return };
+        let mut line = UPath::from_skia(&dp);
+        line.snap_to_pixels();
+        // The same stroke in device space, where its width is even.
+        let scale = ctm.expansion();
+        let dash = Arc::new(self.gs.dash.iter().map(|d| d * scale).collect());
+        let (width, dash, phase) = (self.gs.line_width, std::mem::replace(&mut self.gs.dash, dash), self.gs.dash_phase);
+        self.gs.ctm = Matrix::IDENTITY;
+        self.gs.line_width = 1.0;
+        self.gs.dash_phase = phase * scale;
+        let alpha = self.gs.stroke_alpha;
+        // Thinner lines are lighter, but less so than their area says.
+        if width > 0.0 {
+            self.gs.stroke_alpha *= (width * scale).min(1.0).sqrt() as f32;
+        }
+        self.stroke_exact(&line);
+        self.gs.stroke_alpha = alpha;
+        self.gs.ctm = ctm;
+        self.gs.line_width = width;
+        self.gs.dash = dash;
+        self.gs.dash_phase = phase;
+    }
+
+    fn stroke_exact(&mut self, path: &UPath) {
         let ctm = self.gs.ctm;
         let scale = ctm.expansion();
         let lw = self.gs.line_width;
