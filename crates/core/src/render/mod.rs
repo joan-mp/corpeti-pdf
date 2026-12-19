@@ -207,6 +207,9 @@ pub(crate) struct ImageCache {
 const IMAGE_BUDGET: usize = 256 << 20;
 
 impl ImageCache {
+    pub(crate) fn has(&self, k: &ImageKey) -> bool {
+        self.map.contains_key(k)
+    }
     pub(crate) fn get(&mut self, k: &ImageKey) -> Option<Arc<DecodedImage>> {
         self.tick += 1;
         let t = self.tick;

@@ -155,6 +155,8 @@ pub struct Interp<'a> {
     device_rect: Rect,
     /// Collecting the text instead of drawing.
     pub(super) text: Option<crate::text::Collector>,
+    /// Images that the page draws next.
+    ahead: std::collections::VecDeque<(super::ImageKey, Arc<Stream>)>,
 }
 
 fn blend_mode(o: &Object) -> BlendMode {
@@ -222,6 +224,7 @@ impl<'a> Interp<'a> {
             hidden: 0,
             device_rect: Rect::new(pr.x as f64, pr.y as f64, (pr.x + pr.w) as f64, (pr.y + pr.h) as f64),
             text: None,
+            ahead: Default::default(),
         }
     }
 
@@ -255,8 +258,7 @@ impl<'a> Interp<'a> {
                 drop(piped);
             });
         } else {
-            let mut lex = lex;
-            self.run(&mut lex);
+            self.run(&mut crate::content::PipedOps::lexing(lex));
         }
     }
 
@@ -335,7 +337,11 @@ impl<'a> Interp<'a> {
         let begun = (std::mem::take(&mut self.path), self.pending_clip.take(), self.text_clip.take());
         let mut prof: Option<std::collections::HashMap<Vec<u8>, (u64, f64)>> =
             if self.depth == 0 && std::env::var_os("CORPETI_OPPROF").is_some() { Some(Default::default()) } else { None };
-        while let Some(view) = lex.next_view(&mut args, &mut opb) {
+        loop {
+            if let Some(b) = lex.fresh() {
+                self.look_ahead(b);
+            }
+            let Some(view) = lex.next_view(&mut args, &mut opb) else { break };
             self.ops += 1;
             if self.check_cancel() {
                 break;
@@ -373,6 +379,76 @@ impl<'a> Interp<'a> {
         self.canvas.restore_to(base_clip);
         self.floor = outer;
         (self.path, self.pending_clip, self.text_clip) = begun;
+    }
+
+    /// Note the images that a batch of operations is going to draw.
+    fn look_ahead(&mut self, batch: &crate::content::OpBatch) {
+        self.ahead.clear();
+        if self.text.is_some() {
+            return;
+        }
+        let mut ctm = self.gs.ctm;
+        let mut saved = Vec::new();
+        for o in batch.iter() {
+            match (o.op, o.args) {
+                (b"q", _) => saved.push(ctm),
+                (b"Q", _) => ctm = saved.pop().unwrap_or(ctm),
+                (b"cm", a) if a.len() >= 6 => ctm = Matrix::new(num(a, 0), num(a, 1), num(a, 2), num(a, 3), num(a, 4), num(a, 5)).then(&ctm),
+                (b"Do", [x]) => {
+                    let Some(o) = x.as_name().and_then(|n| self.lookup("XObject", n)) else { continue };
+                    let Some(r) = o.as_ref() else { continue };
+                    let Some(s) = self.doc.resolve(&o).as_stream().filter(|s| s.dict.name("Subtype") == Some(b"Image")).cloned() else { continue };
+                    if ctm.transform_rect(&Rect::new(0.0, 0.0, 1.0, 1.0)).intersects(&self.device_rect) {
+                        let ((w, h), part) = self.image_need(&ctm, &s.dict);
+                        if part.is_none() {
+                            self.ahead.push_back(((r, w, h, [0; 4]), s));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Decode an image that is drawn now, and others that come after it.
+    fn decode_ahead(&mut self, key: &super::ImageKey) -> Option<Arc<DecodedImage>> {
+        // Enough at once to keep the cores busy, not to fill the cache.
+        const BYTES: usize = 32 << 20;
+        const MOST: usize = 64;
+        let at = self.ahead.iter().position(|(k, _)| k == key)?;
+        self.ahead.drain(..at);
+        let mut list: Vec<(super::ImageKey, Arc<Stream>)> = Vec::new();
+        let mut bytes = 0;
+        {
+            let cache = self.cache.images.lock();
+            while let Some((k, s)) = self.ahead.front() {
+                bytes += k.1 as usize * k.2 as usize * 4;
+                if list.len() >= MOST || !list.is_empty() && bytes > BYTES {
+                    break;
+                }
+                if !cache.has(k) && !list.iter().any(|(l, _)| l == k) {
+                    list.push((*k, s.clone()));
+                }
+                self.ahead.pop_front();
+            }
+        }
+        if list.len() < 2 {
+            return None;
+        }
+        use rayon::prelude::*;
+        let (doc, cancel, res) = (self.doc, self.cancel, self.res.last().cloned());
+        let done: Vec<_> = list.par_iter().with_max_len(1).map(|(k, s)| (*k, decode_image_cancellable(doc, ImageSource::Stream(s), res.as_deref(), Some((k.1, k.2)), None, cancel).map(Arc::new))).collect();
+        if (self.cancel)() {
+            return None;
+        }
+        let first = done[0].1.clone();
+        let mut cache = self.cache.images.lock();
+        for (k, i) in done {
+            if let Some(i) = i {
+                cache.put(k, i);
+            }
+        }
+        first
     }
 
     fn exec(&mut self, op: &[u8], a: &[Object]) {
@@ -1467,8 +1543,7 @@ impl<'a> Interp<'a> {
         Some(canvas.into_pixmap())
     }
 
-    fn image_target(&self) -> (u32, u32) {
-        let m = &self.gs.ctm;
+    fn image_target(&self, m: &Matrix) -> (u32, u32) {
         let w = (m.a * m.a + m.b * m.b).sqrt();
         let h = (m.c * m.c + m.d * m.d).sqrt();
         // Cap by the visible area so huge off-screen images don't decode at full size.
@@ -1479,8 +1554,7 @@ impl<'a> Interp<'a> {
 
     /// Size to decode an image at, and the part of it to decode if it would
     /// take much memory and little of it is in sight.
-    fn image_need(&self, dict: &Dict) -> ((u32, u32), Option<[f64; 4]>) {
-        let m = &self.gs.ctm;
+    fn image_need(&self, m: &Matrix, dict: &Dict) -> ((u32, u32), Option<[f64; 4]>) {
         let (w, h) = (m.a.hypot(m.b), m.c.hypot(m.d));
         let size = |k| dict.get(k).map(|o| self.doc.resolve(o)).and_then(|o| o.as_f64()).unwrap_or(0.0);
         let area = w.min(size("Width")) * h.min(size("Height"));
@@ -1496,7 +1570,7 @@ impl<'a> Interp<'a> {
             let whole = |v: f64| v.min(4e9).ceil() as u32;
             return ((whole(w), whole(h)), Some([r.x0, 1.0 - r.y1, r.x1, 1.0 - r.y0]));
         }
-        let (tw, th) = self.image_target();
+        let (tw, th) = self.image_target(m);
         ((q(tw), q(th)), None)
     }
 
@@ -1511,11 +1585,12 @@ impl<'a> Interp<'a> {
         if !db.intersects(&cr) {
             return;
         }
-        let ((tw, th), part) = self.image_need(&s.dict);
+        let ((tw, th), part) = self.image_need(&ctm, &s.dict);
         let img = match id {
             Some(r) => {
                 let key = (r, tw, th, part.unwrap_or_default().map(|v| (v as f32).to_bits()));
                 let cached = self.cache.images.lock().get(&key);
+                let cached = cached.or_else(|| self.decode_ahead(&key));
                 match cached {
                     Some(i) => Some(i),
                     None => {
@@ -1551,7 +1626,7 @@ impl<'a> Interp<'a> {
         if self.hidden > 0 || self.text.is_some() {
             return;
         }
-        let (tw, th) = self.image_target();
+        let (tw, th) = self.image_target(&self.gs.ctm);
         let res = self.res.last().cloned();
         if let Some(img) = decode_image(self.doc, ImageSource::Inline(d, data), res.as_deref(), Some((tw, th))) {
             self.draw_decoded_image(&img);

@@ -287,6 +287,11 @@ pub trait OpStream {
 
     /// Called right after a `BI` operator.
     fn inline_image(&mut self) -> Option<InlineImage>;
+
+    /// The batch that the next operation is the first of, if that is so.
+    fn fresh(&mut self) -> Option<&OpBatch> {
+        None
+    }
 }
 
 impl OpStream for ContentLexer<'_> {
@@ -310,8 +315,18 @@ const BATCH_OPS: usize = 2048;
 /// Lex `lex` to completion on the current thread, sending batches. Stops
 /// early when the receiver hangs up.
 pub fn produce(mut lex: ContentLexer<'_>, tx: std::sync::mpsc::SyncSender<OpBatch>) {
-    let mut opb = [0u8; 16];
     loop {
+        let (b, done) = batch(&mut lex);
+        if (!b.ops.is_empty() && tx.send(b).is_err()) || done {
+            return;
+        }
+    }
+}
+
+/// The next operations, and whether they are the last.
+fn batch(lex: &mut ContentLexer<'_>) -> (OpBatch, bool) {
+    let mut opb = [0u8; 16];
+    {
         let mut b = OpBatch { ops: Vec::with_capacity(BATCH_OPS), args: Vec::with_capacity(BATCH_OPS * 2), images: Default::default() };
         let mut done = false;
         while b.ops.len() < BATCH_OPS {
@@ -325,31 +340,70 @@ pub fn produce(mut lex: ContentLexer<'_>, tx: std::sync::mpsc::SyncSender<OpBatc
                 b.images.push_back(lex.inline_image());
             }
         }
-        if (!b.ops.is_empty() && tx.send(b).is_err()) || done {
-            return;
-        }
+        (b, done)
     }
 }
 
-/// Consumer side of [`produce`].
-pub struct PipedOps {
-    rx: std::sync::mpsc::Receiver<OpBatch>,
+impl OpBatch {
+    /// Its operators and their operands. Those already run have lost them.
+    pub fn iter(&self) -> impl Iterator<Item = Op<'_>> {
+        let mut a = 0;
+        self.ops.iter().map(move |(n, op, c)| {
+            let from = a;
+            a += *c as usize;
+            Op { op: &op[..*n as usize], args: &self.args[from..a] }
+        })
+    }
+}
+
+enum Batches<'a> {
+    /// Lexed on another thread, see [`produce`].
+    Sent(std::sync::mpsc::Receiver<OpBatch>),
+    Lexed(Option<ContentLexer<'a>>),
+}
+
+/// Operations read a batch at a time, so that what comes next can be seen.
+pub struct PipedOps<'a> {
+    from: Batches<'a>,
+    fresh: bool,
     cur: Option<OpBatch>,
     i: usize,
     a: usize,
 }
 
-impl PipedOps {
+impl<'a> PipedOps<'a> {
     pub fn new(rx: std::sync::mpsc::Receiver<OpBatch>) -> Self {
-        PipedOps { rx, cur: None, i: 0, a: 0 }
+        PipedOps { from: Batches::Sent(rx), fresh: false, cur: None, i: 0, a: 0 }
     }
 
-    fn advance(&mut self) -> Option<(&mut OpBatch, usize, std::ops::Range<usize>)> {
+    /// Lex on this thread.
+    pub fn lexing(lex: ContentLexer<'a>) -> Self {
+        PipedOps { from: Batches::Lexed(Some(lex)), fresh: false, cur: None, i: 0, a: 0 }
+    }
+
+    /// Get another batch if this one is over.
+    #[inline]
+    fn load(&mut self) -> Option<()> {
         while self.cur.as_ref().is_none_or(|b| self.i >= b.ops.len()) {
-            self.cur = Some(self.rx.recv().ok()?);
+            self.cur = Some(match &mut self.from {
+                Batches::Sent(rx) => rx.recv().ok()?,
+                Batches::Lexed(lex) => {
+                    let (b, done) = batch(lex.as_mut()?);
+                    if done {
+                        *lex = None;
+                    }
+                    b
+                }
+            });
+            self.fresh = true;
             self.i = 0;
             self.a = 0;
         }
+        Some(())
+    }
+
+    fn advance(&mut self) -> Option<(&mut OpBatch, usize, std::ops::Range<usize>)> {
+        self.load()?;
         let batch = self.cur.as_mut()?;
         let i = self.i;
         let start = self.a;
@@ -359,7 +413,12 @@ impl PipedOps {
     }
 }
 
-impl OpStream for PipedOps {
+impl OpStream for PipedOps<'_> {
+    fn fresh(&mut self) -> Option<&OpBatch> {
+        self.load()?;
+        std::mem::take(&mut self.fresh).then_some(self.cur.as_ref()?)
+    }
+
     fn next_op(&mut self, args: &mut Vec<Object>, op: &mut [u8; 16]) -> Option<usize> {
         args.clear();
         let (batch, i, range) = self.advance()?;
