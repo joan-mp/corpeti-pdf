@@ -1,5 +1,5 @@
-//! Images that are decoded on other cores while the page is read on.
-//! Nothing waits for one in a task: a thread that waits may be given just the
+//! What other cores work out while the page is read on: images, and the
+//! pixels of groups and masks. Nothing waits for one in a task: a thread that waits may be given just the
 //! work that it waits for. What needs several is begun by the last of them.
 
 use super::{Cancel, ImageCache, ImageKey};
@@ -21,10 +21,91 @@ pub struct Decoder {
     now: Mutex<HashMap<ImageKey, Weak<Later>>>,
 }
 
-pub struct Later {
-    made: OnceLock<Option<Arc<DecodedImage>>>,
-    job: Mutex<Option<Job>>,
+/// Something that will be there.
+pub struct Soon<T> {
+    made: OnceLock<T>,
     then: Mutex<Vec<Arc<Countdown>>>,
+}
+
+impl<T> Default for Soon<T> {
+    fn default() -> Self {
+        Soon { made: OnceLock::new(), then: Default::default() }
+    }
+}
+
+impl<T> Soon<T> {
+    pub fn ready(v: T) -> Self {
+        Soon { made: OnceLock::from(v), then: Default::default() }
+    }
+    pub fn get(&self) -> Option<&T> {
+        self.made.get()
+    }
+    pub fn set(&self, v: T) {
+        let _ = self.made.set(v);
+        let then = std::mem::take(&mut *self.then.lock());
+        then.iter().for_each(|c| c.one());
+    }
+}
+
+/// What something else may have to come after.
+pub trait Due: Send + Sync {
+    fn there(&self) -> bool;
+    /// Count it, unless it is there.
+    fn join(&self, c: &Arc<Countdown>);
+    /// Do it, if nobody does.
+    fn help(&self) {}
+    /// Until it is there. Not for tasks, see above.
+    fn wait(&self) {
+        self.help();
+        if self.there() {
+            return;
+        }
+        if rayon::current_thread_index().is_none() {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let c = Countdown::new(true, move || drop(tx.send(())));
+            self.join(&c);
+            c.one();
+            let _ = rx.recv();
+            return;
+        }
+        // On a thread that may have to do it itself, do.
+        while !self.there() {
+            if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+impl<T: Send + Sync> Due for Soon<T> {
+    fn there(&self) -> bool {
+        self.made.get().is_some()
+    }
+    fn join(&self, c: &Arc<Countdown>) {
+        let mut then = self.then.lock();
+        if self.made.get().is_none() {
+            c.left.fetch_add(1, Ordering::Relaxed);
+            then.push(c.clone());
+        }
+    }
+}
+
+impl Due for Later {
+    fn there(&self) -> bool {
+        self.made.there()
+    }
+    fn join(&self, c: &Arc<Countdown>) {
+        self.made.join(c)
+    }
+    fn help(&self) {
+        self.run()
+    }
+}
+
+/// An image that is decoded at some point.
+pub struct Later {
+    made: Soon<Option<Arc<DecodedImage>>>,
+    job: Mutex<Option<Job>>,
     /// About how much memory it takes.
     pub bytes: usize,
 }
@@ -42,27 +123,30 @@ struct Job {
 pub struct Countdown {
     left: AtomicUsize,
     last: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Done at once by who comes last, not as a task.
+    here: bool,
 }
 
 impl Countdown {
+    fn new(here: bool, f: impl FnOnce() + Send + 'static) -> Arc<Countdown> {
+        Arc::new(Countdown { left: AtomicUsize::new(1), last: Mutex::new(Some(Box::new(f))), here })
+    }
     fn one(&self) {
         if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let f = self.last.lock().take();
-            rayon::spawn(f.unwrap());
+            let f = self.last.lock().take().unwrap();
+            if self.here {
+                f()
+            } else {
+                rayon::spawn(f)
+            }
         }
     }
 }
 
-/// Do `f` on another core once all of `images` are there.
-pub fn after(images: &[Arc<Later>], f: impl FnOnce() + Send + 'static) {
-    let c = Arc::new(Countdown { left: AtomicUsize::new(1), last: Mutex::new(Some(Box::new(f))) });
-    for i in images {
-        let mut then = i.then.lock();
-        if i.made.get().is_none() {
-            c.left.fetch_add(1, Ordering::Relaxed);
-            then.push(c.clone());
-        }
-    }
+/// Do `f` on another core once all of these are there.
+pub fn after(these: &[Arc<dyn Due>], f: impl FnOnce() + Send + 'static) {
+    let c = Countdown::new(false, f);
+    these.iter().for_each(|d| d.join(&c));
     c.one();
 }
 
@@ -89,7 +173,7 @@ impl Decoder {
         let seen = part.map_or(1.0, |p| (p[2] - p[0]) * (p[3] - p[1]));
         let bytes = (size("Width", max.0) * size("Height", max.1) * seen * 4.0) as usize;
         let job = Job { with: self.clone(), stream: stream.clone(), res, max, part, key };
-        let l = Arc::new(Later { made: OnceLock::new(), job: Mutex::new(Some(job)), then: Default::default(), bytes });
+        let l = Arc::new(Later { made: Soon::default(), job: Mutex::new(Some(job)), bytes });
         if let Some(k) = key {
             now.insert(k, Arc::downgrade(&l));
         }
@@ -103,7 +187,7 @@ impl Decoder {
 impl Later {
     pub fn ready(i: Arc<DecodedImage>) -> Arc<Later> {
         let bytes = i.rgba.len();
-        Arc::new(Later { made: OnceLock::from(Some(i)), job: Default::default(), then: Default::default(), bytes })
+        Arc::new(Later { made: Soon::ready(Some(i)), job: Default::default(), bytes })
     }
 
     /// Decode it, unless that is done or under way.
@@ -115,24 +199,11 @@ impl Later {
         if let (Some(k), Some(i), false) = (j.key, &i, stop()) {
             j.with.images.lock().put(k, i.clone());
         }
-        let _ = self.made.set(i);
-        let then = std::mem::take(&mut *self.then.lock());
-        then.iter().for_each(|c| c.one());
+        self.made.set(i);
     }
 
     /// The image, if it is decoded and could be.
     pub fn get(&self) -> Option<&Arc<DecodedImage>> {
         self.made.get()?.as_ref()
-    }
-
-    /// Wait for it, or do it. Not for tasks, see above.
-    pub fn wait(&self) -> Option<&Arc<DecodedImage>> {
-        self.run();
-        while self.made.get().is_none() {
-            if rayon::yield_now() != Some(rayon::Yield::Executed) {
-                std::thread::yield_now();
-            }
-        }
-        self.get()
     }
 }

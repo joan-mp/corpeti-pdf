@@ -9,7 +9,7 @@ use crate::document::Document;
 use crate::font::{Font, Kind as FontKind};
 use crate::function::Function;
 use crate::geom::{Matrix, Rect};
-use super::later::Later;
+use super::later::{Due, Later};
 use crate::image::{decode_image, DecodedImage, ImageSource};
 use crate::object::{Dict, ObjRef, Object, Stream};
 use crate::pages::Page;
@@ -572,11 +572,9 @@ impl<'a> Interp<'a> {
                 if let Some(pb) = self.text_clip.take() {
                     match pb.finish() {
                         Some(p) => {
-                            let b = p.bounds();
-                            let ir = IRect::from_rect(&Rect::new(b.left() as f64, b.top() as f64, b.right() as f64, b.bottom() as f64));
-                            self.canvas.clip_path(&p, FillRule::Winding, ir);
+                            self.canvas.clip_path(&UPath::from_skia(&p), &Matrix::IDENTITY, FillRule::Winding);
                         }
-                        None => self.canvas.clip_path(&PathBuilder::from_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, 0.0001, 0.0001).unwrap()), FillRule::Winding, IRect { x: 0, y: 0, w: 0, h: 0 }),
+                        None => self.canvas.clip_all(),
                     }
                 }
             }
@@ -786,20 +784,7 @@ impl<'a> Interp<'a> {
             }
         }
         if let Some(r) = self.pending_clip.take() {
-            let clip = self.device_rect;
-            match path.to_device(&self.gs.ctm, &clip) {
-                Some(p) => {
-                    let b = path.device_bounds(&self.gs.ctm);
-                    self.canvas.clip_path(&p, r, IRect::from_rect(&b));
-                }
-                None => {
-                    // Empty clip path: nothing visible.
-                    let empty = IRect { x: 0, y: 0, w: 0, h: 0 };
-                    if let Some(p) = PathBuilder::from_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, 1.0, 1.0).unwrap()).into() {
-                        self.canvas.clip_path(&p, r, empty);
-                    }
-                }
-            }
+            self.canvas.clip_path(&path, &self.gs.ctm, r);
         }
         self.path = path;
         self.path.clear();
@@ -1371,9 +1356,7 @@ impl<'a> Interp<'a> {
         if let Some(bb) = bbox {
             let mut p = UPath::default();
             p.rect(bb.x0, bb.y0, bb.width(), bb.height());
-            if let Some(dp) = p.to_device(&ctm, &self.device_rect) {
-                self.canvas.clip_path(&dp, FillRule::Winding, IRect::from_rect(&p.device_bounds(&ctm)));
-            }
+            self.canvas.clip_path(&p, &ctm, FillRule::Winding);
         }
         let saved_base = self.base_ctm;
         self.base_ctm = ctm;
@@ -1467,6 +1450,7 @@ impl<'a> Interp<'a> {
         if self.drawn.insert(fid) && (large || !self.has_forms(resources.as_deref())) {
             return false;
         }
+        let Some(images) = self.images.clone() else { return false };
         // Resolution bucket: powers of sqrt(2) at or above the device scale.
         let r = 2f64.powf(((scale.log2() * 2.0).ceil() / 2.0).max(-60.0));
         let iw = (bb.width() * r).ceil().max(1.0);
@@ -1482,7 +1466,7 @@ impl<'a> Interp<'a> {
             stroke: rgb_bits(self.gs.stroke.rgb),
             lw: self.gs.line_width.to_bits(),
         };
-        let cached = self.cache.impostors.lock().get(&key);
+        let cached = self.cache.impostors.lock().get(&key, &images.cancel);
         let img = match cached {
             Some(i) => i,
             None => {
@@ -1503,7 +1487,7 @@ impl<'a> Interp<'a> {
         let img_to_dev = Matrix::new(1.0 / r, 0.0, 0.0, -1.0 / r, bb.x0, bb.y1).then(ctm);
         if self.gs.blend == BlendMode::SourceOver {
             // Between pixels it goes on a bit further.
-            let all = IRect { x: 0, y: 0, w: img.pix.width() as i32, h: img.pix.height() as i32 };
+            let all = IRect { x: 0, y: 0, w: img.size.0 as i32, h: img.size.1 as i32 };
             let q = IRect { x: img.part.x - 1, y: img.part.y - 1, w: img.part.w + 2, h: img.part.h + 2 }.intersect(&all);
             if img.part.is_empty() {
                 return true;
@@ -1515,7 +1499,8 @@ impl<'a> Interp<'a> {
             return true;
         }
         let mut paint = Paint::default();
-        paint.shader = tiny_skia::Pattern::new(img.pix.as_ref(), tiny_skia::SpreadMode::Pad, tiny_skia::FilterQuality::Bilinear, self.gs.fill_alpha, ts_of(&img_to_dev));
+        img.soon.wait();
+        paint.shader = tiny_skia::Pattern::new(img.soon.get().unwrap().0.pix.as_ref(), tiny_skia::SpreadMode::Pad, tiny_skia::FilterQuality::Bilinear, self.gs.fill_alpha, ts_of(&img_to_dev));
         paint.anti_alias = true;
         paint.blend_mode = self.gs.blend;
         let mut p = UPath::default();
@@ -1527,7 +1512,7 @@ impl<'a> Interp<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_impostor(&mut self, s: &Arc<Stream>, fid: ObjRef, bb: Rect, r: f64, iw: u32, ih: u32, resources: Option<Arc<Dict>>) -> Option<super::sample::Drawn> {
+    fn render_impostor(&mut self, s: &Arc<Stream>, fid: ObjRef, bb: Rect, r: f64, iw: u32, ih: u32, resources: Option<Arc<Dict>>) -> Option<super::sample::Coming> {
         let mut canvas = Canvas::new(iw, ih, None)?;
         let group = s.dict.get("Group").map(|g| self.doc.resolve(g));
         canvas.set_knockout(group_knockout(self.doc, group.as_ref()));
@@ -1563,7 +1548,7 @@ impl<'a> Interp<'a> {
                 self.cancelled = true;
             }
         }
-        Some(canvas.into_drawn())
+        Some(canvas.into_coming(&self.images.as_ref()?.cancel))
     }
 
     fn image_target(&self, m: &Matrix) -> (u32, u32) {
@@ -1638,7 +1623,8 @@ impl<'a> Interp<'a> {
         let colored = !stencil || self.gs.fill.pattern.is_none();
         if self.gs.blend != BlendMode::SourceOver || !colored || !stencil && self.gs.transfer.is_some() {
             // These need its pixels now.
-            if let Some(i) = img.wait() {
+            img.wait();
+            if let Some(i) = img.get() {
                 self.draw_decoded_image(i);
             }
             return;
@@ -1947,10 +1933,7 @@ impl<'a> Interp<'a> {
             sub.canvas.save();
             let mut p = UPath::default();
             p.rect(bbox.x0, bbox.y0, bbox.width(), bbox.height());
-            if let Some(dp) = p.to_device(&ctm, &sub.device_rect) {
-                let b = p.device_bounds(&ctm);
-                sub.canvas.clip_path_aa(&dp, FillRule::Winding, IRect::from_rect(&b), copies.len() == 1);
-            }
+            sub.canvas.clip_path_aa(&p, &ctm, FillRule::Winding, copies.len() == 1);
             if !sub.canvas.clip_is_empty() {
                 let (reader, _) = self.doc.stream_reader(s);
                 let mut lex = ContentLexer::new(reader);

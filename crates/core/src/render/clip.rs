@@ -29,6 +29,9 @@ pub struct Clip {
     shape: OnceLock<(Option<Shape>, Vec<Line>)>,
     /// Steps since something that is worked out.
     pub steps: u32,
+    /// About how many lines its path has, and all of these steps.
+    pub lines: usize,
+    pub chain: usize,
     /// Something may go on from here again.
     fork: AtomicBool,
     whole: OnceLock<Whole>,
@@ -52,7 +55,7 @@ impl Drop for Clip {
 
 impl Clip {
     fn new(rect: IRect, size: (u32, u32)) -> Clip {
-        Clip { rect, size, parent: Mutex::new(None), path: None, soft: true, shape: OnceLock::new(), steps: 0, fork: AtomicBool::new(false), whole: OnceLock::new() }
+        Clip { rect, size, parent: Mutex::new(None), path: None, soft: true, shape: OnceLock::new(), steps: 0, lines: 0, chain: 0, fork: AtomicBool::new(false), whole: OnceLock::new() }
     }
 
     /// All of `rect`, in a layer of `size`.
@@ -62,11 +65,12 @@ impl Clip {
 
     /// The part of `self` inside `path`, which lies within `rect`.
     pub fn cut(self: &Arc<Clip>, path: UPath, m: Matrix, even_odd: bool, soft: bool, rect: IRect) -> Arc<Clip> {
-        let steps = if self.whole.get().is_some() { 1 } else { self.steps + 1 };
+        let (steps, chain) = if self.whole.get().is_some() { (1, 0) } else { (self.steps + 1, self.chain) };
+        let lines = path.len() * 8;
         let mut c = Self::new(rect.intersect(&self.rect), self.size);
         c.parent = Mutex::new(Some(self.clone()));
         c.path = Some((path, m, even_odd));
-        (c.soft, c.steps) = (soft, steps);
+        (c.soft, c.steps, c.lines, c.chain) = (soft, steps, lines, chain + lines);
         Arc::new(c)
     }
 

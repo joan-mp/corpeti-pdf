@@ -7,15 +7,14 @@
 use super::canvas::{IRect, SoftMask};
 use super::clip::{Clip, Sheet, Walk, WALK};
 use super::fill::{div255, Colors, Ink, Cov, Line, Scratch, Shape, SolidBlend};
-use super::later::{after, Later};
+use super::later::{after, Due, Later, Soon};
 use super::sample::{Drawn, Image, Place, Samples, Texels};
 use super::path::{Piece, UPath};
 use super::GlyphMask;
 use crate::geom::Matrix;
 use rayon::prelude::*;
 use std::cell::RefCell;
-use std::sync::mpsc::Receiver;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tiny_skia::{Mask, Pixmap};
 
 enum What {
@@ -113,7 +112,7 @@ impl Veil {
                 out(&mut cov[..a as usize]);
                 out(&mut cov[b as usize..]);
                 if a < b {
-                    by(&mut cov[a as usize..b as usize], &m.data[(y * r.w + x + a) as usize..]);
+                    by(&mut cov[a as usize..b as usize], &m.data()[(y * r.w + x + a) as usize..]);
                 }
             }
         }
@@ -141,9 +140,11 @@ pub struct Surface {
     pix: Option<Pixmap>,
     waiting: Waiting,
     /// What is drawn at the moment, meanwhile more is queued.
-    busy: Option<Receiver<(Pixmap, Waiting)>>,
+    busy: Option<Busy>,
     spare: Waiting,
 }
+
+type Busy = Arc<Soon<Mutex<Option<(Pixmap, Waiting)>>>>;
 
 #[derive(Default)]
 struct Waiting {
@@ -156,8 +157,8 @@ struct Waiting {
     /// Pictures there are, by address, and bytes of these and masks.
     held: std::collections::HashSet<usize>,
     pixels: usize,
-    /// Images that have to be decoded first.
-    later: Vec<Arc<Later>>,
+    /// What has to be there first.
+    due: Vec<Arc<dyn Due>>,
     /// Rough drawing time in nanoseconds.
     cost: usize,
 }
@@ -187,7 +188,7 @@ impl Surface {
 
     fn done(&mut self) -> &mut Pixmap {
         self.wait();
-        for i in self.waiting.later.drain(..) {
+        for i in self.waiting.due.drain(..) {
             i.wait();
         }
         let pix = self.pix.as_mut().unwrap();
@@ -200,26 +201,35 @@ impl Surface {
         self.pix.take().unwrap()
     }
 
-    pub fn into_drawn(mut self) -> Drawn {
-        self.done();
-        Drawn { pix: self.pix.take().unwrap(), part: self.part }
+    /// Finish it on other cores, and make something of it. Also gives the
+    /// part that was drawn on.
+    pub fn later<T: Send + Sync + 'static>(mut self, make: impl FnOnce(Drawn) -> T + Send + 'static) -> (IRect, Arc<Soon<T>>) {
+        let part = self.part;
+        let mut w = std::mem::take(&mut self.waiting);
+        let mut due = std::mem::take(&mut w.due);
+        let (busy, pix) = (self.busy.take(), self.pix.take());
+        // Not worth to tell another one about.
+        if busy.is_none() && w.cost < 20_000 && due.iter().all(|d| d.there()) {
+            let mut pix = pix.unwrap();
+            w.draw(&mut pix);
+            return (part, Arc::new(Soon::ready(make(Drawn { pix, part }))));
+        }
+        due.extend(busy.clone().map(|b| b as Arc<dyn Due>));
+        let soon = Arc::new(Soon::default());
+        let to = soon.clone();
+        after(&due, move || {
+            let mut pix = pix.unwrap_or_else(|| busy.unwrap().get().unwrap().lock().unwrap().take().unwrap().0);
+            w.draw(&mut pix);
+            to.set(make(Drawn { pix, part }));
+        });
+        (part, soon)
     }
 
     /// Until nothing is being drawn.
     fn wait(&mut self) {
-        let Some(rx) = self.busy.take() else { return };
-        let done = loop {
-            // On a thread that may have to do it itself, do.
-            match rayon::yield_now() {
-                None => break rx.recv(),
-                Some(y) => match rx.try_recv() {
-                    Err(std::sync::mpsc::TryRecvError::Empty) if y == rayon::Yield::Idle => std::thread::yield_now(),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                    r => break r.map_err(|_| std::sync::mpsc::RecvError),
-                },
-            }
-        };
-        let (pix, spare) = done.expect("drawing failed");
+        let Some(b) = self.busy.take() else { return };
+        b.wait();
+        let (pix, spare) = b.get().unwrap().lock().unwrap().take().unwrap();
         (self.pix, self.spare) = (Some(pix), spare);
     }
 
@@ -228,12 +238,12 @@ impl Surface {
         self.wait();
         let mut w = std::mem::replace(&mut self.waiting, std::mem::take(&mut self.spare));
         let mut pix = self.pix.take().unwrap();
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        self.busy = Some(rx);
-        let first = std::mem::take(&mut w.later);
-        after(&first, move || {
+        let due = std::mem::take(&mut w.due);
+        let busy = Busy::default();
+        self.busy = Some(busy.clone());
+        after(&due, move || {
             w.draw(&mut pix);
-            let _ = tx.send((pix, w));
+            busy.set(Mutex::new(Some((pix, w))));
         });
     }
 
@@ -267,7 +277,10 @@ impl Surface {
             item.through.mask = known.unwrap_or_else(|| {
                 w.pixels += match &m {
                     Veil::Whole(m) => m.data().len(),
-                    Veil::Soft(m, _) => m.data.len(),
+                    Veil::Soft(m, _) => {
+                        w.due.push(m.data.clone());
+                        m.rect.w as usize * m.rect.h as usize
+                    }
                 };
                 w.masks.push(m);
                 w.masks.len() - 1
@@ -275,6 +288,8 @@ impl Surface {
         }
         if let Some(c) = through.clip {
             if !w.clips.last().is_some_and(|l| Arc::ptr_eq(l, &c)) {
+                w.pending += c.lines;
+                w.cost += 2000 + c.lines * 20;
                 w.clips.push(c);
             }
             item.through.clip = w.clips.len() as u32 - 1;
@@ -287,12 +302,13 @@ impl Surface {
         if let Paint::Later(i, _) = &item.ink {
             if w.held.insert(Arc::as_ptr(i) as usize) {
                 w.pixels += i.bytes;
-                w.later.push(i.clone());
+                w.due.push(i.clone());
             }
         }
         // The same image may be drawn many times.
         if let Some(px) = px.filter(|px| w.held.insert(Arc::as_ptr(px).cast::<()>() as usize)) {
             w.pixels += px.bytes();
+            w.due.extend(px.due());
         }
         w.items.push(item);
         w.cost += cost;
@@ -301,14 +317,11 @@ impl Surface {
         }
     }
 
-    /// There is a new clip, with a path of so many lines.
-    pub fn clipped(&mut self, c: &Arc<Clip>, lines: usize) {
-        let w = &mut self.waiting;
-        w.pending += lines;
-        w.cost += 2000 + lines * 20;
-        if w.pending > MAX_LINES {
-            // Draw what there is; that works this one out, too.
-            w.clips.push(c.clone());
+    /// There is a new clip.
+    pub fn clipped(&mut self, c: &Arc<Clip>) {
+        // Chains must not grow for ever, even if nothing is drawn.
+        if c.chain > MAX_LINES {
+            self.waiting.clips.push(c.clone());
             self.send();
         }
     }
@@ -316,7 +329,7 @@ impl Surface {
 
 impl Waiting {
     fn draw(&mut self, pix: &mut Pixmap) {
-        if self.items.is_empty() && self.pending <= MAX_LINES {
+        if self.items.is_empty() && self.clips.is_empty() {
             return;
         }
         let (w, h) = (pix.width() as usize, pix.height() as usize);
@@ -339,7 +352,7 @@ impl Waiting {
         let (items, masks, clips) = (&self.items, &self.masks, &self.clips);
         let all = Queue { items, lines: &lines, masks, clips, w };
         // Chains of clips must not grow for ever: keep the last one whole.
-        let last = clips.last().filter(|c| c.steps > MAX_STEPS && !c.is_whole());
+        let last = clips.last().filter(|c| (c.steps > MAX_STEPS || c.chain > MAX_LINES) && !c.is_whole());
         let mut sheet = last.map(|_| Sheet::new((w as u32, h as u32)));
         let px = pix.data_mut();
         if small && last.is_none() {

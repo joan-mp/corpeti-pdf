@@ -170,7 +170,7 @@ pub(crate) struct ImpostorKey {
 
 #[derive(Default)]
 pub(crate) struct ImpostorCache {
-    map: HashMap<ImpostorKey, (Arc<sample::Drawn>, u64)>,
+    map: HashMap<ImpostorKey, (Arc<sample::Coming>, u64)>,
     bytes: usize,
     tick: u64,
 }
@@ -178,24 +178,27 @@ pub(crate) struct ImpostorCache {
 const IMPOSTOR_BUDGET: usize = 256 << 20;
 
 impl ImpostorCache {
-    pub(crate) fn get(&mut self, k: &ImpostorKey) -> Option<Arc<sample::Drawn>> {
+    /// If it is there or is being drawn for the same page.
+    pub(crate) fn get(&mut self, k: &ImpostorKey, cancel: &Cancel) -> Option<Arc<sample::Coming>> {
         self.tick += 1;
         let t = self.tick;
-        self.map.get_mut(k).map(|e| {
+        let e = self.map.get_mut(k)?;
+        let good = e.0.soon.get().map_or_else(|| Arc::ptr_eq(&e.0.cancel.0, &cancel.0), |d| d.1);
+        good.then(|| {
             e.1 = t;
             e.0.clone()
         })
     }
-    pub(crate) fn put(&mut self, k: ImpostorKey, v: Arc<sample::Drawn>) {
+    pub(crate) fn put(&mut self, k: ImpostorKey, v: Arc<sample::Coming>) {
         self.tick += 1;
-        self.bytes += v.pix.data().len();
+        self.bytes += v.memory();
         if let Some((old, _)) = self.map.insert(k, (v, self.tick)) {
-            self.bytes -= old.pix.data().len();
+            self.bytes -= old.memory();
         }
         while self.bytes > IMPOSTOR_BUDGET && self.map.len() > 1 {
             let (&key, _) = self.map.iter().min_by_key(|(_, v)| v.1).unwrap();
             let (v, _) = self.map.remove(&key).unwrap();
-            self.bytes -= v.pix.data().len();
+            self.bytes -= v.memory();
         }
     }
 }

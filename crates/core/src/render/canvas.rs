@@ -3,10 +3,10 @@
 
 use super::clip::Clip;
 use super::fill::SolidBlend;
-use super::later::Later;
+use super::later::{Due, Later, Soon};
 use super::pool;
 use super::path::UPath;
-use super::sample::{Drawn, Image, Place, Texels};
+use super::sample::{Coming, Image, Place, Texels};
 use super::surface::{Paint as Ink, Picture, Surface, Through, Veil};
 use crate::geom::Matrix;
 use std::sync::Arc;
@@ -55,9 +55,16 @@ impl IRect {
 /// A soft mask in device space: coverage values for `rect`, `outside` elsewhere.
 pub struct SoftMask {
     pub rect: IRect,
-    pub data: Vec<u8>,
+    pub data: Arc<Soon<Vec<u8>>>,
     pub outside: u8,
     pub id: u64,
+}
+
+impl SoftMask {
+    /// Once it is there.
+    pub fn data(&self) -> &[u8] {
+        self.data.get().unwrap()
+    }
 }
 
 #[derive(Clone)]
@@ -129,8 +136,9 @@ impl Canvas {
         self.layers.swap_remove(0).pix.into_pixmap()
     }
 
-    pub(super) fn into_drawn(mut self) -> Drawn {
-        self.layers.swap_remove(0).pix.into_drawn()
+    /// What is drawn, finished on other cores.
+    pub(super) fn into_coming(mut self, cancel: &super::Cancel) -> Coming {
+        coming(self.layers.swap_remove(0).pix, cancel)
     }
 
     pub fn page_rect(&self) -> IRect {
@@ -183,46 +191,52 @@ impl Canvas {
         self.next_id
     }
 
-    /// Intersect the clip with a device-space path.
-    pub fn clip_path(&mut self, path: &Path, rule: FillRule, bounds: IRect) {
-        self.clip_path_aa(path, rule, bounds, true)
+    /// Nothing is inside the clip any more.
+    pub fn clip_all(&mut self) {
+        let id = self.new_id();
+        *self.layers.last_mut().unwrap().clips.last_mut().unwrap() = ClipState { rect: IRect { x: 0, y: 0, w: 0, h: 0 }, path: None, id };
+    }
+
+    /// Intersect the clip with a path that `m` takes to device space.
+    pub fn clip_path(&mut self, path: &UPath, m: &Matrix, rule: FillRule) {
+        self.clip_path_aa(path, m, rule, true)
     }
 
     /// Clip; `aa = false` gives a hard-edged clip (tiles that abut leave no seams).
-    pub fn clip_path_aa(&mut self, path: &Path, rule: FillRule, bounds: IRect, aa: bool) {
-        let id = self.new_id();
+    pub fn clip_path_aa(&mut self, path: &UPath, m: &Matrix, rule: FillRule, aa: bool) {
+        let b = path.device_bounds(m);
         let l = self.layers.last_mut().unwrap();
-        let cur = l.clips.last().unwrap().clone();
-        let rect = cur.rect.intersect(&bounds);
-        if rect.is_empty() {
-            *l.clips.last_mut().unwrap() = ClipState { rect, path: None, id };
+        let cur = l.clips.last_mut().unwrap();
+        let finite = b.x0.is_finite() && b.x1.is_finite() && b.y0.is_finite() && b.y1.is_finite();
+        let rect = cur.rect.intersect(&IRect::from_rect(&b));
+        if rect.is_empty() || !finite {
+            return self.clip_all();
+        }
+        let upright = if self.boxes { None } else { path.as_rect(m) };
+        let c = cur.rect;
+        if upright.is_some_and(|r| r.x0 <= c.x as f64 && r.y0 <= c.y as f64 && r.x1 >= (c.x + c.w) as f64 && r.y1 >= (c.y + c.h) as f64) {
+            // All of it stays.
             return;
         }
+        self.next_id += 1;
+        let id = self.next_id;
+        let sharp = |v: f64| (v - v.round()).abs() < 1e-3;
         if self.boxes {
-            *l.clips.last_mut().unwrap() = ClipState { rect, path: None, id };
+            *cur = ClipState { rect, path: None, id };
             return;
         }
-        // Rectangular axis-aligned clips need no mask.
-        if let Some(r) = path_as_rect(path) {
-            let pr = IRect::from_rect(&r);
-            let exact = (r.x0 - r.x0.round()).abs() < 1e-3
-                && (r.y0 - r.y0.round()).abs() < 1e-3
-                && (r.x1 - r.x1.round()).abs() < 1e-3
-                && (r.y1 - r.y1.round()).abs() < 1e-3;
-            if exact && cur.path.is_none() {
-                let rect = cur.rect.intersect(&pr);
-                *l.clips.last_mut().unwrap() = ClipState { rect, path: None, id };
-                return;
-            }
+        // Rectangles of whole pixels need no path.
+        if let Some(r) = upright.filter(|r| cur.path.is_none() && sharp(r.x0) && sharp(r.y0) && sharp(r.x1) && sharp(r.y1)) {
+            let whole = crate::geom::Rect::new(r.x0.round(), r.y0.round(), r.x1.round(), r.y1.round());
+            *cur = ClipState { rect: c.intersect(&IRect::from_rect(&whole)), path: None, id };
+            return;
         }
         let local = |r: IRect| IRect { x: r.x - l.rect.x, y: r.y - l.rect.y, ..r };
-        let before = cur.path.unwrap_or_else(|| Clip::rect(local(cur.rect.intersect(&l.rect)), (l.pix.width(), l.pix.height())));
-        let path = UPath::from_skia(path);
-        let lines = path.len() * 8;
-        let to = Matrix::translate(-l.rect.x as f64, -l.rect.y as f64);
-        let new = before.cut(path, to, rule == FillRule::EvenOdd, aa, local(rect));
-        l.pix.clipped(&new, lines);
-        *l.clips.last_mut().unwrap() = ClipState { rect, path: Some(new), id };
+        let before = cur.path.take().unwrap_or_else(|| Clip::rect(local(c.intersect(&l.rect)), (l.pix.width(), l.pix.height())));
+        let to = m.then(&Matrix::translate(-l.rect.x as f64, -l.rect.y as f64));
+        let new = before.cut(path.clone(), to, rule == FillRule::EvenOdd, aa, local(rect));
+        l.pix.clipped(&new);
+        *cur = ClipState { rect, path: Some(new), id };
     }
 
     /// The mask to use for drawing into the top layer: clip ∩ soft mask.
@@ -260,12 +274,13 @@ impl Canvas {
             }
         };
         if let Some(sm) = smask {
+            sm.data.wait();
             for y in 0..lh {
                 let dy = y + l.rect.y;
                 for x in 0..lw {
                     let dx = x + l.rect.x;
                     let v = if dx >= sm.rect.x && dx < sm.rect.x + sm.rect.w && dy >= sm.rect.y && dy < sm.rect.y + sm.rect.h {
-                        sm.data[((dy - sm.rect.y) * sm.rect.w + (dx - sm.rect.x)) as usize]
+                        sm.data()[((dy - sm.rect.y) * sm.rect.w + (dx - sm.rect.x)) as usize]
                     } else {
                         sm.outside
                     };
@@ -623,7 +638,7 @@ impl Canvas {
         let (r, shape) = (l.rect, l.shape);
         let Some(shape) = shape else {
             if blend == BlendMode::SourceOver && !self.special() {
-                let d = l.pix.into_drawn();
+                let d = coming(l.pix, &Default::default());
                 let part = IRect { x: d.part.x + r.x, y: d.part.y + r.y, ..d.part };
                 return self.draw_pixels(r, part, Arc::new(d), alpha, smask.as_ref());
             }
@@ -643,31 +658,32 @@ impl Canvas {
         if self.layers.len() < 2 {
             return None;
         }
-        let mut l = self.layers.pop().unwrap();
+        let l = self.layers.pop().unwrap();
         let LayerKind::MaskBuild { luminosity, backdrop, transfer } = l.kind else { return None };
         let below = self.layers.last_mut().unwrap();
         below.clips.truncate(l.parent_clip_depth.max(1));
-        let px = l.pix.px().data();
-        let mut data = Vec::with_capacity((l.rect.w * l.rect.h) as usize);
-        let px = px.as_chunks::<4>().0;
-        if luminosity {
-            // The backdrop is already in the pixels: the layer was filled.
-            let part = |v: u8, k: f32| v as u32 * (k * 65536.0) as u32;
-            data.extend(px.iter().map(|p| ((part(p[0], 0.3) + part(p[1], 0.59) + part(p[2], 0.11) + 32768 + 255) >> 16) as u8));
-        } else {
-            data.extend(px.iter().map(|p| p[3]));
-        }
         let mut outside = if luminosity {
             ((0.3 * backdrop[0] + 0.59 * backdrop[1] + 0.11 * backdrop[2]) * 255.0 + 0.5) as u8
         } else {
             0
         };
         if let Some(tr) = &transfer {
-            for v in data.iter_mut() {
-                *v = tr[*v as usize];
-            }
             outside = tr[outside as usize];
         }
+        let (_, data) = l.pix.later(move |d| {
+            let px = d.pix.data().as_chunks::<4>().0;
+            let mut data: Vec<u8> = if luminosity {
+                // The backdrop is already in the pixels: the layer was filled.
+                let part = |v: u8, k: f32| v as u32 * (k * 65536.0) as u32;
+                px.iter().map(|p| ((part(p[0], 0.3) + part(p[1], 0.59) + part(p[2], 0.11) + 32768 + 255) >> 16) as u8).collect()
+            } else {
+                px.iter().map(|p| p[3]).collect()
+            };
+            if let Some(tr) = &transfer {
+                data.iter_mut().for_each(|v| *v = tr[*v as usize]);
+            }
+            data
+        });
         self.next_id += 1;
         Some(SoftMask { rect: l.rect, data, outside, id: self.next_id })
     }
@@ -677,6 +693,12 @@ impl Canvas {
     pub fn set_knockout(&mut self, on: bool) {
         self.layers.last_mut().unwrap().knockout = on;
     }
+}
+
+fn coming(s: Surface, cancel: &super::Cancel) -> Coming {
+    let (size, stop) = ((s.width(), s.height()), cancel.clone());
+    let (part, soon) = s.later(move |d| (d, !stop.is_set()));
+    Coming { soon, part, size, cancel: cancel.clone() }
 }
 
 #[inline(always)]
@@ -728,38 +750,3 @@ fn device_bounds(path: &Path, ts: Transform, pad: f32) -> IRect {
     IRect { x: c(x0), y: c(y0), w: c(x1) - c(x0), h: c(y1) - c(y0) }
 }
 
-/// If `path` is a single axis-aligned rectangle, return it.
-pub fn path_as_rect(path: &Path) -> Option<crate::geom::Rect> {
-    use tiny_skia::PathSegment;
-    let mut pts: Vec<(f32, f32)> = Vec::with_capacity(5);
-    for seg in path.segments() {
-        match seg {
-            PathSegment::MoveTo(p) => {
-                if !pts.is_empty() {
-                    return None;
-                }
-                pts.push((p.x, p.y));
-            }
-            PathSegment::LineTo(p) => pts.push((p.x, p.y)),
-            PathSegment::Close => {}
-            _ => return None,
-        }
-    }
-    if pts.len() == 5 && pts[4] == pts[0] {
-        pts.pop();
-    }
-    if pts.len() != 4 {
-        return None;
-    }
-    let axis = |a: (f32, f32), b: (f32, f32)| a.0 == b.0 || a.1 == b.1;
-    if !(axis(pts[0], pts[1]) && axis(pts[1], pts[2]) && axis(pts[2], pts[3]) && axis(pts[3], pts[0])) {
-        return None;
-    }
-    let xs = pts.iter().map(|p| p.0 as f64);
-    let ys = pts.iter().map(|p| p.1 as f64);
-    let x0 = xs.clone().fold(f64::INFINITY, f64::min);
-    let x1 = xs.fold(f64::NEG_INFINITY, f64::max);
-    let y0 = ys.clone().fold(f64::INFINITY, f64::min);
-    let y1 = ys.fold(f64::NEG_INFINITY, f64::max);
-    Some(crate::geom::Rect::new(x0, y0, x1, y1))
-}

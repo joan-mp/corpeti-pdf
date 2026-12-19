@@ -1,6 +1,7 @@
 //! Reads an image through a matrix, for as many pixels as are drawn.
 
 use super::canvas::IRect;
+use super::later::{Due, Soon};
 use super::fill::{mix_colors, Cov, Ink};
 use crate::geom::Matrix;
 use std::sync::Arc;
@@ -11,6 +12,39 @@ pub trait Texels: Send + Sync {
     /// Memory that it takes.
     fn bytes(&self) -> usize {
         self.rgba().len()
+    }
+    /// What it has to wait for.
+    fn due(&self) -> Option<Arc<dyn Due>> {
+        None
+    }
+}
+
+/// A picture that is being drawn.
+pub struct Coming {
+    /// And whether all of it was: not if the page was given up.
+    pub soon: Arc<Soon<(Drawn, bool)>>,
+    pub part: IRect,
+    pub size: (u32, u32),
+    /// What may give it up.
+    pub cancel: super::Cancel,
+}
+
+impl Coming {
+    /// All that it was drawn on.
+    pub fn memory(&self) -> usize {
+        self.size.0 as usize * self.size.1 as usize * 4
+    }
+}
+
+impl Texels for Coming {
+    fn rgba(&self) -> &[u8] {
+        self.soon.get().unwrap().0.rgba()
+    }
+    fn bytes(&self) -> usize {
+        self.part.w as usize * self.part.h as usize * 4
+    }
+    fn due(&self) -> Option<Arc<dyn Due>> {
+        Some(self.soon.clone())
     }
 }
 
@@ -31,10 +65,6 @@ impl Drop for Drawn {
 impl Texels for Drawn {
     fn rgba(&self) -> &[u8] {
         self.pix.data()
-    }
-    // What was never written to has no memory yet.
-    fn bytes(&self) -> usize {
-        self.part.w as usize * self.part.h as usize * 4
     }
 }
 

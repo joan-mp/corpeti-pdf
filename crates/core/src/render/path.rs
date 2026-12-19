@@ -307,6 +307,22 @@ impl UPath {
         r
     }
 
+    /// If it is a single upright rectangle in device space, that.
+    pub fn as_rect(&self, m: &Matrix) -> Option<Rect> {
+        use Verb::*;
+        let n = match self.verbs[..] {
+            [Move, Line, Line, Line] | [Move, Line, Line, Line, Close] => 4,
+            [Move, Line, Line, Line, Line] | [Move, Line, Line, Line, Line, Close] if self.points[4] == self.points[0] => 4,
+            _ => return None,
+        };
+        let p: [Point; 4] = std::array::from_fn(|i| m.apply(self.points[i].0, self.points[i].1));
+        let upright = (0..n).all(|i| {
+            let (a, b) = (p[i], p[(i + 1) % n]);
+            (a.0 - b.0).abs() < 1e-4 || (a.1 - b.1).abs() < 1e-4
+        });
+        upright.then(|| self.device_bounds(m))
+    }
+
     /// Transform to device space. Coordinates are clamped to a sane range
     /// (far-away geometry only matters through its slope near the viewport,
     /// which the polygon clipper below preserves).
