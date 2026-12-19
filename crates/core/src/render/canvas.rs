@@ -1,9 +1,10 @@
 //! Raster device: a stack of layers (transparency groups, soft-mask builds)
 //! over tiny-skia, with clip masks and soft masks combined lazily.
 
+use super::clip::Clip;
 use super::fill::SolidBlend;
 use super::path::UPath;
-use super::surface::Surface;
+use super::surface::{Surface, Through};
 use crate::geom::Matrix;
 use std::sync::Arc;
 use tiny_skia::{BlendMode, FillRule, Mask, Paint, Path, Pixmap, PixmapPaint, Transform};
@@ -49,8 +50,8 @@ pub struct SoftMask {
 struct ClipState {
     /// Device-space bounds of the clip.
     rect: IRect,
-    /// Coverage mask sized to the owning layer (None = rectangular clip).
-    mask: Option<Arc<Mask>>,
+    /// Its shape within the owning layer (None = all of `rect`).
+    path: Option<Arc<Clip>>,
     id: u64,
 }
 
@@ -103,7 +104,7 @@ impl Canvas {
         }
         let rect = IRect { x: 0, y: 0, w: w as i32, h: h as i32 };
         Some(Canvas {
-            layers: vec![Layer { pix: Surface::new(pix), rect, kind: LayerKind::Page, clips: vec![ClipState { rect, mask: None, id: 0 }], parent_clip_depth: 0, knockout: false, backdrop: None, shape: None }],
+            layers: vec![Layer { pix: Surface::new(pix), rect, kind: LayerKind::Page, clips: vec![ClipState { rect, path: None, id: 0 }], parent_clip_depth: 0, knockout: false, backdrop: None, shape: None }],
             next_id: 1,
             combo: None,
             boxes: false,
@@ -134,6 +135,9 @@ impl Canvas {
     pub fn save(&mut self) {
         let l = self.layers.last_mut().unwrap();
         let c = l.clips.last().unwrap().clone();
+        if let Some(p) = &c.path {
+            p.keep();
+        }
         l.clips.push(c);
     }
 
@@ -173,11 +177,11 @@ impl Canvas {
         let cur = l.clips.last().unwrap().clone();
         let rect = cur.rect.intersect(&bounds);
         if rect.is_empty() {
-            *l.clips.last_mut().unwrap() = ClipState { rect, mask: None, id };
+            *l.clips.last_mut().unwrap() = ClipState { rect, path: None, id };
             return;
         }
         if self.boxes {
-            *l.clips.last_mut().unwrap() = ClipState { rect, mask: None, id };
+            *l.clips.last_mut().unwrap() = ClipState { rect, path: None, id };
             return;
         }
         // Rectangular axis-aligned clips need no mask.
@@ -187,36 +191,20 @@ impl Canvas {
                 && (r.y0 - r.y0.round()).abs() < 1e-3
                 && (r.x1 - r.x1.round()).abs() < 1e-3
                 && (r.y1 - r.y1.round()).abs() < 1e-3;
-            if exact && cur.mask.is_none() {
+            if exact && cur.path.is_none() {
                 let rect = cur.rect.intersect(&pr);
-                *l.clips.last_mut().unwrap() = ClipState { rect, mask: None, id };
+                *l.clips.last_mut().unwrap() = ClipState { rect, path: None, id };
                 return;
             }
         }
-        let lw = l.pix.width();
-        let lh = l.pix.height();
-        let ts = Transform::from_translate(-l.rect.x as f32, -l.rect.y as f32);
-        let mask = match &cur.mask {
-            Some(m) => {
-                let mut m2 = (**m).clone();
-                m2.intersect_path(path, rule, aa, ts);
-                m2
-            }
-            None => {
-                let mut m = Mask::new(lw, lh).unwrap();
-                // Start with the rectangular clip.
-                let r = cur.rect.intersect(&l.rect);
-                if !r.is_empty() {
-                    if let Some(rr) = tiny_skia::Rect::from_xywh((r.x - l.rect.x) as f32, (r.y - l.rect.y) as f32, r.w as f32, r.h as f32) {
-                        let p = tiny_skia::PathBuilder::from_rect(rr);
-                        m.fill_path(&p, FillRule::Winding, false, Transform::identity());
-                    }
-                }
-                m.intersect_path(path, rule, aa, ts);
-                m
-            }
-        };
-        *l.clips.last_mut().unwrap() = ClipState { rect, mask: Some(Arc::new(mask)), id };
+        let local = |r: IRect| IRect { x: r.x - l.rect.x, y: r.y - l.rect.y, ..r };
+        let before = cur.path.unwrap_or_else(|| Clip::rect(local(cur.rect.intersect(&l.rect)), (l.pix.width(), l.pix.height())));
+        let path = UPath::from_skia(path);
+        let lines = path.len() * 8;
+        let to = Matrix::translate(-l.rect.x as f64, -l.rect.y as f64);
+        let new = before.cut(path, to, rule == FillRule::EvenOdd, aa, local(rect));
+        l.pix.clipped(&new, lines);
+        *l.clips.last_mut().unwrap() = ClipState { rect, path: Some(new), id };
     }
 
     /// The mask to use for drawing into the top layer: clip ∩ soft mask.
@@ -226,10 +214,10 @@ impl Canvas {
         let need_rect_mask = {
             let l = &self.layers[li];
             let full = clip.rect.intersect(&l.rect) == l.rect;
-            !full && clip.mask.is_none()
+            !full && clip.path.is_none()
         };
         if smask.is_none() && !need_rect_mask {
-            return clip.mask;
+            return clip.path.map(|p| p.mask());
         }
         let sid = smask.map(|s| s.id).unwrap_or(0);
         let key = (li, clip.id, sid);
@@ -240,8 +228,8 @@ impl Canvas {
         }
         let l = &self.layers[li];
         let (lw, lh) = (l.pix.width() as i32, l.pix.height() as i32);
-        let mut data: Vec<u8> = match &clip.mask {
-            Some(m) => m.data().to_vec(),
+        let mut data: Vec<u8> = match &clip.path {
+            Some(p) => p.mask().data().to_vec(),
             None => {
                 let mut d = vec![0u8; (lw * lh) as usize];
                 let r = clip.rect.intersect(&l.rect);
@@ -464,12 +452,12 @@ impl Canvas {
     #[allow(clippy::too_many_arguments)]
     pub fn fill_solid(&mut self, path: &UPath, m: &Matrix, bounds: IRect, even_odd: bool, rgb: [f32; 3], alpha: f32, smask: Option<&Arc<SoftMask>>) {
         let Some((r, mask)) = self.solid_target(bounds, smask) else { return };
-        let fill = |s: &mut Surface, (ox, oy): (i32, i32), mask| {
+        let fill = |s: &mut Surface, (ox, oy): (i32, i32), through| {
             let m = m.then(&Matrix::translate(-ox as f64, -oy as f64));
-            s.fill(path, &m, IRect { x: r.x - ox, y: r.y - oy, ..r }, even_odd, SolidBlend::new(rgb, alpha), mask);
+            s.fill(path, &m, IRect { x: r.x - ox, y: r.y - oy, ..r }, even_odd, SolidBlend::new(rgb, alpha), through);
         };
         if self.special() {
-            return self.element(r, alpha, BlendMode::SourceOver, smask, None, &|s, o, _, mask| fill(s, o, mask.cloned()));
+            return self.element(r, alpha, BlendMode::SourceOver, smask, None, &|s, o, _, mask| fill(s, o, mask.cloned().map(Through::Mask)));
         }
         let l = self.layers.last_mut().unwrap();
         fill(&mut l.pix, (l.rect.x, l.rect.y), mask);
@@ -478,25 +466,28 @@ impl Canvas {
     /// Draw a cached glyph mask at `rect` in a solid color, normal blending.
     pub(super) fn draw_glyph(&mut self, g: Arc<super::GlyphMask>, rect: IRect, rgb: [f32; 3], alpha: f32, smask: Option<&Arc<SoftMask>>) {
         let Some((r, mask)) = self.solid_target(rect, smask) else { return };
-        let glyph = |s: &mut Surface, (ox, oy): (i32, i32), mask| {
-            s.glyph(g.clone(), (rect.x - ox, rect.y - oy), IRect { x: r.x - ox, y: r.y - oy, ..r }, SolidBlend::new(rgb, alpha), mask);
+        let glyph = |s: &mut Surface, (ox, oy): (i32, i32), through| {
+            s.glyph(g.clone(), (rect.x - ox, rect.y - oy), IRect { x: r.x - ox, y: r.y - oy, ..r }, SolidBlend::new(rgb, alpha), through);
         };
         if self.special() {
-            return self.element(r, alpha, BlendMode::SourceOver, smask, None, &|s, o, _, mask| glyph(s, o, mask.cloned()));
+            return self.element(r, alpha, BlendMode::SourceOver, smask, None, &|s, o, _, mask| glyph(s, o, mask.cloned().map(Through::Mask)));
         }
         let l = self.layers.last_mut().unwrap();
         glyph(&mut l.pix, (l.rect.x, l.rect.y), mask);
     }
 
-    /// The visible part of `bounds` and the mask to draw it through. A
-    /// rectangular clip needs none.
-    fn solid_target(&mut self, bounds: IRect, smask: Option<&Arc<SoftMask>>) -> Option<(IRect, Option<Arc<Mask>>)> {
+    /// The visible part of `bounds` and what to draw it through. A
+    /// rectangular clip needs nothing.
+    fn solid_target(&mut self, bounds: IRect, smask: Option<&Arc<SoftMask>>) -> Option<(IRect, Option<Through>)> {
         let r = bounds.intersect(&self.clip_rect()).intersect(&self.top().rect);
         if r.is_empty() {
             return None;
         }
-        let mask = if smask.is_some() { self.draw_mask(smask) } else { self.top().clips.last().unwrap().mask.clone() };
-        Some((r, mask))
+        let through = match smask {
+            Some(_) => self.draw_mask(smask).map(Through::Mask),
+            None => self.top().clips.last().unwrap().path.clone().map(Through::Clip),
+        };
+        Some((r, through))
     }
 
     pub fn fill_path(&mut self, path: &Path, rule: FillRule, paint: &Paint, smask: Option<&Arc<SoftMask>>, ts: Transform) {
@@ -544,28 +535,12 @@ impl Canvas {
         // The new layer's clip: parent clip cropped to the layer.
         let parent = self.layers.last().unwrap();
         let pc = parent.clips.last().unwrap().clone();
-        let mask = pc.mask.as_ref().map(|m| {
-            let mut d = vec![0u8; (rect.w * rect.h) as usize];
-            let pw = parent.pix.width() as i32;
-            for y in 0..rect.h {
-                let py = rect.y + y - parent.rect.y;
-                if py < 0 || py >= parent.pix.height() as i32 {
-                    continue;
-                }
-                for x in 0..rect.w {
-                    let px = rect.x + x - parent.rect.x;
-                    if px >= 0 && px < pw {
-                        d[(y * rect.w + x) as usize] = m.data()[(py * pw + px) as usize];
-                    }
-                }
-            }
-            Arc::new(Mask::from_vec(d, tiny_skia::IntSize::from_wh(rect.w as u32, rect.h as u32).unwrap()).unwrap())
-        });
+        let path = pc.path.as_ref().map(|p| p.crop(IRect { x: rect.x - parent.rect.x, y: rect.y - parent.rect.y, ..rect }));
         let depth = parent.clips.len();
         let id = self.new_id();
         let knockout = matches!(kind, LayerKind::Group { knockout: true, .. });
         let shape = (matches!(kind, LayerKind::Group { .. }) && self.special()).then(|| vec![0; (rect.w * rect.h) as usize]);
-        self.layers.push(Layer { pix: Surface::new(pix), rect, kind, clips: vec![ClipState { rect: pc.rect.intersect(&rect), mask, id }], parent_clip_depth: depth, knockout, backdrop: None, shape });
+        self.layers.push(Layer { pix: Surface::new(pix), rect, kind, clips: vec![ClipState { rect: pc.rect.intersect(&rect), path, id }], parent_clip_depth: depth, knockout, backdrop: None, shape });
     }
 
     /// End a group: composite it onto the layer below.

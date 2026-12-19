@@ -5,6 +5,7 @@
 //! the queue first.
 
 use super::canvas::IRect;
+use super::clip::{Clip, Sheet, Walk, WALK};
 use super::fill::{Cov, Line, Scratch, Shape, SolidBlend};
 use super::path::UPath;
 use super::GlyphMask;
@@ -26,34 +27,52 @@ struct Item {
     /// Layer position of the shape's or glyph's own origin.
     origin: (i32, i32),
     blend: SolidBlend,
-    /// Index into `masks`, or none.
-    mask: u32,
+    through: Within,
 }
 
-const NONE: u32 = u32::MAX;
+/// What an item is seen through: an index into `masks` or `clips`.
+#[derive(Clone, Copy, PartialEq)]
+enum Within {
+    All,
+    Mask(u32),
+    Clip(u32),
+}
+
+/// What something is drawn through.
+#[derive(Clone)]
+pub enum Through {
+    Mask(Arc<Mask>),
+    Clip(Arc<Clip>),
+}
+
 const BAND: usize = 32;
 /// Lines queued before drawing: bounds the queue's memory.
 const MAX_LINES: usize = 1 << 18;
 const MAX_ITEMS: usize = 1 << 16;
 /// Each mask covers the whole layer.
 const MAX_MASKS: usize = 8;
+/// Steps between clips that are kept whole.
+const MAX_STEPS: u32 = 64;
 
 pub struct Surface {
     pix: Pixmap,
     lines: Vec<Line>,
     items: Vec<Item>,
     masks: Vec<Arc<Mask>>,
+    clips: Vec<Arc<Clip>>,
+    /// Lines of clips nothing was drawn with yet.
+    pending: usize,
     /// Rough drawing time of the queue in nanoseconds.
     cost: usize,
 }
 
 thread_local! {
-    static SCRATCH: RefCell<Scratch> = RefCell::default();
+    static TOOLS: RefCell<Scratch> = RefCell::default();
 }
 
 impl Surface {
     pub fn new(pix: Pixmap) -> Surface {
-        Surface { pix, lines: Vec::new(), items: Vec::new(), masks: Vec::new(), cost: 0 }
+        Surface { pix, lines: Vec::new(), items: Vec::new(), masks: Vec::new(), clips: Vec::new(), pending: 0, cost: 0 }
     }
 
     pub fn width(&self) -> u32 {
@@ -76,46 +95,72 @@ impl Surface {
     }
 
     /// Queue a filled path. `m` maps to layer pixels; `r` is the part to draw.
-    pub fn fill(&mut self, path: &UPath, m: &Matrix, r: IRect, even_odd: bool, blend: SolidBlend, mask: Option<Arc<Mask>>) {
+    pub fn fill(&mut self, path: &UPath, m: &Matrix, r: IRect, even_odd: bool, blend: SolidBlend, through: Option<Through>) {
         let Some(shape) = Shape::new(path, m, r, even_odd, &mut self.lines) else { return };
         let cost = 100 + shape.cost();
-        self.push(Item { what: What::Shape(shape), r, origin: (r.x, r.y), blend, mask: NONE }, mask, cost);
+        self.push(Item { what: What::Shape(shape), r, origin: (r.x, r.y), blend, through: Within::All }, through, cost);
     }
 
     /// Queue a glyph whose mask starts at `origin`; `r` is the part to draw.
-    pub fn glyph(&mut self, g: Arc<GlyphMask>, origin: (i32, i32), r: IRect, blend: SolidBlend, mask: Option<Arc<Mask>>) {
+    pub fn glyph(&mut self, g: Arc<GlyphMask>, origin: (i32, i32), r: IRect, blend: SolidBlend, through: Option<Through>) {
         let cost = 50 + r.h as usize * 10;
-        self.push(Item { what: What::Glyph(g), r, origin, blend, mask: NONE }, mask, cost);
+        self.push(Item { what: What::Glyph(g), r, origin, blend, through: Within::All }, through, cost);
     }
 
-    fn push(&mut self, mut item: Item, mask: Option<Arc<Mask>>, cost: usize) {
-        if let Some(m) = mask {
-            let known = self.masks.iter().rposition(|k| Arc::ptr_eq(k, &m));
-            item.mask = known.unwrap_or_else(|| {
-                self.masks.push(m);
-                self.masks.len() - 1
-            }) as u32;
+    fn push(&mut self, mut item: Item, through: Option<Through>, cost: usize) {
+        match through {
+            None => {}
+            Some(Through::Mask(m)) => {
+                let known = self.masks.iter().rposition(|k| Arc::ptr_eq(k, &m));
+                item.through = Within::Mask(known.unwrap_or_else(|| {
+                    self.masks.push(m);
+                    self.masks.len() - 1
+                }) as u32);
+            }
+            Some(Through::Clip(c)) => {
+                if !self.clips.last().is_some_and(|l| Arc::ptr_eq(l, &c)) {
+                    self.clips.push(c);
+                }
+                item.through = Within::Clip(self.clips.len() as u32 - 1);
+            }
         }
         self.items.push(item);
         self.cost += cost;
-        if self.lines.len() > MAX_LINES || self.items.len() >= MAX_ITEMS || self.masks.len() > MAX_MASKS {
+        if self.lines.len() + self.pending > MAX_LINES || self.items.len() >= MAX_ITEMS || self.masks.len() > MAX_MASKS {
+            self.flush();
+        }
+    }
+
+    /// There is a new clip, with a path of so many lines.
+    pub fn clipped(&mut self, c: &Arc<Clip>, lines: usize) {
+        self.pending += lines;
+        self.cost += 2000 + lines * 20;
+        if self.pending > MAX_LINES {
+            // Draw what there is; that works this one out, too.
+            self.clips.push(c.clone());
             self.flush();
         }
     }
 
     fn flush(&mut self) {
-        if self.items.is_empty() {
+        if self.items.is_empty() && self.pending <= MAX_LINES {
             return;
         }
         let (w, h) = (self.pix.width() as usize, self.pix.height() as usize);
-        let (items, lines, masks) = (&self.items, &self.lines, &self.masks);
+        let (items, lines, masks, clips) = (&self.items, &self.lines, &self.masks, &self.clips);
+        let all = Queue { items, lines, masks, clips, w };
+        // Chains of clips must not grow for ever: keep the last one whole.
+        let last = clips.last().filter(|c| c.steps > MAX_STEPS && !c.is_whole());
+        let mut sheet = last.map(|_| Sheet::new((w as u32, h as u32)));
         let px = self.pix.data_mut();
-        if self.cost < 150_000 {
-            SCRATCH.with_borrow_mut(|s| {
+        if self.cost < 150_000 && last.is_none() {
+            TOOLS.with_borrow_mut(|s| WALK.with_borrow_mut(|k| {
+                k.begin(0, w, h);
                 for it in items {
-                    it.draw(s, lines, masks, px, w, 0, h);
+                    it.draw(s, k, &all, px, 0, h);
                 }
-            });
+                k.fine.settle(px, 0, w * h);
+            }));
         } else {
             let mut bands: Vec<Vec<u32>> = vec![Vec::new(); h.div_ceil(BAND)];
             for (i, it) in items.iter().enumerate() {
@@ -123,24 +168,52 @@ impl Surface {
                     b.push(i as u32);
                 }
             }
-            px.par_chunks_mut(w * 4 * BAND).zip(&bands).enumerate().with_max_len(1).for_each(|(b, (px, list))| {
-                SCRATCH.with_borrow_mut(|s| {
+            let draw = |b: usize, px: &mut [u8], list: &[u32], k: &mut Walk| {
+                TOOLS.with_borrow_mut(|s| {
                     let top = b * BAND;
+                    k.begin(top, w, px.len() / (w * 4));
                     let solid: usize = list.iter().map(|&i| &items[i as usize]).filter(|i| i.hides()).map(|i| i.r.w as usize * (i.r.h as usize).min(BAND)).sum();
                     if solid > px.len() / 4 * 3 {
-                        return draw_visible(items, list, s, lines, masks, px, w, top);
+                        draw_visible(&all, list, s, k, px, top);
+                    } else {
+                        for &i in list {
+                            items[i as usize].draw(s, k, &all, px, top, top + px.len() / (w * 4));
+                        }
                     }
-                    for &i in list {
-                        items[i as usize].draw(s, lines, masks, px, w, top, top + px.len() / (w * 4));
-                    }
+                    k.fine.settle(px, 0, px.len() / 4);
                 });
-            });
+            };
+            let px = px.par_chunks_mut(w * 4 * BAND).zip(&bands);
+            match (&mut sheet, last) {
+                (Some(sheet), Some(last)) => px.zip(sheet.bands(BAND)).with_max_len(1).for_each(|((px, list), (b, part))| {
+                    WALK.with_borrow_mut(|k| {
+                        draw(b, px, list, k);
+                        k.go(last);
+                        k.write(part);
+                    })
+                }),
+                _ => px.enumerate().with_max_len(1).for_each(|(b, (px, list))| WALK.with_borrow_mut(|k| draw(b, px, list, k))),
+            }
+        }
+        if let (Some(s), Some(c)) = (sheet, last) {
+            c.finish(s);
         }
         self.items.clear();
         self.lines.clear();
         self.masks.clear();
+        self.clips.clear();
+        self.pending = 0;
         self.cost = 0;
     }
+}
+
+/// What is waiting, and the width of the layer.
+struct Queue<'a> {
+    items: &'a [Item],
+    lines: &'a [Line],
+    masks: &'a [Arc<Mask>],
+    clips: &'a [Arc<Clip>],
+    w: usize,
 }
 
 /// Which pixels of a band are final, as what is on top of them is opaque.
@@ -176,8 +249,8 @@ impl Done {
 
 /// Draw a band in which shapes pile up: go through them from the top one
 /// down, and leave out what is hidden. The pixels are the same.
-#[allow(clippy::too_many_arguments)]
-fn draw_visible(items: &[Item], list: &[u32], s: &mut Scratch, lines: &[Line], masks: &[Arc<Mask>], px: &mut [u8], w: usize, top: usize) {
+fn draw_visible(q: &Queue, list: &[u32], s: &mut Scratch, k: &mut Walk, px: &mut [u8], top: usize) {
+    let (items, lines, w) = (q.items, q.lines, q.w);
     let rows = px.len() / (w * 4);
     let words = w.div_ceil(64);
     let mut done = Done { words, bits: vec![0; words * rows], left: w * rows };
@@ -231,16 +304,16 @@ fn draw_visible(items: &[Item], list: &[u32], s: &mut Scratch, lines: &[Line], m
     for (i, r) in show.into_iter().rev() {
         let it = &items[i as usize];
         if !it.hides() {
-            it.draw(s, lines, masks, px, w, top, top + rows);
+            it.draw(s, k, q, px, top, top + rows);
             continue;
         }
-        for &(o, n, k) in &spans[r] {
+        for &(o, n, c) in &spans[r] {
             let (o, n) = (o as usize, n as usize);
-            let cov = match k {
+            let cov = match c {
                 Ok(k) => Cov::Run(n, k),
                 Err(at) => Cov::Cells(&cells[at as usize..at as usize + n]),
             };
-            it.blend.blend(&mut px[o * 4..(o + n) * 4], cov, None);
+            k.fine.paint(&it.blend, px, o, n, cov, None);
         }
     }
 }
@@ -248,36 +321,59 @@ fn draw_visible(items: &[Item], list: &[u32], s: &mut Scratch, lines: &[Line], m
 impl Item {
     /// Whether nothing shows through where it covers a pixel in full.
     fn hides(&self) -> bool {
-        self.mask == NONE && self.blend.opaque() && matches!(self.what, What::Shape(_))
+        self.through == Within::All && self.blend.opaque() && matches!(self.what, What::Shape(_))
     }
 
-    /// Draw the rows top..bottom of the layer; `px` starts at `top`.
-    fn draw(&self, s: &mut Scratch, lines: &[Line], masks: &[Arc<Mask>], px: &mut [u8], w: usize, top: usize, bottom: usize) {
-        let mask = (self.mask != NONE).then(|| masks[self.mask as usize].data());
-        let r = self.r;
+    /// Draw the rows top..bottom of the layer; `px` starts at `top`, and `k`
+    /// looks after clips in these rows.
+    fn draw(&self, s: &mut Scratch, k: &mut Walk, q: &Queue, px: &mut [u8], top: usize, bottom: usize) {
+        let (r, w) = (self.r, q.w);
         let (ya, yb) = ((r.y as usize).max(top), ((r.y + r.h) as usize).min(bottom));
         if ya >= yb {
             return;
         }
+        let clip = if let Within::Clip(c) = self.through {
+            k.go(&q.clips[c as usize]);
+            true
+        } else {
+            false
+        };
+        let mut fine = std::mem::take(&mut k.fine);
+        let kept = &mut *k;
+        let k = &*kept;
+        let mask = if let Within::Mask(m) = self.through { Some(q.masks[m as usize].data()) } else { None };
+        // Coverage of some pixels of a row, given their place in the layer.
+        let mut put = |x: usize, y: usize, n: usize, cov: Cov| {
+            let o = (y - top) * w;
+            if !clip {
+                return fine.paint(&self.blend, px, o + x, n, cov, mask.map(|m| &m[y * w + x..y * w + x + n]));
+            }
+            k.inside(x, y, n, |a, b, m| {
+                let cov = match cov {
+                    Cov::Run(_, k) => Cov::Run(b - a, k),
+                    Cov::Cells(c) => Cov::Cells(&c[a - x..b - x]),
+                };
+                match m {
+                    None => fine.paint(&self.blend, px, o + a, b - a, cov, None),
+                    Some(m) => fine.paint_edge(&self.blend, px, o + a, b - a, cov, m),
+                }
+            });
+        };
+        let (x0, n) = (r.x as usize, r.w as usize);
         match &self.what {
+            What::Shape(shape) if shape.full => (ya..yb).for_each(|y| put(x0, y, n, Cov::Run(n, 255))),
             What::Shape(shape) => {
                 let ry = r.y as usize;
-                shape.draw(s, lines, ya - ry..yb - ry, &mut |x, y, n, cov: Cov| {
-                    let (x, y) = (r.x as usize + x, ry + y);
-                    let o = (y - top) * w + x;
-                    self.blend.blend(&mut px[o * 4..(o + n) * 4], cov, mask.map(|m| &m[y * w + x..y * w + x + n]));
-                });
+                shape.draw(s, q.lines, ya - ry..yb - ry, &mut |x, y, n, cov: Cov| put(x0 + x, ry + y, n, cov));
             }
             What::Glyph(g) => {
-                let n = r.w as usize;
                 for y in ya..yb {
                     let c = (y as i32 - self.origin.1) as usize * g.w as usize + (r.x - self.origin.0) as usize;
-                    let x = r.x as usize;
-                    let o = (y - top) * w + x;
-                    self.blend.blend(&mut px[o * 4..(o + n) * 4], Cov::Cells(&g.cov[c..c + n]), mask.map(|m| &m[y * w + x..y * w + x + n]));
+                    put(x0, y, n, Cov::Cells(&g.cov[c..c + n]));
                 }
             }
         }
+        kept.fine = fine;
     }
 }
 

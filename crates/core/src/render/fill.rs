@@ -68,6 +68,8 @@ pub struct Shape {
     exact: bool,
     /// Whether lines are in order of their upper end.
     sorted: bool,
+    /// It covers all of the rectangle.
+    pub full: bool,
 }
 
 impl Shape {
@@ -93,7 +95,10 @@ impl Shape {
         if sorted {
             own.sort_unstable_by(|a, b| a.y0.min(a.y1).total_cmp(&b.y0.min(b.y1)));
         }
-        Some(Shape { lines: from..lines.len(), w: rect.w as usize, rows, even_odd, exact: area_is_coverage(&subs, even_odd), sorted })
+        let exact = area_is_coverage(&subs, even_odd);
+        // Only what is left of everything, once from top to bottom.
+        let full = exact && own.len() <= 4 && own.iter().all(|l| l.x0 == 0.0 && l.x1 == 0.0) && own.iter().map(|l| l.y1 - l.y0).sum::<f32>().abs() == rect.h as f32 && own.iter().all(|l| (l.y1 > l.y0) == (own[0].y1 > own[0].y0));
+        Some(Shape { lines: from..lines.len(), w: rect.w as usize, rows, even_odd, exact, sorted, full })
     }
 
     /// Rough drawing time in nanoseconds.
@@ -104,7 +109,33 @@ impl Shape {
     /// Rasterize the given rows, calling `emit(x, y, n, coverage)` left to
     /// right, top to bottom. Uncovered runs are not reported.
     pub fn draw(&self, s: &mut Scratch, lines: &[Line], rows: std::ops::Range<usize>, emit: &mut impl FnMut(usize, usize, usize, Cov)) {
-        let (w, exact) = (self.w, self.exact);
+        self.walk(s, lines, rows, self.exact, &mut |g, s, r, w, y| {
+            let mut put = |x: usize, c: Cov| {
+                let n = match &c {
+                    Cov::Run(n, _) => *n,
+                    Cov::Cells(c) => c.len(),
+                };
+                emit(x, y, n, c)
+            };
+            match (self.exact, self.even_odd) {
+                (true, false) => g.row_area(r, w, s, |s| s.abs().min(1.0), &mut put),
+                // Triangle wave: distance to the nearest even number.
+                (true, true) => g.row_area(r, w, s, |s| (s - 2.0 * (s * 0.5).round_ties_even()).abs(), &mut put),
+                (false, eo) => g.row_samples(r, w, s, if eo { 1 } else { !0 }, &mut put),
+            }
+        });
+    }
+
+    /// Which of 16 samples of each pixel it covers, as [`Shape::draw`] does
+    /// for how much: `emit(x, y, masks)`, or one mask for `n` pixels.
+    pub fn samples(&self, s: &mut Scratch, lines: &[Line], rows: std::ops::Range<usize>, emit: &mut impl FnMut(usize, usize, Result<&[u16], (usize, u16)>)) {
+        self.walk(s, lines, rows, false, &mut |g, _, r, w, y| g.row_masks(r, w, if self.even_odd { 1 } else { !0 }, &mut |x, m| emit(x, y, m)));
+    }
+
+    /// Put the lines in a grid, some rows at a time, and take each row out
+    /// with `each(grid, cells, row in it, width, row)`.
+    fn walk(&self, s: &mut Scratch, lines: &[Line], rows: std::ops::Range<usize>, exact: bool, each: &mut impl FnMut(&mut Grid, &mut Vec<u8>, usize, usize, usize)) {
+        let w = self.w;
         let all = &lines[self.lines.clone()];
         let (mut top, end) = (rows.start.max(self.rows.start), rows.end.min(self.rows.end));
         if top >= end {
@@ -145,21 +176,8 @@ impl Shape {
                     grid.samples(l);
                 }
             }
-            let cells = &mut s.cells;
             for r in 0..n {
-                let mut put = |x: usize, c: Cov| {
-                    let n = match &c {
-                        Cov::Run(n, _) => *n,
-                        Cov::Cells(c) => c.len(),
-                    };
-                    emit(x, top + r, n, c)
-                };
-                match (exact, self.even_odd) {
-                    (true, false) => grid.row_area(r, w, cells, |s| s.abs().min(1.0), &mut put),
-                    // Triangle wave: distance to the nearest even number.
-                    (true, true) => grid.row_area(r, w, cells, |s| (s - 2.0 * (s * 0.5).round_ties_even()).abs(), &mut put),
-                    (false, eo) => grid.row_samples(r, w, cells, if eo { 1 } else { !0 }, &mut put),
-                }
+                each(&mut grid, &mut s.cells, r, w, top + r);
             }
             top += n;
         }
@@ -486,6 +504,38 @@ impl Grid<'_> {
         );
     }
 
+    /// Masks of the samples inside, for touched cells and what is between.
+    fn row_masks(&mut self, r: usize, w: usize, rule: i8, put: &mut impl FnMut(usize, Result<&[u16], (usize, u16)>)) {
+        let mut sum = [0i8; 16];
+        let (mut at, mut level) = (0, 0u16);
+        for word in 0..self.words {
+            let mut bits = std::mem::take(&mut self.touched[r * self.words + word]);
+            while bits != 0 {
+                let x = (word * 64 + bits.trailing_zeros() as usize) * GROUP;
+                bits &= bits - 1;
+                if x > at && level != 0 {
+                    put(at, Err((x - at, level)));
+                }
+                let mut out = [0u16; GROUP];
+                for (a, o) in self.win[r * self.stride + x..][..GROUP].iter_mut().zip(&mut out) {
+                    for k in 0..16 {
+                        sum[k] = sum[k].wrapping_add(a[k]);
+                        *o |= ((sum[k] & rule != 0) as u16) << k;
+                    }
+                    *a = [0; 16];
+                }
+                level = out[GROUP - 1];
+                at = x + GROUP;
+                if x < w {
+                    put(x, Ok(&out[..GROUP.min(w - x)]));
+                }
+            }
+        }
+        if level != 0 && at < w {
+            put(at, Err((w - at, level)));
+        }
+    }
+
     fn row_samples(&mut self, r: usize, w: usize, cells: &mut Vec<u8>, rule: i8, put: &mut impl FnMut(usize, Cov)) {
         let mut sum = [0i8; 16];
         self.row(
@@ -532,6 +582,13 @@ impl SolidBlend {
         SolidBlend { c: u32::from_le_bytes([c[0], c[1], c[2], a as u8]) }
     }
 
+    /// Premultiplied RGBA, as it is in memory.
+    #[inline(always)]
+    pub fn color(&self) -> u32 {
+        self.c
+    }
+
+    #[inline(always)]
     pub fn opaque(&self) -> bool {
         self.c >> 24 == 255
     }

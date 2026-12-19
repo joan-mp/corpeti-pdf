@@ -1,0 +1,767 @@
+//! Clip paths. Each is a step from the clip before it; a band of rows works
+//! out where it is by taking the steps that lead there, and each of them
+//! costs its outline. Whole masks are only made for what can't do with that.
+//!
+//! Of every pixel on an edge there is its exact area, and which of 16 samples
+//! are inside. Area alone can't tell edges that coincide from edges that
+//! leave nothing between them; samples can.
+
+use super::canvas::IRect;
+use super::fill::{scale, Cov, Line, Scratch, Shape, SolidBlend};
+use super::path::UPath;
+use crate::geom::Matrix;
+use rayon::prelude::*;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use tiny_skia::Mask;
+
+pub struct Clip {
+    /// Nothing is inside beyond this; in pixels of the layer.
+    rect: IRect,
+    size: (u32, u32),
+    /// The clip it cuts further. Gone once this one is worked out.
+    parent: Mutex<Option<Arc<Clip>>>,
+    /// None: all of `rect`.
+    path: Option<(UPath, Matrix, bool)>,
+    /// Soft edges.
+    soft: bool,
+    shape: OnceLock<(Option<Shape>, Vec<Line>)>,
+    /// Steps since something that is worked out.
+    pub steps: u32,
+    /// Something may go on from here again.
+    fork: AtomicBool,
+    whole: OnceLock<Whole>,
+}
+
+/// A clip worked out for the whole layer.
+struct Whole {
+    mask: Arc<Mask>,
+    samples: Vec<u16>,
+}
+
+impl Drop for Clip {
+    fn drop(&mut self) {
+        // One after the other: chains can be longer than the stack is deep.
+        let mut next = self.parent.get_mut().unwrap().take();
+        while let Some(mut c) = next.and_then(|c| Arc::try_unwrap(c).ok()) {
+            next = c.parent.get_mut().unwrap().take();
+        }
+    }
+}
+
+impl Clip {
+    fn new(rect: IRect, size: (u32, u32)) -> Clip {
+        Clip { rect, size, parent: Mutex::new(None), path: None, soft: true, shape: OnceLock::new(), steps: 0, fork: AtomicBool::new(false), whole: OnceLock::new() }
+    }
+
+    /// All of `rect`, in a layer of `size`.
+    pub fn rect(rect: IRect, size: (u32, u32)) -> Arc<Clip> {
+        Arc::new(Self::new(rect, size))
+    }
+
+    /// The part of `self` inside `path`, which lies within `rect`.
+    pub fn cut(self: &Arc<Clip>, path: UPath, m: Matrix, even_odd: bool, soft: bool, rect: IRect) -> Arc<Clip> {
+        let steps = if self.whole.get().is_some() { 1 } else { self.steps + 1 };
+        let mut c = Self::new(rect.intersect(&self.rect), self.size);
+        c.parent = Mutex::new(Some(self.clone()));
+        c.path = Some((path, m, even_odd));
+        (c.soft, c.steps) = (soft, steps);
+        Arc::new(c)
+    }
+
+    /// The same in a layer that covers `r` of this one's.
+    pub fn crop(self: &Arc<Clip>, r: IRect) -> Arc<Clip> {
+        let from = self.work_out();
+        let (w, h, lw) = (r.w as usize, r.h as usize, self.size.0 as usize);
+        let v = r.intersect(&IRect { x: 0, y: 0, w: self.size.0 as i32, h: self.size.1 as i32 });
+        let (mut cov, mut samples) = (vec![0; w * h], vec![0; w * h]);
+        for y in v.y..v.y + v.h {
+            let a = y as usize * lw + v.x as usize;
+            let b = (y - r.y) as usize * w + (v.x - r.x) as usize;
+            cov[b..b + v.w as usize].copy_from_slice(&from.mask.data()[a..a + v.w as usize]);
+            samples[b..b + v.w as usize].copy_from_slice(&from.samples[a..a + v.w as usize]);
+        }
+        let c = Self::new(IRect { x: 0, y: 0, ..r }, (r.w as u32, r.h as u32));
+        let _ = c.whole.set(Whole { mask: mask(cov, c.size), samples });
+        Arc::new(c)
+    }
+
+    /// Something may draw with this clip again after others cut it.
+    pub fn keep(&self) {
+        self.fork.store(true, Ordering::Relaxed);
+    }
+
+    fn shape(&self) -> &(Option<Shape>, Vec<Line>) {
+        self.shape.get_or_init(|| {
+            let mut lines = Vec::new();
+            let (p, m, eo) = self.path.as_ref().unwrap();
+            (Shape::new(p, m, self.rect, *eo, &mut lines), lines)
+        })
+    }
+
+    /// Coverage of the whole layer.
+    pub fn mask(self: &Arc<Clip>) -> Arc<Mask> {
+        self.work_out().mask.clone()
+    }
+
+    fn work_out(self: &Arc<Clip>) -> &Whole {
+        if let Some(w) = self.whole.get() {
+            return w;
+        }
+        let mut out = Sheet::new(self.size);
+        out.bands(BAND).for_each(|(b, part)| {
+            WALK.with_borrow_mut(|w| {
+                w.begin(b * BAND, self.size.0 as usize, part.1.len() / self.size.0 as usize);
+                w.go(self);
+                w.write(part);
+            })
+        });
+        self.finish(out);
+        self.whole.get().unwrap()
+    }
+
+    /// Keep the whole, and let go of how it came to be.
+    pub fn finish(&self, s: Sheet) {
+        let _ = self.whole.set(Whole { mask: mask(s.cov, self.size), samples: s.samples });
+        let before = self.parent.lock().unwrap().take();
+        drop(before);
+    }
+
+    pub fn is_whole(&self) -> bool {
+        self.whole.get().is_some()
+    }
+}
+
+fn mask(cov: Vec<u8>, size: (u32, u32)) -> Arc<Mask> {
+    Arc::new(Mask::from_vec(cov, tiny_skia::IntSize::from_wh(size.0, size.1).unwrap()).unwrap())
+}
+
+const BAND: usize = 32;
+
+/// Room for a whole layer.
+pub struct Sheet {
+    w: usize,
+    cov: Vec<u8>,
+    samples: Vec<u16>,
+}
+
+type Part<'a> = (&'a mut [u8], &'a mut [u16]);
+
+impl Sheet {
+    pub fn new(size: (u32, u32)) -> Sheet {
+        let n = size.0 as usize * size.1 as usize;
+        Sheet { w: size.0 as usize, cov: vec![0; n], samples: vec![0; n] }
+    }
+    pub fn bands(&mut self, rows: usize) -> impl IndexedParallelIterator<Item = (usize, Part<'_>)> {
+        let n = self.w * rows;
+        self.cov.par_chunks_mut(n).zip(self.samples.par_chunks_mut(n)).enumerate()
+    }
+}
+
+/// How much of the pixels of a band is inside.
+#[derive(Default)]
+struct State {
+    cov: Vec<u8>,
+    samples: Vec<u16>,
+    /// Of each row, the pixels that may be inside: others were not written.
+    reach: Vec<(u32, u32)>,
+    /// And some that are, completely.
+    core: Vec<(u32, u32)>,
+}
+
+/// Goes from clip to clip within a band of rows.
+#[derive(Default)]
+pub struct Walk {
+    top: usize,
+    w: usize,
+    rows: usize,
+    /// Where it is, under it clips to come back to.
+    stack: Vec<(*const Clip, State)>,
+    spare: Vec<State>,
+    scratch: Scratch,
+    new: Vec<u8>,
+    new_samples: Vec<u16>,
+    edges: Vec<(u32, u32, u32)>,
+    pub fine: Fine,
+}
+
+thread_local! {
+    pub static WALK: RefCell<Walk> = RefCell::default();
+}
+
+impl Walk {
+    pub fn begin(&mut self, top: usize, w: usize, rows: usize) {
+        (self.top, self.w, self.rows) = (top, w, rows);
+        self.spare.extend(self.stack.drain(..).map(|s| s.1));
+        let n = w * rows;
+        self.fine.begin(n);
+        if self.new.len() < n {
+            self.new.resize(n, 0);
+            self.new_samples.resize(n, 0);
+        }
+    }
+
+    fn state(&mut self) -> State {
+        let n = self.w * self.rows;
+        let mut s = self.spare.pop().unwrap_or_default();
+        if s.cov.len() < n {
+            s.cov.resize(n, 0);
+            s.samples.resize(n, 0);
+        }
+        for v in [&mut s.reach, &mut s.core] {
+            v.clear();
+            v.resize(self.rows, (0, 0));
+        }
+        s
+    }
+
+    /// Rows of the band within `r`.
+    fn within(&self, r: &IRect) -> std::ops::Range<usize> {
+        let (a, b) = ((r.y.max(0) as usize).max(self.top), ((r.y + r.h).max(0) as usize).min(self.top + self.rows));
+        if r.w <= 0 || a >= b {
+            return 0..0;
+        }
+        a - self.top..b - self.top
+    }
+
+    /// Get to clip `to`.
+    pub fn go(&mut self, to: &Arc<Clip>) {
+        let here = |s: &Self, c: &Arc<Clip>| s.stack.iter().rposition(|x| x.0 == Arc::as_ptr(c));
+        if self.stack.last().is_some_and(|x| x.0 == Arc::as_ptr(to)) {
+            return;
+        }
+        // Back to something known, then forward.
+        let mut way: Vec<Arc<Clip>> = Vec::new();
+        let mut c = to.clone();
+        let known = loop {
+            if let Some(i) = here(self, &c) {
+                break Some(i);
+            }
+            let Some(p) = c.parent.lock().unwrap().clone().filter(|_| c.whole.get().is_none()) else { break None };
+            way.push(std::mem::replace(&mut c, p));
+        };
+        match known {
+            Some(i) => self.spare.extend(self.stack.drain(i + 1..).map(|s| s.1)),
+            None => {
+                self.spare.extend(self.stack.drain(..).map(|s| s.1));
+                // Only as much of it as the next step leaves.
+                let r = way.last().map_or(c.rect, |n| n.rect);
+                let fork = way.is_empty();
+                let mut s = self.state();
+                for y in self.within(&r) {
+                    let (a, b) = (r.x.max(0) as usize, ((r.x + r.w) as usize).min(self.w));
+                    if a >= b {
+                        break;
+                    }
+                    let (i, at) = (y * self.w, (y + self.top) * self.w);
+                    match c.whole.get() {
+                        Some(w) => {
+                            s.cov[i + a..i + b].copy_from_slice(&w.mask.data()[at + a..at + b]);
+                            s.samples[i + a..i + b].copy_from_slice(&w.samples[at + a..at + b]);
+                            let (f, t) = full_run(&s.cov[i + a..i + b]);
+                            s.core[y] = ((a + f) as u32, (a + t) as u32);
+                        }
+                        None => {
+                            s.cov[i + a..i + b].fill(255);
+                            s.samples[i + a..i + b].fill(!0);
+                            s.core[y] = (a as u32, b as u32);
+                        }
+                    }
+                    s.reach[y] = (a as u32, b as u32);
+                }
+                // Cut down, it is not `c` any more.
+                self.stack.push((if fork { Arc::as_ptr(&c) } else { std::ptr::null() }, s));
+            }
+        }
+        for c in way.iter().rev() {
+            let (from, _) = self.stack.last().unwrap();
+            let from_kept = !from.is_null() && {
+                let p = c.parent.lock().unwrap();
+                p.as_ref().is_some_and(|p| p.fork.load(Ordering::Relaxed))
+            };
+            if from_kept {
+                // Come back to that: go on with a copy.
+                let mut s = self.state();
+                let old = &self.stack.last().unwrap().1;
+                for y in self.within(&c.rect) {
+                    let cut = |v: (u32, u32)| {
+                        let (a, b) = (v.0.max(c.rect.x.max(0) as u32), v.1.min((c.rect.x + c.rect.w).max(0) as u32));
+                        if a < b {
+                            (a, b)
+                        } else {
+                            (0, 0)
+                        }
+                    };
+                    (s.reach[y], s.core[y]) = (cut(old.reach[y]), cut(old.core[y]));
+                    let (a, b) = (y * self.w + s.reach[y].0 as usize, y * self.w + s.reach[y].1 as usize);
+                    s.cov[a..b].copy_from_slice(&old.cov[a..b]);
+                    s.samples[a..b].copy_from_slice(&old.samples[a..b]);
+                }
+                self.stack.push((std::ptr::null(), s));
+            }
+            self.cut(c);
+            self.stack.last_mut().unwrap().0 = Arc::as_ptr(c);
+        }
+    }
+
+    /// Take away what is outside of `c`.
+    fn cut(&mut self, c: &Clip) {
+        let (w, r) = (self.w, c.rect);
+        let s = &mut self.stack.last_mut().unwrap().1;
+        let (shape, lines) = c.shape();
+        let rows = {
+            let (a, b) = ((r.y.max(0) as usize).max(self.top), ((r.y + r.h).max(0) as usize).min(self.top + self.rows));
+            a.min(b)..b
+        };
+        let inside = s.reach.iter().enumerate().filter(|(_, r)| r.0 < r.1).map(|(y, _)| y);
+        let (first, last) = (inside.clone().next(), inside.last());
+        let (Some(shape), Some(first), Some(last)) = (shape, first, last) else {
+            s.reach.fill((0, 0));
+            s.core.fill((0, 0));
+            return;
+        };
+        // Rows in which there is anything to cut.
+        let rows = rows.start.max(self.top + first)..rows.end.min(self.top + last + 1);
+        if rows.is_empty() {
+            s.reach.fill((0, 0));
+            s.core.fill((0, 0));
+            return;
+        }
+        let local = rows.start - r.y as usize..rows.end - r.y as usize;
+        let (x0, y0) = (r.x as usize, r.y as usize);
+        self.edges.clear();
+        let (new, edges, soft) = (&mut self.new, &mut self.edges, c.soft);
+        // The row being cut: where it was looked at up to, and where it
+        // begins and has its longest full run.
+        let mut y = usize::MAX;
+        let (mut at, mut lo, mut full) = (0usize, usize::MAX, (0usize, 0usize));
+        let mut done = 0;
+        let top = self.top;
+        let end = |s: &mut State, y: usize, at: usize, lo: usize, full: (usize, usize)| {
+            let (r, c) = (&mut s.reach[y], &mut s.core[y]);
+            *r = if lo < at { (r.0.max(lo as u32), r.1.min(at as u32)) } else { (0, 0) };
+            *c = (c.0.max(full.0 as u32), c.1.min(full.1 as u32));
+            for v in [r, c] {
+                if v.0 >= v.1 {
+                    *v = (0, 0);
+                }
+            }
+        };
+        shape.draw(&mut self.scratch, lines, local.clone(), &mut |x, row, n, cov: Cov| {
+            let (x, row) = (x0 + x, y0 + row - top);
+            if row != y {
+                if y != usize::MAX {
+                    end(s, y, at, lo, full);
+                    done = y + 1;
+                }
+                for k in done..row {
+                    (s.reach[k], s.core[k]) = ((0, 0), (0, 0));
+                }
+                (y, at, lo, full) = (row, x, x, (0, 0));
+                done = row;
+            }
+            if x > at {
+                // A hole.
+                let (a, b) = (at.max(s.reach[y].0 as usize), x.min(s.reach[y].1 as usize));
+                if a < b {
+                    s.cov[y * w + a..y * w + b].fill(0);
+                    s.samples[y * w + a..y * w + b].fill(0);
+                }
+            }
+            at = x + n;
+            match cov {
+                Cov::Run(_, 255) => {
+                    if n > full.1 - full.0 {
+                        full = (x, x + n);
+                    }
+                    return;
+                }
+                Cov::Run(_, k) => new[y * w + x..y * w + x + n].fill(k),
+                Cov::Cells(c) => new[y * w + x..y * w + x + n].copy_from_slice(c),
+            }
+            let (a, b) = (x.max(s.reach[y].0 as usize), (x + n).min(s.reach[y].1 as usize));
+            if a < b {
+                edges.push((y as u32, a as u32, b as u32));
+            }
+        });
+        if y != usize::MAX {
+            end(s, y, at, lo, full);
+            done = y + 1;
+        }
+        for k in done..self.rows {
+            (s.reach[k], s.core[k]) = ((0, 0), (0, 0));
+        }
+        if edges.is_empty() {
+            return;
+        }
+        if !soft {
+            for &(y, a, b) in edges.iter() {
+                for i in y as usize * w + a as usize..y as usize * w + b as usize {
+                    if new[i] < 128 {
+                        (s.cov[i], s.samples[i]) = (0, 0);
+                    }
+                }
+            }
+            return;
+        }
+        let ns = &mut self.new_samples;
+        let (ya, yb) = (edges[0].0 as usize + top - y0, edges.last().unwrap().0 as usize + top - y0 + 1);
+        for &(y, a, b) in edges.iter() {
+            ns[y as usize * w + a as usize..y as usize * w + b as usize].fill(0);
+        }
+        shape.samples(&mut self.scratch, lines, ya..yb, &mut |x, row, m| {
+            let i = (y0 + row - top) * w + x0 + x;
+            match m {
+                Ok(m) => ns[i..i + m.len()].copy_from_slice(m),
+                Err((n, m)) => ns[i..i + n].fill(m),
+            }
+        });
+        for &(y, a, b) in edges.iter() {
+            let i = y as usize * w;
+            let (a, b) = (i + a as usize, i + b as usize);
+            meet(&mut s.cov[a..b], &mut s.samples[a..b], &new[a..b], &ns[a..b]);
+        }
+    }
+
+    /// The part of x..x + n inside in row `y` of the layer, in up to three
+    /// pieces: `f(from, to, coverage and samples)`, None if all is inside.
+    #[inline]
+    pub fn inside(&self, x: usize, y: usize, n: usize, mut f: impl FnMut(usize, usize, Option<(&[u8], &[u16])>)) {
+        let s = &self.stack.last().unwrap().1;
+        let y = y - self.top;
+        let (a, b) = (x.max(s.reach[y].0 as usize), (x + n).min(s.reach[y].1 as usize));
+        if a >= b {
+            return;
+        }
+        let i = y * self.w;
+        let part = |a: usize, b: usize| Some((&s.cov[i + a..i + b], &s.samples[i + a..i + b]));
+        let (ca, cb) = (a.max(s.core[y].0 as usize), b.min(s.core[y].1 as usize));
+        if ca >= cb {
+            return f(a, b, part(a, b));
+        }
+        if a < ca {
+            f(a, ca, part(a, ca));
+        }
+        f(ca, cb, None);
+        if cb < b {
+            f(cb, b, part(cb, b));
+        }
+    }
+
+    /// What there is, for the whole width.
+    pub fn write(&self, (cov, samples): Part<'_>) {
+        let s = &self.stack.last().unwrap().1;
+        for (y, r) in s.reach.iter().enumerate() {
+            let (a, b) = (y * self.w + r.0 as usize, y * self.w + r.1 as usize);
+            cov[a..b].copy_from_slice(&s.cov[a..b]);
+            samples[a..b].copy_from_slice(&s.samples[a..b]);
+        }
+    }
+}
+
+/// A long run of pixels that are all inside, if not the longest: in steps
+/// of 16.
+fn full_run(cov: &[u8]) -> (usize, usize) {
+    let (mut best, mut from) = ((0, 0), None);
+    let blocks = cov.as_chunks::<16>().0;
+    for (i, c) in blocks.iter().map(|c| *c == [255; 16]).chain([false]).enumerate() {
+        match (c, from) {
+            (true, None) => from = Some(i),
+            (false, Some(f)) => {
+                if i - f > best.1 - best.0 {
+                    best = (f, i);
+                }
+                from = None;
+            }
+            _ => {}
+        }
+    }
+    (best.0 * 16, best.1 * 16)
+}
+
+/// Both at once. Samples in common tell how much of the smaller area is also
+/// in the other.
+fn meet(cov: &mut [u8], samples: &mut [u16], with: &[u8], with_samples: &[u16]) {
+    for ((c, m), (&d, &n)) in cov.iter_mut().zip(samples).zip(with.iter().zip(with_samples)) {
+        let both = *m & n;
+        let (p, q, pq) = (m.count_ones(), n.count_ones(), both.count_ones());
+        let least = (*c).min(d) as u32;
+        let few = p.min(q);
+        // Slivers between the samples: most often the same one again.
+        let v = if few == 0 { least } else { (least * pq + few / 2) / few };
+        (*c, *m) = (if *c == 255 { d } else if d == 255 { *c } else { v as u8 }, both);
+    }
+}
+
+/// Pixels on the edge of a clip, in samples: what is painted there goes to
+/// those inside. Painting a pixel over and over through half of it then
+/// leaves the other half alone, and what meets at an edge leaves no seam.
+#[derive(Default)]
+pub struct Fine {
+    /// Where the samples of each pixel of the band are, plus one.
+    place: Vec<u32>,
+    /// Pixels that are in samples now, a bit for each.
+    live: Vec<u64>,
+    any: bool,
+    pixels: Vec<Pixel>,
+}
+
+#[repr(align(64))]
+struct Pixel {
+    c: [u32; 16],
+    at: u32,
+    /// Area and samples inside the clip last painted through.
+    cov: u8,
+    inside: u16,
+}
+
+impl Fine {
+    pub fn begin(&mut self, n: usize) {
+        for p in self.pixels.drain(..) {
+            self.place[p.at as usize] = 0;
+        }
+        if self.any {
+            self.live.fill(0);
+            self.any = false;
+        }
+        if self.place.len() < n {
+            self.place.resize(n, 0);
+            self.live.resize(n.div_ceil(64), 0);
+        }
+    }
+
+    fn each(&mut self, from: usize, n: usize, mut f: impl FnMut(&Pixel)) {
+        let end = from + n;
+        for w in from / 64..end.div_ceil(64) {
+            let mut m = self.live[w];
+            if m == 0 {
+                continue;
+            }
+            if w == from / 64 {
+                m &= !0 << (from % 64);
+            }
+            if w == end / 64 {
+                m &= !(!0 << (end % 64));
+            }
+            self.live[w] &= !m;
+            while m != 0 {
+                let i = w * 64 + m.trailing_zeros() as usize;
+                m &= m - 1;
+                f(&self.pixels[self.place[i] as usize - 1]);
+            }
+        }
+    }
+
+    /// Put pixels together again.
+    pub fn settle(&mut self, px: &mut [u8], from: usize, n: usize) {
+        if self.any {
+            let px = px.as_chunks_mut::<4>().0;
+            self.each(from, n, |p| px[p.at as usize] = p.resolve().to_le_bytes());
+        }
+    }
+
+    /// Paint over them.
+    fn forget(&mut self, from: usize, n: usize) {
+        self.each(from, n, |_| {});
+    }
+
+    /// Paint pixels `from..` of the band.
+    #[inline]
+    pub fn paint(&mut self, b: &SolidBlend, px: &mut [u8], from: usize, n: usize, cov: Cov, mask: Option<&[u8]>) {
+        if self.any {
+            if b.opaque() && mask.is_none() && matches!(cov, Cov::Run(_, 255)) {
+                self.forget(from, n);
+            } else {
+                self.settle(px, from, n);
+            }
+        }
+        b.blend(&mut px[from * 4..(from + n) * 4], cov, mask);
+    }
+
+    /// The same through the edge of a clip.
+    pub fn paint_edge(&mut self, b: &SolidBlend, px: &mut [u8], from: usize, n: usize, cov: Cov, (clip, inside): (&[u8], &[u16])) {
+        self.any = true;
+        let px = px.as_chunks_mut::<4>().0;
+        for i in 0..n {
+            let k = match cov {
+                Cov::Run(_, k) => k,
+                Cov::Cells(c) => c[i],
+            };
+            let (c, m, at) = (clip[i], inside[i], from + i);
+            if c == 0 || k == 0 {
+                continue;
+            }
+            let bit = 1u64 << (at % 64);
+            let live = self.live[at / 64] & bit != 0;
+            if c == 255 && k == 255 && b.opaque() {
+                self.live[at / 64] &= !bit;
+                px[at] = b.color().to_le_bytes();
+                continue;
+            }
+            if self.place[at] == 0 {
+                self.pixels.push(Pixel { c: [0; 16], at: at as u32, cov: 0, inside: 0 });
+                self.place[at] = self.pixels.len() as u32;
+            }
+            let p = &mut self.pixels[self.place[at] as usize - 1];
+            if !live {
+                p.c = [u32::from_le_bytes(px[at]); 16];
+                self.live[at / 64] |= bit;
+            }
+            if c == 255 {
+                p.paint(b, k, !0);
+            } else {
+                // An edge between the samples has one on its small side.
+                let m = match m {
+                    0 => 1,
+                    0xffff => !1,
+                    m => m,
+                };
+                p.paint(b, k, m);
+                (p.cov, p.inside) = (c, m);
+            }
+        }
+    }
+}
+
+impl Pixel {
+    #[inline(always)]
+    fn paint(&mut self, b: &SolidBlend, k: u8, m: u16) {
+        let s = scale(b.color(), k as u32);
+        let keep = 255 - (s >> 24);
+        for i in 0..16 {
+            let new = if keep == 0 { s } else { s + scale(self.c[i], keep) };
+            self.c[i] = if m >> i & 1 != 0 { new } else { self.c[i] };
+        }
+    }
+
+    /// Both sides of the last edge count by their area, not by how many
+    /// samples they happen to have.
+    fn resolve(&self) -> u32 {
+        let (m, n) = (self.inside, self.inside.count_ones());
+        let (a, b) = if n == 0 || n == 16 { (1.0 / 16.0, 1.0 / 16.0) } else { (self.cov as f32 / 255.0 / n as f32, (255 - self.cov) as f32 / 255.0 / (16 - n) as f32) };
+        let mut sum = [0f32; 4];
+        for (i, c) in self.c.iter().enumerate() {
+            let w = if m >> i & 1 != 0 { a } else { b };
+            for (s, c) in sum.iter_mut().zip(c.to_le_bytes()) {
+                *s += c as f32 * w;
+            }
+        }
+        u32::from_le_bytes(sum.map(|v| (v + 0.5) as u8))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn poly(p: &[(f64, f64)]) -> UPath {
+        let mut u = UPath::default();
+        u.move_to(p[0].0, p[0].1);
+        p[1..].iter().for_each(|p| u.line_to(p.0, p.1));
+        u.close();
+        u
+    }
+    const ALL: IRect = IRect { x: 0, y: 0, w: 90, h: 70 };
+    fn root() -> Arc<Clip> {
+        Clip::rect(ALL, (90, 70))
+    }
+    fn cut(c: &Arc<Clip>, p: &UPath) -> Arc<Clip> {
+        let r = IRect::from_rect(&p.device_bounds(&Matrix::IDENTITY)).intersect(&ALL);
+        c.cut(p.clone(), Matrix::IDENTITY, false, true, r)
+    }
+
+    #[test]
+    fn the_same_again_changes_nothing() {
+        let p = poly(&[(10.3, 5.2), (80.7, 20.4), (40.1, 66.6)]);
+        let one = cut(&root(), &p);
+        let mut c = one.clone();
+        for _ in 0..50 {
+            c = cut(&c, &p);
+        }
+        assert!(one.mask().data() == c.mask().data());
+        assert!(one.mask().data().iter().any(|&v| v > 0 && v < 255));
+    }
+
+    #[test]
+    fn halves_leave_nothing_between_them() {
+        let a = poly(&[(0.0, 0.0), (33.4, 0.0), (51.8, 70.0), (0.0, 70.0)]);
+        let b = poly(&[(33.4, 0.0), (90.0, 0.0), (90.0, 70.0), (51.8, 70.0)]);
+        let m = cut(&cut(&root(), &a), &b).mask();
+        assert!(m.data().iter().all(|&v| v < 24), "{:?}", m.data().iter().max());
+    }
+
+    /// Going from clip to clip in any order is like working out each.
+    #[test]
+    fn any_order() {
+        let mut seed = 9u64;
+        let mut rnd = |a: f64, b: f64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            a + (b - a) * (seed >> 33) as f64 / (1u64 << 31) as f64
+        };
+        for _ in 0..30 {
+            let mut all = vec![root()];
+            for _ in 0..25 {
+                let from = all[rnd(0.0, all.len() as f64) as usize].clone();
+                from.keep();
+                let (x, y) = (rnd(20.0, 70.0), rnd(20.0, 50.0));
+                let p: Vec<_> = (0..3 + rnd(0.0, 4.0) as usize).map(|_| (x + rnd(-60.0, 60.0), y + rnd(-60.0, 60.0))).collect();
+                all.push(cut(&from, &poly(&p)));
+            }
+            let mut w = Walk::default();
+            w.begin(16, 90, 32);
+            let mut got = Vec::new();
+            for _ in 0..60 {
+                let i = rnd(0.0, all.len() as f64) as usize;
+                w.go(&all[i]);
+                let (mut c, mut s) = (vec![0; 90 * 32], vec![0; 90 * 32]);
+                w.write((&mut c, &mut s));
+                // As seen by what is drawn.
+                let mut seen = vec![0; 90 * 32];
+                for y in 0..32 {
+                    w.inside(3, 16 + y, 80, |a, b, m| match m {
+                        Some((m, _)) => seen[y * 90 + a..y * 90 + b].copy_from_slice(m),
+                        None => seen[y * 90 + a..y * 90 + b].fill(255),
+                    });
+                    assert!(seen[y * 90 + 3..y * 90 + 83] == c[y * 90 + 3..y * 90 + 83]);
+                }
+                got.push((i, c));
+            }
+            for (i, c) in got {
+                assert!(all[i].mask().data()[16 * 90..48 * 90] == c[..], "clip {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_chains() {
+        let p = poly(&[(10.3, 5.2), (80.7, 20.4), (40.1, 66.6)]);
+        let mut c = root();
+        for _ in 0..200_000 {
+            c = cut(&c, &p);
+        }
+        drop(c);
+    }
+
+    /// Painting through an edge again and again is like painting once, and
+    /// two clips that meet leave nothing of what was there.
+    #[test]
+    fn edges_do_not_wear_off() {
+        use super::super::surface::{Surface, Through};
+        let half = |b: bool| if b { poly(&[(0.0, 0.0), (33.4, 0.0), (51.8, 70.0), (0.0, 70.0)]) } else { poly(&[(33.4, 0.0), (90.0, 0.0), (90.0, 70.0), (51.8, 70.0)]) };
+        let page = poly(&[(0.0, 0.0), (90.0, 0.0), (90.0, 70.0), (0.0, 70.0)]);
+        let draw = |halves: &[bool]| {
+            let mut s = Surface::new(tiny_skia::Pixmap::new(90, 70).unwrap());
+            for &b in halves {
+                let c = cut(&root(), &half(b));
+                s.fill(&page, &Matrix::IDENTITY, ALL, false, SolidBlend::new([1.0, 0.0, 0.0], 1.0), Some(Through::Clip(c)));
+            }
+            s.into_pixmap().data().to_vec()
+        };
+        let alpha = |d: &[u8]| d.iter().skip(3).step_by(4).copied().collect::<Vec<u8>>();
+        let one = alpha(&draw(&[true]));
+        assert!(one == alpha(&draw(&[true; 30])));
+        assert!(one == *cut(&root(), &half(true)).mask().data());
+        assert!(alpha(&draw(&[true, false])).iter().all(|&a| a == 255));
+    }
+}
