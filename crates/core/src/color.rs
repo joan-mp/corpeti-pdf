@@ -1,5 +1,6 @@
 //! Color spaces, reduced to what the rasterizer needs: conversion to sRGB.
 
+use crate::simd::F16;
 use crate::document::Document;
 use crate::function::Function;
 use crate::icc::{self, Icc};
@@ -276,7 +277,63 @@ pub fn mix_inks(c: f32, m: f32, y: f32, k: f32) -> [f32; 3] {
     o
 }
 
+/// The same for sixteen colors: one ink after the other.
+#[inline(always)]
+pub fn mix_inks_16(c: F16, m: F16, y: F16, k: F16) -> [F16; 3] {
+    std::array::from_fn(|ch| {
+        let ink = |i: usize| F16::splat(INKS[i][ch]);
+        let part = |t: F16, a: F16, b: F16| t.mul_add(b - a, a);
+        let by: [F16; 8] = std::array::from_fn(|i| k.mul_add(F16::splat(INKS[i * 2 + 1][ch] - INKS[i * 2][ch]), ink(i * 2)));
+        let by: [F16; 4] = std::array::from_fn(|i| part(y, by[i * 2], by[i * 2 + 1]));
+        part(c, part(m, by[0], by[1]), part(m, by[2], by[3]))
+    })
+}
+
+/// A row of 8-bit CMYK pixels, with all bits first xored with `flip`.
+pub fn cmyk_row(src: &[[u8; 4]], flip: u8, out: &mut [[u8; 4]]) {
+    let flip = u32::from_ne_bytes([flip; 4]);
+    for (s, o) in src.chunks(16).zip(out.chunks_mut(16)) {
+        let mut v = [0u32; 16];
+        v.iter_mut().zip(s).for_each(|(v, s)| *v = u32::from_le_bytes(*s) ^ flip);
+        let ink = |shift: u32| {
+            let mut t = [0f32; 16];
+            for i in 0..16 {
+                t[i] = (v[i] >> shift & 255) as i32 as f32;
+            }
+            F16::load(&t) * F16::splat(1.0 / 255.0)
+        };
+        let rgb = mix_inks_16(ink(0), ink(8), ink(16), ink(24)).map(|v| v.mul_add(F16::splat(255.0), F16::splat(0.5)).to_array());
+        let mut t = [0u32; 16];
+        for i in 0..16 {
+            // SAFETY: mixes of 0..=1 times 255 and a half are far from the
+            // ends of an i32.
+            let to = |v: f32| unsafe { v.to_int_unchecked::<i32>() as u32 };
+            t[i] = to(rgb[0][i]) | to(rgb[1][i]) << 8 | to(rgb[2][i]) << 16 | 0xff000000;
+        }
+        o.iter_mut().zip(t).for_each(|(o, t)| *o = t.to_le_bytes());
+    }
+}
+
 pub fn cmyk_to_rgb(c: f64, m: f64, y: f64, k: f64) -> [f64; 3] {
     let f = |v: f64| v.clamp(0.0, 1.0) as f32;
     mix_inks(f(c), f(m), f(y), f(k)).map(|v| v.min(1.0) as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_of_cmyk_are_like_single_colors() {
+        let src: Vec<[u8; 4]> = (0..5000u32).map(|i| (i.wrapping_mul(2654435761) ^ i << 7).to_le_bytes()).collect();
+        for flip in [0, 255] {
+            let mut out = vec![[0; 4]; src.len()];
+            cmyk_row(&src, flip, &mut out);
+            for (s, o) in src.iter().zip(&out) {
+                let v = s.map(|v| (v ^ flip) as f64 / 255.0);
+                let w = cmyk_to_rgb(v[0], v[1], v[2], v[3]);
+                assert!((0..3).all(|c| (w[c] * 255.0 - o[c] as f64).abs() < 0.51) && o[3] == 255, "{s:?} {o:?} {w:?}");
+            }
+        }
+    }
 }
