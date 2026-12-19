@@ -17,10 +17,9 @@ The user's goal is "the most optimized PDF reader in the world".
   AVX-512, 10C/20T, 61 GB, Fedora), then x86-64 and ARM on Linux, macOS,
   Windows and especially **Android**.
 
-**Honesty point still owed to the user:** "0 load time" is impossible in the
-strict sense.
+Load time has hard limits.
 
-- Open is O(1) only when the xref is intact.
+- Even intact compressed xref streams require work proportional to their decoded size.
 - A broken or missing xref needs a repair scan. That scan is now about
   0.02 s for 2 GB because stream bodies are skipped, but it is still O(file).
 - Long incremental-update chains need O(#revisions).
@@ -76,7 +75,7 @@ The workspace `Cargo.toml` has two crates. `.cargo/config.toml` sets
 | `render/interp.rs` | content interpreter, listed below |
 | `render/canvas.rs` | layer stack over tiny-skia `Pixmap`s, listed below |
 | `render/raster.rs` | exact signed-area accumulation rasterizer: parallel 16-row bands, Area and Density modes, thin-stroke deposit; `is_single_convex` |
-| `render/path.rs` | `UPath` (user-space path; `Seg` is 56 bytes) |
+| `render/path.rs` | `UPath` stores verbs and f64 points separately. Use `segments()` and `len()` in place of the old `.segs` field. |
 
 What `render/interp.rs` handles:
 
@@ -94,7 +93,7 @@ What `render/canvas.rs` handles:
 - soft masks (`MaskBuild` / `pop_mask`);
 - `blend_solid_coverage`, which has a fast path for opaque runs;
 - `fill_coverage`;
-- knockout (`ko_begin` / `ko_end`, uncommitted, see §5).
+- knockout (`ko_begin` / `ko_end`, see §5).
 
 ### CLI `crates/corpeti/src/main.rs`
 
@@ -121,14 +120,30 @@ What `render/canvas.rs` handles:
 | `CORPETI_OPPROF=1` | per-operator profile |
 | `CORPETI_NO_GLYPHCACHE` | disable the glyph cache |
 | `CORPETI_NO_PINFLATE` | disable parallel stream inflate |
-| `CORPETI_INFLATE_CHUNK=<bytes>` | image parallel chunk size (default 2 MB) |
+| `CORPETI_INFLATE_CHUNK=<bytes>` | parallel image chunk size (default 512 KiB) |
 
 ## 3. Benchmarks and how to run them
 
-Build with `cargo build --release`. Tests: `cargo test --release` (13 tests,
-inflate among them).
+Build with `cargo build --release`. Run `cargo test --release` for regression coverage.
 
 ### a) pdf-arena (external)
+
+See [the December comparison](bench/ARENA.md) for all 12 individual
+sessions against the 14 measured Arena readers. Use the same hardware and
+files for measuring changes between builds. The new `bench/ab.py` alternates
+two binaries, reports median wall time, CPU, peak RSS and per-page times,
+and fails on page count or pixel differences.
+
+```sh
+cargo build --release
+baseline=$(mktemp)
+cp target/release/corpeti "$baseline"
+chmod +x "$baseline"
+# Make changes, then rebuild.
+cargo build --release
+python3 bench/ab.py "$baseline" target/release/corpeti \
+  ~/projects/corpeti-bench/arena-out/singularidad_infinito.pdf 1 500000 999999
+```
 
 - Clone: `~/projects/corpeti-bench/pdf-arena`.
 - Generated PDFs: `~/projects/corpeti-bench/arena-out/singularidad_*.pdf`.
@@ -138,7 +153,7 @@ inflate among them).
   python3 bench/arena_diff.py <outdir> ~/projects/corpeti-bench/pdf-arena/out/medidas
   ```
 
-Numbers on battery, 2026-12-18:
+Historical battery measurements before the compact path and page index changes, 2026-12-18
 
 | Case | Time | RSS |
 |---|---|---|
@@ -165,8 +180,8 @@ Reference diffs (mean, lower is better) must not regress:
 ### b) Real-document regression vs poppler
 
 Run `python3 bench/compare.py <outdir> $(cat bench/sys_set.txt)`. It covers
-24 pages of system documentation PDFs. Average the first column. The current
-mean is **3.34**; keep it at or below that.
+24 pages of system documentation PDFs. Average the first column. The historical target is **3.34**. The unchanged 537d94c build measured
+**3.547** on this system. Check the actual baseline alongside that target.
 
 ### c) Own synthetic stress suite (the user's idea)
 
@@ -205,7 +220,7 @@ Full-scale results before the repair and xref fixes:
 | missing | 0.19 s | error | 29 s | now 0.02 s, 15 MB |
 | revisions | 0.27 s, 390 MB | 2.7 s | 11.7 s | now 0.20 s, 76 MB |
 
-### d) Ground-truth validators (new, uncommitted)
+### d) Ground-truth validators
 
 Engines disagree among themselves, so judge against truth instead.
 
@@ -221,7 +236,7 @@ Engines disagree among themselves, so judge against truth instead.
   isolated and non-isolated groups, knockout, and luminosity soft masks with
   BC.
   - gs passes everything (max error 2.5).
-  - Before the uncommitted work, corpeti failed Hue/Color pair 2 (error 10.5)
+  - Before the blend fixes, corpeti failed Hue/Color pair 2 (error 10.5)
     and knockout overlap (51).
 
 ## 4. Commit history
@@ -237,42 +252,24 @@ Engines disagree among themselves, so judge against truth instead.
 | `39f51dc` | fast repair (skips stream bodies by verified `/Length`, releases memory); long xref chains (no 10k cap; decoded while walking; release behind; `Xref::compact`); small-stream own inflate |
 | `fdee3a7` | render cancel reaches parallel image decode (~35 ms stop instead of 3.3 s) |
 
-## 5. Latest work: verify and finish
+## 5. Latest work
 
-1. **Knockout groups** (`canvas.rs`, `interp.rs`). Builds, but **not yet
-   validated**. What it does:
-   - `Layer.knockout`, `set_knockout`, `ko_begin(region)` / `ko_end(save, opacity)`.
-   - Every public draw (`blend_solid_coverage`, `fill_coverage`,
-     `fill_path`, `stroke_path`, `draw_buffer`, `pop_group`) saves the
-     pixels under the element, clears them to transparent, draws, then lerps
-     old toward new by shape, where shape = alpha / constant opacity.
-   - `draw_form` now pushes a layer for `/K true` groups.
-   - `render_impostor` sets knockout on its own canvas (`group_knockout()` helper).
-
-   Status: **validated**. `validate_blend.py` knockout overlap went from
-   51 to 0.8, and all knockout and isolation checks pass. It was committed
-   **without** re-running the arena diffs and `sys_set`. Do that first.
-
-   Known approximations:
-   - Non-isolated knockout uses a transparent backdrop. This is correct for
-     Normal blends inside.
-   - Soft-mask alpha is treated as shape.
-2. **Hue/Color blend bug.** The root cause is in tiny-skia 0.11.4
-   `src/pipeline/highp.rs` `clip_color`: it tests `mx >= 0` where Skia and
-   the spec use `mn < 0` (`if mn < 0 { l + (c-l)*l/(l-mn) }`).
-
-   Planned fix: vendor tiny-skia into `third_party/tiny-skia` (BSD-3, keep
-   its LICENSE), fix that line, and add
-   `[patch.crates-io] tiny-skia = { path = "third_party/tiny-skia" }`. Then
-   re-run `validate_blend.py` and expect Hue/Color pair 2 to drop from 10.5
-   to under 3.
-3. **`bench/gen/synth.py`:** the JBIG2 end-of-page segment (type 49) was
-   removed. PDF 32000 §7.4.7 forbids it in embedded streams. Regenerate the
-   images case if needed: `python3 bench/gen/synth.py --only images ...`
-   (check the script's argparse for exact flags).
-4. Validators and `.gitignore` (`__pycache__`) are committed. Remaining
-   corpeti failures in `validate_blend.py`: only Hue/Color pair 2
-   (10.5 / 6.5), which is item 2.
+- Knockout groups and the vendored tiny-skia 0.12.0 Hue/Color fix are
+  committed. `validate_blend.py` now passes all checks with maximum channel
+  error 2.5. Non-isolated knockout still assumes a transparent backdrop, and
+  soft mask alpha is treated as shape.
+- Large plain Flate xrefs use the parallel decoder with size validation.
+  The block finder checks 48 candidate positions per word and filters
+  invalid Huffman alphabets. Scratch buffers are scoped to one decode.
+- Deep page trees retain compact branch records and pending siblings.
+  Compressed objects without possible /Kids keys can skip parsing.
+  Ordinary trees still resolve lazily.
+- Opaque 8-bit RGB downsampling uses exact source spans. Image chunks default
+  to 512 KiB and page-content chunks to 256 KiB. Only one content stream
+  decoder is active per page at once.
+- The renderer rejects cancelled output. Large paths store one byte per
+  command plus 16 bytes per point, including cubic control points.
+  Both path traversal and batched operator consumption use borrowed views.
 
 ## 6. Known failure points (by priority)
 
@@ -282,14 +279,9 @@ Engines disagree among themselves, so judge against truth instead.
 
    Fix: use `raster.rs` area coverage as the triangle mask, with Gouraud
    colour. This also likely affects arena malla.
-2. **Memory vs the "little to no RAM" baseline:**
-   - infinito 825 MB (an open-and-navigate case, so the worst one);
-   - abismo 658 MB;
-   - gigapixel 627 MB;
-   - fonts 594 MB (poppler 279 MB).
-
-   Trace infinito first: flat page index? object cache? objstm cache?
-   Reader-mode parallel inflate holds about 4 × 1 MB chunks plus windows.
+2. **Memory use** remains an issue on large images, dense paths and
+   the 30k-font stress case. Use the latest measurements in
+   [the Arena comparison](bench/ARENA.md) for the first two.
 3. **The aes case is raster-bound, not crypto-bound.** About 99% of the time
    goes to `f` with 60k large triangles. That points to big-fill overdraw:
    the accumulation resolve loop is unvectorized, and tiny-skia is 2.3×
@@ -298,8 +290,8 @@ Engines disagree among themselves, so judge against truth instead.
    or shrink its geometry in synth.
 4. **Non-isolated groups** with alpha or blend are rendered as isolated
    layers, which is an approximation.
-5. **Compact path memory:** `UPath` `Seg` is 56 bytes, which hurts on huge
-   paths.
+5. **Dashed strokes.** Guiones spends almost its entire render time in
+   the stroke operator. Compare accuracy with the numerical reference.
 6. **Revisions open is 0.20 s for 100k updates,** O(N) by nature of the
    `/Prev` chain. A possible improvement is a persistent sidecar index
    cache, or lazily walking older sections only on lookup misses.
@@ -308,7 +300,7 @@ Engines disagree among themselves, so judge against truth instead.
 
 ## 7. Pending roadmap
 
-- Finish §5, then re-run the full synth suite and update the table.
+- Re-run the full three-engine synthetic suite and update the table.
 - Mesh AA (§6.1); memory work (§6.2); overdraw and large-fill speed
   (vectorize the resolve loop, AVX-512).
 - Faster deflate block finder (parallel inflate is about 1.7–2.8 GB/s now;

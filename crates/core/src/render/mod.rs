@@ -198,13 +198,51 @@ impl Renderer {
     }
 
     /// Render with an explicit user->device matrix into a `w` x `h` canvas.
+    /// Cancelled renders return None, never a partial page.
     pub fn render_with(&self, page: &Page, m: Matrix, w: u32, h: u32, cancel: &Cancel) -> Option<RenderedPage> {
+        if cancel.is_set() {
+            return None;
+        }
         let mut canvas = canvas::Canvas::new(w, h, Some([255, 255, 255, 255]))?;
         {
             let check = || cancel.is_set();
             let mut it = interp::Interp::new(&self.doc, &self.cache, &mut canvas, m, &check);
             it.run_page(page);
         }
+        if cancel.is_set() {
+            return None;
+        }
         Some(RenderedPage { width: w, height: h, pixmap: canvas.into_pixmap() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_pages_are_not_delivered_and_content_streams_stay_separate() {
+        let doc = Document::from_bytes(b"%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj
+3 0 obj << /Type /Page /MediaBox [0 0 4 4] /Contents [4 0 R 5 0 R 6 0 R] >> endobj
+4 0 obj << /Length 10 >> stream
+1 0 0 rg 0
+endstream
+endobj
+5 0 obj << /Length 0 >> stream
+endstream
+endobj
+6 0 obj << /Length 10 >> stream
+0 4 4 re f
+endstream
+endobj".to_vec()).unwrap();
+        let page = doc.pages.page(&doc, 0).unwrap();
+        let renderer = Renderer::new(doc);
+        let cancel = Cancel::default();
+        cancel.set();
+        assert!(renderer.render(&page, 4, 4, &cancel).is_none());
+        let img = renderer.render(&page, 4, 4, &Cancel::default()).unwrap();
+        assert!(img.pixmap.data().chunks_exact(4).all(|p| p == [255, 0, 0, 255]));
     }
 }

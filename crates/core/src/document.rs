@@ -514,7 +514,7 @@ impl Document {
                         StreamData::Owned(v) => SharedBytes::Owned(v.clone()),
                     },
                 };
-                let r: Box<dyn Read + Send + 'a> = Box::new(crate::inflate::ParallelInflate::new(shared, 1 << 20));
+                let r: Box<dyn Read + Send + 'a> = Box::new(crate::inflate::ParallelInflate::new(shared, 256 << 10));
                 let r = filters::with_predictor(r, &first.params);
                 return apply_chain(r, &chain[1..]);
             }
@@ -680,7 +680,6 @@ fn xref_stream_head(data: &[u8], off: usize) -> Option<(Dict, usize, usize)> {
 fn xref_stream_section(data: &[u8], d: &Dict, s: usize, len: usize) -> Option<Section> {
     // Xref streams are never encrypted and use no indirect filter params in practice.
     let chain = filters::filter_chain(d, &|o| o.clone());
-    let dec = filters::decode_bytes(&data[s..s + len], &chain);
     let w: Vec<usize> = d.get("W")?.as_array()?.iter().map(|o| o.as_i64().unwrap_or(0).clamp(0, 8) as usize).collect();
     if w.len() < 3 {
         return None;
@@ -700,10 +699,44 @@ fn xref_stream_section(data: &[u8], d: &Dict, s: usize, len: usize) -> Option<Se
         }
         let (first, count) = (pair[0].max(0) as u32, pair[1].max(0) as u32);
         subs.push(StreamSub { first, count, data_off: doff });
-        doff += count as usize * esize;
+        doff = doff.checked_add((count as usize).checked_mul(esize)?)?;
     }
     subs.sort_by_key(|s| s.first);
-    Some(Section::Stream { w, subs, data: Arc::from(dec) })
+    let raw = &data[s..s + len];
+    let data = decode_xref(raw, &chain, doff);
+    Some(Section::Stream { w, subs, data })
+}
+
+/// Large xref streams are on the critical path to the first page. Decode
+/// independent blocks into the final table, using the existing sequential
+/// filters for predictors, small streams and unexpected output sizes.
+fn decode_xref(raw: &[u8], chain: &[FilterSpec], expected: usize) -> Arc<[u8]> {
+    if raw.len() >= 4 << 20
+        && matches!(chain, [FilterSpec { filter: filters::Filter::Flate, params: None }])
+        && expected <= raw.len().saturating_mul(8)
+        && std::env::var_os("CORPETI_NO_PINFLATE").is_none()
+    {
+        // Do not trust /Size or /Index to allocate beyond a reasonable
+        // multiple of the compressed data. Workers can finish out of order.
+        let mut table = Arc::<[u8]>::from_iter(std::iter::repeat_n(0, expected));
+        let dst = Mutex::new(Arc::get_mut(&mut table).unwrap());
+        let written = crate::inflate::inflate_parallel_each(
+            raw,
+            256 << 10,
+            &|offset, bytes| {
+                let start = offset as usize;
+                if let Some(part) = dst.lock().get_mut(start..start.saturating_add(bytes.len())) {
+                    part.copy_from_slice(bytes);
+                }
+            },
+            &|_| {},
+            &|| false,
+        );
+        if written == expected as u64 {
+            return table;
+        }
+    }
+    Arc::from(filters::decode_bytes(raw, chain))
 }
 
 /// Rebuild the xref by scanning the whole file for `N G obj`.
@@ -891,4 +924,30 @@ pub fn repair_with(data: &[u8], release: &dyn Fn(&[u8])) -> (Xref, Dict) {
         }
     }
     (x, trailer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn large_xref_decode_matches_sequential_even_with_bad_size() {
+        let mut state = 23u32;
+        let mut data = Vec::new();
+        for _ in 0..1_200_000 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            data.push(1);
+            data.extend_from_slice(&state.to_be_bytes());
+            data.extend_from_slice(&[0, 0]);
+        }
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&data).unwrap();
+        let compressed = enc.finish().unwrap();
+        assert!(compressed.len() >= 4 << 20);
+        let chain = [FilterSpec { filter: filters::Filter::Flate, params: None }];
+        for expected in [data.len(), data.len() - 7, data.len() + 7] {
+            assert!(decode_xref(&compressed, &chain, expected).as_ref() == data);
+        }
+    }
 }

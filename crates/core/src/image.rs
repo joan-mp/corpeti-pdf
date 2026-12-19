@@ -493,6 +493,33 @@ impl<'p> RowConv<'p> {
     }
 }
 
+/// Exact box spans for opaque, unmasked 8-bit RGB. Span j starts at
+/// ceil(j*w/tw), the inverse of floor(x*tw/w) in the general converter.
+/// Sum in registers and touch the accumulator just once per output column.
+fn rgb_spans(conv: &RowConv, tw: usize) -> Option<Vec<usize>> {
+    (conv.fast_rgb && conv.opaque && conv.ncomp == 3 && conv.w >= 2 * tw).then(|| {
+        (0..=tw).map(|x| (x * conv.w).div_ceil(tw) * 3).collect()
+    })
+}
+
+fn accumulate_rgb(row: &[u8], spans: &[usize], acc: &mut [u32]) {
+    for (a, span) in acc.chunks_exact_mut(5).zip(spans.windows(2)) {
+        let pixels = &row[span[0]..span[1]];
+        let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+        for px in pixels.chunks_exact(3) {
+            r += px[0] as u32;
+            g += px[1] as u32;
+            b += px[2] as u32;
+        }
+        let count = (pixels.len() / 3) as u32;
+        a[0] += r;
+        a[1] += g;
+        a[2] += b;
+        a[3] += count * 255;
+        a[4] += count;
+    }
+}
+
 /// Box-filter accumulation of one source row into `acc` (5 u32 per output
 /// pixel: premultiplied r, g, b, alpha, count).
 #[inline]
@@ -533,13 +560,14 @@ fn convert_rows(p: &Params, r: &mut dyn Read, tw: usize, th: usize, ncomp: usize
     let (w, h) = (p.w, p.h);
     let conv = RowConv::new(p, ncomp);
     let row_bytes = conv.row_bytes;
+    let spans = rgb_spans(&conv, tw);
     let mut row = vec![0u8; row_bytes];
-    let mut rgba_row = vec![0u8; w * 4];
+    let mut rgba_row = if spans.is_some() { Vec::new() } else { vec![0u8; w * 4] };
     let downsample = tw != w || th != h;
     let mut acc: Vec<u32> = if downsample { vec![0; tw * 5] } else { Vec::new() };
     let mut out = vec![0u8; tw * th * 4];
     let mut cur_out_y = 0usize;
-    let xmap: Vec<u32> = (0..w).map(|x| ((x * tw) / w) as u32).collect();
+    let xmap: Vec<u32> = if spans.is_some() { Vec::new() } else { (0..w).map(|x| ((x * tw) / w) as u32).collect() };
     for y in 0..h {
         // Read one row (short reads at EOF leave zeros).
         let mut got = 0;
@@ -558,8 +586,8 @@ fn convert_rows(p: &Params, r: &mut dyn Read, tw: usize, th: usize, ncomp: usize
             break;
         }
         row[got..].fill(0);
-        conv.convert(&row, &mut rgba_row);
         if !downsample {
+            conv.convert(&row, &mut rgba_row);
             out[y * w * 4..(y + 1) * w * 4].copy_from_slice(&rgba_row);
             continue;
         }
@@ -569,7 +597,12 @@ fn convert_rows(p: &Params, r: &mut dyn Read, tw: usize, th: usize, ncomp: usize
             acc.fill(0);
             cur_out_y = oy;
         }
-        accumulate(&rgba_row, &xmap, &mut acc, conv.opaque);
+        if let Some(spans) = &spans {
+            accumulate_rgb(&row, spans, &mut acc);
+        } else {
+            conv.convert(&row, &mut rgba_row);
+            accumulate(&rgba_row, &xmap, &mut acc, conv.opaque);
+        }
     }
     if downsample {
         flush_row(&acc, &mut out[cur_out_y * tw * 4..(cur_out_y + 1) * tw * 4]);
@@ -602,17 +635,18 @@ fn convert_parallel(
     use std::sync::Mutex;
     let (w, h) = (p.w, p.h);
     let conv = RowConv::new(p, ncomp);
+    let spans = rgb_spans(&conv, tw);
     let rb = conv.row_bytes;
     if rb == 0 {
         return None;
     }
-    let xmap: Vec<u32> = (0..w).map(|x| ((x * tw) / w) as u32).collect();
+    let xmap: Vec<u32> = if spans.is_some() { Vec::new() } else { (0..w).map(|x| ((x * tw) / w) as u32).collect() };
     let acc = Mutex::new(vec![0u32; tw * th * 5]);
     // Rows split across pieces: assembled here.
     let partial: Mutex<HashMap<usize, (Vec<u8>, usize)>> = Mutex::new(HashMap::new());
     let total_rows_bytes = (rb * h) as u64;
     let process = |rows: &mut dyn Iterator<Item = (usize, &[u8])>| {
-        let mut rgba_row = vec![0u8; w * 4];
+        let mut rgba_row = if spans.is_some() { Vec::new() } else { vec![0u8; w * 4] };
         let mut local: Vec<u32> = Vec::new();
         let mut lo = usize::MAX;
         let flush_local = |local: &mut Vec<u32>, lo: usize| {
@@ -634,9 +668,14 @@ fn convert_parallel(
                 }
                 local.resize(local.len() + tw * 5, 0);
             }
-            conv.convert(row, &mut rgba_row);
             let k = (oy - lo) * tw * 5;
-            accumulate(&rgba_row, &xmap, &mut local[k..k + tw * 5], conv.opaque);
+            let dst = &mut local[k..k + tw * 5];
+            if let Some(spans) = &spans {
+                accumulate_rgb(row, spans, dst);
+            } else {
+                conv.convert(row, &mut rgba_row);
+                accumulate(&rgba_row, &xmap, dst, conv.opaque);
+            }
         }
         flush_local(&mut local, lo);
     };
@@ -676,7 +715,7 @@ fn convert_parallel(
         let mut it = (first_full..last_full).map(|y| (y, &bytes[y * rb - off..(y + 1) * rb - off]));
         process(&mut it);
     };
-    let chunk = std::env::var("CORPETI_INFLATE_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(2usize << 20);
+    let chunk = std::env::var("CORPETI_INFLATE_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(512usize << 10);
     crate::inflate::inflate_parallel_each(data, chunk, &sink, release, cancel);
     if cancel() {
         return None;
@@ -712,6 +751,40 @@ fn apply_alpha(img: &mut DecodedImage, mask: &DecodedImage, stencil: bool) {
             for c in p.iter_mut() {
                 *c = (*c as u32 * a / 255) as u8;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn rgb_spans_match_general_filter_and_parallel_row_fragments() {
+        let (w, h) = (1009, 491);
+        let mut p = Params {
+            w, h, bpc: 8, cs: Some(ColorSpace::Rgb), stencil: false,
+            decode: vec![(0.0, 1.0); 3], color_key: None,
+        };
+        let mut state = 17u32;
+        let pixels: Vec<u8> = (0..w * h * 3).map(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        }).collect();
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&pixels).unwrap();
+        let compressed = enc.finish().unwrap();
+        for (tw, th) in [(1, 1), (31, 57), (w / 2, h), (w / 2 + 1, 100)] {
+            let actual = convert_rows(&p, &mut &pixels[..], tw, th, 3).unwrap();
+            let parallel = convert_parallel(&p, &compressed, tw, th, 3, &|_| {}, &|| false).unwrap();
+            // An impossible color key keeps every sample opaque, but forces
+            // the general RGBA path, including its original x coordinate map.
+            p.color_key = Some(vec![(256, 256); 3]);
+            let reference = convert_rows(&p, &mut &pixels[..], tw, th, 3).unwrap();
+            p.color_key = None;
+            assert!(actual.rgba == reference.rgba);
+            assert!(parallel.rgba == reference.rgba);
         }
     }
 }

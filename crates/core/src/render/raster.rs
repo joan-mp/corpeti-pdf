@@ -35,7 +35,7 @@ pub enum Mode {
 /// Returns the lines plus (total |area|, total perimeter, subpaths) in px.
 fn flatten(path: &UPath, m: &Matrix, rect: IRect, orient: bool) -> (Vec<Line>, f64, f64, usize) {
     let (ox, oy) = (rect.x as f64, rect.y as f64);
-    let mut lines: Vec<Line> = Vec::with_capacity(path.segs.len() + 16);
+    let mut lines: Vec<Line> = Vec::with_capacity(path.len() + 16);
     let mut sub: Vec<(f64, f64)> = Vec::new();
     let (mut area_tot, mut perim, mut nsub) = (0.0f64, 0.0f64, 0usize);
     let mut flush = |sub: &mut Vec<(f64, f64)>, lines: &mut Vec<Line>| {
@@ -63,8 +63,8 @@ fn flatten(path: &UPath, m: &Matrix, rect: IRect, orient: bool) -> (Vec<Line>, f
         sub.clear();
     };
     let mut cur = (0.0, 0.0);
-    for s in &path.segs {
-        match *s {
+    for s in path.segments() {
+        match s {
             Seg::M(x, y) => {
                 flush(&mut sub, &mut lines);
                 cur = m.apply(x, y);
@@ -236,8 +236,8 @@ fn polylines(path: &UPath, m: &Matrix, rect: IRect) -> Vec<(Vec<(f64, f64)>, boo
     let mut out = Vec::new();
     let mut sub: Vec<(f64, f64)> = Vec::new();
     let mut cur = (0.0, 0.0);
-    for s in &path.segs {
-        match *s {
+    for s in path.segments() {
+        match s {
             Seg::M(x, y) => {
                 if sub.len() > 1 {
                     out.push((std::mem::take(&mut sub), false));
@@ -332,42 +332,14 @@ pub fn thin_stroke_coverage(path: &UPath, m: &Matrix, rect: IRect, w_px: f64) ->
     if w == 0 || h == 0 {
         return vec![0u8; w * h];
     }
-    let segs = &path.segs;
     let (ox, oy) = (rect.x as f64, rect.y as f64);
     let tf = |x: f64, y: f64| {
         let p = m.apply(x, y);
         (p.0 - ox, p.1 - oy)
     };
-    let end_of = |s: &Seg| -> Option<(f64, f64)> {
-        match *s {
-            Seg::M(x, y) | Seg::L(x, y) | Seg::C(_, _, _, _, x, y) => Some((x, y)),
-            Seg::Z => None,
-        }
-    };
-    // State (current point, subpath start) at segment index i, in user space.
-    let state_at = |i: usize| -> ((f64, f64), (f64, f64)) {
-        let mut start = (0.0, 0.0);
-        let mut j = i;
-        while j > 0 {
-            j -= 1;
-            if let Seg::M(x, y) = segs[j] {
-                start = (x, y);
-                break;
-            }
-        }
-        let cur = if i == 0 {
-            (0.0, 0.0)
-        } else {
-            match end_of(&segs[i - 1]) {
-                Some(p) => p,
-                None => start,
-            }
-        };
-        (cur, start)
-    };
     let threads = rayon::current_num_threads().max(1);
-    let nchunks = if segs.len() < 50_000 { 1 } else { threads * 2 };
-    let per = segs.len().div_ceil(nchunks);
+    let nchunks = if path.len() < 50_000 { 1 } else { threads * 2 };
+    let per = path.len().div_ceil(nchunks);
     let hw = w_px as f32;
     let (wf, hf) = (w as f32, h as f32);
     let deposit = |buf: &mut [f32], a: (f64, f64), b: (f64, f64)| {
@@ -392,18 +364,12 @@ pub fn thin_stroke_coverage(path: &UPath, m: &Matrix, rect: IRect, w_px: f64) ->
             }
         }
     };
-    let acc: Vec<f32> = (0..nchunks)
+    let acc: Vec<f32> = path.chunks(per)
         .into_par_iter()
-        .map(|c| {
+        .map(|(mut cur, mut start, segments)| {
             let mut buf = vec![0f32; w * h];
-            let i0 = c * per;
-            let i1 = ((c + 1) * per).min(segs.len());
-            if i0 >= i1 {
-                return buf;
-            }
-            let (mut cur, mut start) = state_at(i0);
-            for s in &segs[i0..i1] {
-                match *s {
+            for s in segments {
+                match s {
                     Seg::M(x, y) => {
                         cur = (x, y);
                         start = cur;
@@ -556,8 +522,8 @@ fn resolve(lines: &[Line], w: usize, h: usize, mode: Mode, even_odd: bool) -> Ve
 pub fn is_single_convex(path: &UPath) -> bool {
     let mut pts: Vec<(f64, f64)> = Vec::with_capacity(16);
     let mut closed = false;
-    for s in &path.segs {
-        match *s {
+    for s in path.segments() {
+        match s {
             Seg::M(x, y) => {
                 if !pts.is_empty() && (closed || pts.len() > 1) {
                     return false; // second subpath

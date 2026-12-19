@@ -509,24 +509,54 @@ fn decode_blocks<T: Sym>(br: &mut Bits, out: &mut Vec<T>, stop: u64, switch: Opt
     }
 }
 
-/// Plausible dynamic block header at `bit`? (Cheap filter + full header parse.)
-fn plausible_block(data: &[u8], bit: u64) -> bool {
-    let byte = (bit / 8) as usize;
-    if byte + 16 > data.len() {
-        return false;
+// Four packed 3-bit code lengths, measured in slots of a 7-bit Huffman
+// table. A zero length is an absent symbol. Reject impossible alphabets
+// before constructing a bit reader and building any decoding tables.
+static CODE_SLOTS: [u16; 4096] = {
+    let mut slots = [0; 4096];
+    let mut i = 1;
+    while i < slots.len() {
+        let n = i & 7;
+        slots[i] = slots[i >> 3] + if n == 0 { 0 } else { 128 >> n };
+        i += 1;
     }
-    let v = u64::from_le_bytes(data[byte..byte + 8].try_into().unwrap()) >> (bit % 8);
-    // BFINAL=0, BTYPE=2, HLIT<=29, HDIST<=29.
-    if v & 7 != 0b100 || (v >> 3) & 31 > 29 || (v >> 8) & 31 > 29 {
-        return false;
-    }
-    let mut br = Bits::new(data, bit + 3);
-    read_dynamic(&mut br).is_some()
-}
+    slots
+};
 
 fn find_block(data: &[u8], from: u64, to: u64) -> Option<u64> {
-    let to = to.min(data.len() as u64 * 8);
-    (from..to).find(|&b| plausible_block(data, b))
+    // As before, leave the short tail for the sequential decoder. Scan 48
+    // starts per word, including starts straddling a byte boundary.
+    let to = to.min(data.len().saturating_sub(15) as u64 * 8);
+    let mut base = from & !7;
+    while base < to {
+        let byte = (base / 8) as usize;
+        let word = u64::from_le_bytes(data[byte..byte + 8].try_into().unwrap());
+        // Non-final dynamic block (100, LSB first), HLIT and HDIST <= 29.
+        // Values 30 and 31 have their high four bits all set.
+        let ones = word & (word >> 1);
+        let four = ones & (ones >> 2);
+        let mut candidates = (word >> 2) & !(word | (word >> 1) | (four >> 4) | (four >> 9));
+        candidates &= ((1u64 << (to - base).min(48)) - 1) & (u64::MAX << from.saturating_sub(base));
+        while candidates != 0 {
+            let shift = candidates.trailing_zeros();
+            candidates &= candidates - 1;
+            let bit = base + shift as u64;
+            // HCLEN ends at bit 17, followed by 4..19 three-bit lengths.
+            // At most 57 bits, so one unaligned word always suffices.
+            let p = ((bit + 17) / 8) as usize;
+            let n = 4 + ((word >> (shift + 13)) & 15);
+            let lengths = u64::from_le_bytes(data[p..p + 8].try_into().unwrap());
+            let v = (lengths >> ((bit + 17) % 8)) & ((1u64 << (3 * n)) - 1);
+            let slots = |k: u32| CODE_SLOTS[((v >> k) & 4095) as usize];
+            let used = slots(0) + slots(12) + slots(24) + slots(36) + slots(48);
+            // Table::build also accepts a single one-bit code.
+            if (used == 128 || used == 64) && read_dynamic(&mut Bits::new(data, bit + 3)).is_some() {
+                return Some(bit);
+            }
+        }
+        base += 48;
+    }
+    None
 }
 
 // ---------------------------------------------------------- whole streams
@@ -583,17 +613,25 @@ struct ChunkOut {
     pskip: usize,
 }
 
-fn decode_chunk(data: &[u8], first: bool, start_bit: u64, from: u64, stop: u64, cancel: &AtomicBool) -> Option<ChunkOut> {
-    // Reserve generously: untouched capacity costs address space, not memory,
-    // and avoids regrowth copies.
+// Keep scratch space local to one stream. Delivery may run on a different
+// worker from decoding, so recycle buffers across the whole pool.
+#[derive(Default)]
+struct Scratch {
+    markers: Vec<u16>,
+    bytes: Vec<u8>,
+}
+
+fn decode_chunk(data: &[u8], first: bool, from: u64, stop: u64, cancel: &AtomicBool, scratch: Scratch) -> Option<ChunkOut> {
     let span = (stop.min(data.len() as u64 * 8).saturating_sub(from) / 8) as usize;
     let guess = WSIZE + span * 8 + (1 << 16);
+    let Scratch { markers: mut m, bytes: mut p } = scratch;
+    p.clear();
     if first {
-        let mut out: Vec<u8> = Vec::with_capacity(guess);
-        out.resize(WSIZE, 0);
-        let mut br = Bits::new(data, start_bit);
-        let (end, _) = decode_blocks(&mut br, &mut out, stop, None);
-        return Some(ChunkOut::plain_only(start_bit, end, out, WSIZE));
+        p.reserve(guess);
+        p.resize(WSIZE, 0);
+        let mut br = Bits::new(data, from);
+        let (end, _) = decode_blocks(&mut br, &mut p, stop, None);
+        return Some(ChunkOut::plain_only(from, end, p, WSIZE));
     }
     let mut search = from;
     let limit = stop.min(data.len() as u64 * 8);
@@ -602,29 +640,32 @@ fn decode_chunk(data: &[u8], first: bool, start_bit: u64, from: u64, stop: u64, 
             return None;
         }
         let c = find_block(data, search, stop)?;
-        let mut m: Vec<u16> = Vec::with_capacity(4 * WSIZE);
+        m.clear();
+        m.reserve(4 * WSIZE);
         m.extend((0..WSIZE as u16).map(|i| MARK + i));
         let mut br = Bits::new(data, c);
         let clean = |w: &[u16]| w.iter().all(|&v| v < 256);
-        let (end, switched) = decode_blocks(&mut br, &mut m, stop, Some(&clean));
+        let (mut end, switched) = decode_blocks(&mut br, &mut m, stop, Some(&clean));
         if end == End::Error {
             search = c + 1;
             continue;
         }
-        let mut out = ChunkOut { start: c, end, m, mskip: WSIZE, p: Vec::new(), pskip: 0 };
+        p.clear();
+        let mut pskip = 0;
         if switched {
-            let mut p: Vec<u8> = Vec::with_capacity(guess);
-            p.extend(out.m[out.m.len() - WSIZE..].iter().map(|&v| v as u8));
-            let (e2, _) = decode_blocks(&mut br, &mut p, stop, None);
-            if e2 == End::Error {
+            // Reserve the marked prefix in the final buffer. Its last 32 KiB
+            // are already clean and serve as the decoder's history window.
+            pskip = m.len() - WSIZE;
+            p.reserve(guess.max(pskip));
+            p.resize(pskip - WSIZE, 0);
+            p.extend(m[m.len() - WSIZE..].iter().map(|&v| v as u8));
+            (end, _) = decode_blocks(&mut br, &mut p, stop, None);
+            if end == End::Error {
                 search = c + 1;
                 continue;
             }
-            out.end = e2;
-            out.p = p;
-            out.pskip = WSIZE;
         }
-        return Some(out);
+        return Some(ChunkOut { start: c, end, m, mskip: WSIZE, p, pskip });
     }
     None
 }
@@ -652,30 +693,40 @@ enum Task {
     Deliver(ChunkOut, Arc<Vec<u8>>, Option<std::sync::mpsc::SyncSender<(Vec<u8>, usize)>>, u64),
 }
 
-fn resolve(c: &ChunkOut, window: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(c.marked().len() + c.plain().len());
-    out.extend(c.marked().iter().map(|&v| if v < 256 { v as u8 } else { window[(v - MARK) as usize] }));
-    out.extend_from_slice(c.plain());
-    out
+impl ChunkOut {
+    /// Resolve directly into the reserved prefix, leaving the plain suffix
+    /// in place. Marker-only chunks have no suffix and can append instead.
+    fn resolve(&mut self, window: &[u8]) {
+        if self.mskip == 0 {
+            return;
+        }
+        let resolved = self.m[self.mskip..].iter().map(|&v| if v < 256 { v as u8 } else { window[(v - MARK) as usize] });
+        if self.pskip == 0 {
+            self.p.extend(resolved);
+        } else {
+            debug_assert_eq!(self.pskip, resolved.len());
+            for (dst, b) in self.p[..self.pskip].iter_mut().zip(resolved) {
+                *dst = b;
+            }
+            self.pskip = 0;
+        }
+    }
 }
 
 /// The last 32 KiB of `window ++ output(c)`, resolving only what is needed.
 fn next_window(c: &ChunkOut, window: &[u8]) -> Vec<u8> {
     let (marked, plain) = (c.marked(), c.plain());
     let total = marked.len() + plain.len();
+    if plain.len() >= WSIZE {
+        return plain[plain.len() - WSIZE..].to_vec();
+    }
     let mut w = Vec::with_capacity(WSIZE);
     if total < WSIZE {
         w.extend_from_slice(&window[total..]);
     }
     let from = total.saturating_sub(WSIZE);
-    for k in from..total {
-        w.push(if k < marked.len() {
-            let v = marked[k];
-            if v < 256 { v as u8 } else { window[(v - MARK) as usize] }
-        } else {
-            plain[k - marked.len()]
-        });
-    }
+    w.extend(marked[from..].iter().map(|&v| if v < 256 { v as u8 } else { window[(v - MARK) as usize] }));
+    w.extend_from_slice(plain);
     w
 }
 
@@ -709,34 +760,40 @@ fn coordinate(
         Dest::Sink(f) => Some(*f),
         Dest::Reader(_) => None,
     };
+    let pool = parking_lot::Mutex::new(Vec::<Scratch>::new());
     let mut produced = 0u64;
     std::thread::scope(|sc| {
         for _ in 0..workers {
             let task_rx = &task_rx;
+            let pool = &pool;
             sc.spawn(move || loop {
                 let task = task_rx.lock().unwrap().recv();
                 match task {
                     Err(_) => return,
                     Ok(Task::Decode(i, out)) => {
-                        let r = if cancel.load(Ordering::Relaxed) { None } else { decode_chunk(data, i == 0, nominal(i), nominal(i), stop_of(i), cancel) };
+                        let r = if cancel.load(Ordering::Relaxed) {
+                            None
+                        } else {
+                            let scratch = pool.lock().pop().unwrap_or_default();
+                            decode_chunk(data, i == 0, nominal(i), stop_of(i), cancel, scratch)
+                        };
                         let _ = out.send(r);
                     }
-                    Ok(Task::Deliver(c, w, chan, offset)) => {
+                    Ok(Task::Deliver(mut c, w, chan, offset)) => {
                         if cancel.load(Ordering::Relaxed) {
                             continue;
                         }
-                        match (chan, sink) {
-                            (Some(ch), _) => {
-                                let _ = ch.send(if c.marked().is_empty() { (c.p, c.pskip) } else { (resolve(&c, &w), 0) });
-                            }
-                            (None, Some(f)) => {
-                                if c.marked().is_empty() {
-                                    f(offset, c.plain());
-                                } else {
-                                    f(offset, &resolve(&c, &w));
-                                }
-                            }
-                            _ => {}
+                        c.resolve(&w);
+                        if let Some(ch) = chan {
+                            let _ = ch.send((std::mem::take(&mut c.p), c.pskip));
+                        } else if let Some(f) = sink {
+                            f(offset, c.plain());
+                        }
+                        // Discard unusually large allocations from high-ratio
+                        // blocks rather than retaining them for the whole file.
+                        let limit = chunk_bytes.saturating_mul(16).max(4 * WSIZE);
+                        if c.m.capacity() <= limit && c.p.capacity() <= limit {
+                            pool.lock().push(Scratch { markers: c.m, bytes: c.p });
                         }
                     }
                 }
@@ -926,6 +983,29 @@ mod tests {
         let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(level));
         e.write_all(d).unwrap();
         e.finish().unwrap()
+    }
+
+    #[test]
+    fn block_finder_matches_bitwise_scan() {
+        let data = zlib(&sample(400_000, 113), 6);
+        let mut starts = Vec::new();
+        let end = (data.len() - 15) as u64 * 8;
+        for bit in 0..end {
+            let mut reader = Bits::new(&data, bit);
+            if reader.take(3) == 4 && read_dynamic(&mut reader).is_some() {
+                starts.push(bit);
+            }
+        }
+        assert!(starts.len() > 1);
+        let mut from = 0;
+        for bit in starts {
+            assert_eq!(find_block(&data, from, bit), None);
+            assert_eq!(find_block(&data, from, bit + 1), Some(bit));
+            assert_eq!(find_block(&data, bit, bit + 1), Some(bit));
+            from = bit + 1;
+        }
+        assert_eq!(find_block(&data, from, u64::MAX), None);
+        assert_eq!(find_block(&data[..12], 0, u64::MAX), None);
     }
 
     #[test]

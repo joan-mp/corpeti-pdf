@@ -219,82 +219,131 @@ fn make_page(doc: &Document, index: usize, obj: Object, mut inh: Inherited) -> O
 
 // ---------------------------------------------------------------- flat index
 
-/// Page-tree node found by the bulk scan: kids as object numbers.
+/// Keep small branches inline. A deep binary tree can have as many branches
+/// as pages, and its object numbers need not have any relation to page order.
+#[derive(Clone, Copy)]
+enum Branch {
+    Leaf,
+    Visited,
+    Pair(u32, u32),
+    Other(u32),
+}
+
 struct NodeRec {
     num: u32,
     kids: Vec<u32>,
     attrs: Option<Inherited>,
 }
 
-enum Rec {
-    Node(NodeRec),
-    Leaf(u32),
+#[derive(Default)]
+struct Batch {
+    pairs: Vec<(u32, u32, u32)>,
+    other: Vec<NodeRec>,
+    leaves: Vec<u32>,
 }
 
-fn classify(doc: &Document, num: u32, o: &Object) -> Option<Rec> {
-    let d = o.as_dict()?;
-    if is_node(d) {
-        let kids = match d.get("Kids")? {
-            Object::Array(a) => a.iter().filter_map(|k| k.as_ref().map(|r| r.num)).collect(),
-            Object::Ref(r) => doc.get(*r).as_array().map(|a| a.iter().filter_map(|k| k.as_ref().map(|r| r.num)).collect())?,
-            _ => return None,
-        };
+impl Batch {
+    fn classify(&mut self, doc: &Document, num: u32, o: &Object, tree: bool) {
+        let Some(d) = o.as_dict() else { return };
+        if !tree {
+            if d.is_type("Page") {
+                self.leaves.push(num);
+            }
+            return;
+        }
+        let Some(kids) = d.get("Kids").filter(|_| is_node(d)) else { return };
+        let kids = doc.resolve(kids);
+        let Some(kids) = kids.as_array() else { return };
         let attrs = Inherited::defines_any(d).then(|| {
             let mut i = Inherited::default();
             i.absorb(d);
             i
         });
-        Some(Rec::Node(NodeRec { num, kids, attrs }))
-    } else if d.is_type("Page") {
-        Some(Rec::Leaf(num))
-    } else {
-        None
+        if attrs.is_none() {
+            if let [Object::Ref(a), Object::Ref(b)] = kids {
+                self.pairs.push((num, a.num, b.num));
+                return;
+            }
+        }
+        let kids = kids.iter().filter_map(|k| k.as_ref().map(|r| r.num)).collect();
+        self.other.push(NodeRec { num, kids, attrs });
     }
 }
 
-const NONE: u32 = u32::MAX;
-
 fn build_flat(doc: &Document, root: Option<Arc<Dict>>) -> FlatIndex {
     let t0 = std::time::Instant::now();
+    let mut inherited = Inherited::default();
+    let mut stack = Vec::new();
+    if let Some(root) = root {
+        inherited.absorb(&root);
+        if let Some(kids) = root.get("Kids").map(|k| doc.resolve(k)) {
+            if let Some(kids) = kids.as_array() {
+                stack.extend(kids.iter().rev().filter_map(|k| Some((k.as_ref()?.num, 0u32))));
+            }
+        }
+    }
+    let tree = !stack.is_empty();
     let max = doc.max_object_number();
-    // Group live objects by location; owner[num] = object stream holding `num`.
-    let mut direct: Vec<(u32, u64)> = Vec::new();
-    let mut owner: Vec<u32> = vec![NONE; max as usize + 1];
+    let data = doc.data();
+    let mut direct = Vec::new();
+    let mut owner = vec![0u32; max as usize];
+    let mut seen = vec![false; max as usize];
+    let mut streams = Vec::new();
     doc.with_xref(|x, data| {
         x.for_each_live(data, max, |num, e| match e {
-            Entry::Offset { offset, .. } => direct.push((num, offset)),
-            Entry::InStream { stream, .. } => owner[num as usize] = stream,
-            Entry::Free => {}
+            Entry::Offset { offset, .. } if offset < data.len() as u64 => direct.push((offset as usize, num)),
+            Entry::InStream { stream, .. } if stream != 0 && stream < max => {
+                owner[num as usize] = stream;
+                if !std::mem::replace(&mut seen[stream as usize], true) {
+                    streams.push(stream);
+                }
+            }
+            _ => {}
         })
     });
-    let mut streams: Vec<u32> = owner.iter().copied().filter(|&s| s != NONE).collect();
-    streams.sort_unstable();
-    streams.dedup();
+    drop(seen);
+    // Scan in file order so finished batches can discard their mmap pages.
+    direct.par_sort_unstable();
+    streams.sort_unstable_by_key(|&s| match doc.xref_entry(s) {
+        Some(Entry::Offset { offset, .. }) => offset,
+        _ => u64::MAX,
+    });
     crate::trace("flat: xref scan", t0);
 
-    let data = doc.data();
-    let owner = &owner;
-    let recs: Vec<Vec<Rec>> = streams
-        .par_iter()
-        .map(|&sn| {
-            let mut out = Vec::new();
-            if let Some(stm) = doc.decode_objstm(sn) {
-                for &(num, off) in stm.index.iter() {
+    let batches: Vec<Batch> = streams
+        .par_chunks(16)
+        .map(|chunk| {
+            let mut out = Batch::default();
+            for &sn in chunk {
+                let Some(stm) = doc.decode_objstm(sn) else { continue };
+                for (i, &(num, off)) in stm.index.iter().enumerate() {
                     if owner.get(num as usize) != Some(&sn) {
                         continue;
                     }
-                    let o = stm.parse_at(stm.first + off as usize);
-                    if let Some(r) = classify(doc, num, &o) {
-                        out.push(r);
+                    let pos = stm.first + off as usize;
+                    // With a reachable tree the edges already identify the
+                    // leaves. Only dictionaries that may contain /Kids matter.
+                    // Escaped names (e.g. /#4Bids) need the full parser.
+                    let end = stm.index.get(i + 1).map_or(stm.data.len(), |&(_, n)| stm.first + n as usize);
+                    if tree && stm.data.get(pos..end).is_some_and(|b| memchr::memchr2(b'K', b'#', b).is_none()) {
+                        continue;
                     }
+                    out.classify(doc, num, &stm.parse_at(pos), tree);
+                }
+            }
+            if let (Some(Entry::Offset { offset: a, .. }), Some(Entry::Offset { offset: b, .. })) =
+                (doc.xref_entry(chunk[0]), doc.xref_entry(chunk[chunk.len() - 1]))
+            {
+                if let Some(part) = data.get(a as usize..b as usize) {
+                    doc.release(part);
                 }
             }
             out
         })
         .chain(direct.par_chunks(4096).map(|chunk| {
-            let mut out = Vec::new();
-            for &(num, off) in chunk {
-                let mut p = Parser::new(data, off as usize);
+            let mut out = Batch::default();
+            for &(off, num) in chunk {
+                let mut p = Parser::new(data, off);
                 if p.obj_header().is_none() {
                     continue;
                 }
@@ -303,114 +352,146 @@ fn build_flat(doc: &Document, root: Option<Arc<Dict>>) -> FlatIndex {
                     continue;
                 }
                 if let Ok(o) = p.parse_object(0) {
-                    if let Some(r) = classify(doc, num, &o) {
-                        out.push(r);
-                    }
+                    out.classify(doc, num, &o, tree);
                 }
             }
+            doc.release(&data[chunk[0].0..chunk[chunk.len() - 1].0]);
             out
         }))
         .collect();
+    drop(owner);
+    drop(direct);
     crate::trace("flat: parallel parse", t0);
 
-    // Dense node table indexed by object number: (kids start, kids len, attrs slot).
-    let mut table: Vec<[u32; 3]> = vec![[NONE, 0, NONE]; max as usize + 1];
-    let mut kids_flat: Vec<u32> = Vec::new();
-    let mut node_attrs: Vec<Inherited> = Vec::new();
-    let mut leaves: Vec<u32> = Vec::new();
-    for batch in recs {
-        for r in batch {
-            match r {
-                Rec::Node(n) => {
-                    if let Some(slot) = table.get_mut(n.num as usize) {
-                        let a = match n.attrs {
-                            Some(a) => {
-                                node_attrs.push(a);
-                                (node_attrs.len() - 1) as u32
-                            }
-                            None => NONE,
-                        };
-                        *slot = [kids_flat.len() as u32, n.kids.len() as u32, a];
-                        kids_flat.extend_from_slice(&n.kids);
-                    }
-                }
-                Rec::Leaf(n) => leaves.push(n),
-            }
+    let mut attrs = vec![inherited];
+    if !tree {
+        // No usable tree: every page object, in object-number order.
+        let mut leaves: Vec<_> = batches.into_iter().flat_map(|b| b.leaves).collect();
+        leaves.sort_unstable();
+        let pages = leaves.into_iter().map(|n| (ObjRef::new(n, 0), 0)).collect();
+        return FlatIndex { pages, attrs };
+    }
+    let mut table = vec![Branch::Leaf; max as usize];
+    let mut nodes = Vec::new();
+    for batch in batches {
+        for (num, a, b) in batch.pairs {
+            table[num as usize] = Branch::Pair(a, b);
+        }
+        for node in batch.other {
+            table[node.num as usize] = Branch::Other(nodes.len() as u32);
+            nodes.push(node);
         }
     }
     crate::trace("flat: node table", t0);
 
-    let mut attrs: Vec<Inherited> = vec![Inherited::default()];
-    let mut pages: Vec<(ObjRef, u32)> = Vec::new();
-    let mut stack: Vec<(u32, u32, u32)> = Vec::new(); // (node num, next kid, attrs idx)
-    let mut visited = vec![false; max as usize + 1];
-    let root_kids: Option<Vec<u32>> = root.as_ref().map(|root| {
-        let mut inh = Inherited::default();
-        inh.absorb(root);
-        attrs.push(inh);
-        root.get("Kids")
-            .map(|k| doc.resolve(k))
-            .and_then(|k| k.as_array().map(|a| a.iter().filter_map(|x| x.as_ref().map(|r| r.num)).collect()))
-            .unwrap_or_default()
-    });
-    let merge = |base: &Inherited, a: &Inherited| -> Inherited {
-        let mut m = base.clone();
-        if a.resources.is_some() {
-            m.resources = a.resources.clone();
-        }
-        if a.media_box.is_some() {
-            m.media_box = a.media_box.clone();
-        }
-        if a.crop_box.is_some() {
-            m.crop_box = a.crop_box.clone();
-        }
-        if a.rotate.is_some() {
-            m.rotate = a.rotate.clone();
-        }
-        m
-    };
-    match root_kids {
-        Some(kids) if !kids.is_empty() => {
-            let visit = |kid: u32, ai: u32, stack: &mut Vec<(u32, u32, u32)>, pages: &mut Vec<(ObjRef, u32)>,
-                         attrs: &mut Vec<Inherited>, visited: &mut Vec<bool>| {
-                let rec = table.get(kid as usize).copied().unwrap_or([NONE, 0, NONE]);
-                if rec[0] == NONE {
-                    pages.push((ObjRef::new(kid, 0), ai));
-                    return;
-                }
-                if std::mem::replace(&mut visited[kid as usize], true) {
-                    return; // cycle
-                }
-                let child_ai = if rec[2] != NONE {
-                    let m = merge(&attrs[ai as usize], &node_attrs[rec[2] as usize]);
-                    attrs.push(m);
+    // Keep only pending siblings, not the entire path to the root. Mark
+    // branches in place for cycle detection. Repeated leaves stay legal.
+    let mut pages = Vec::new();
+    while let Some((num, ai)) = stack.pop() {
+        let Some(branch) = table.get_mut(num as usize) else { continue };
+        match *branch {
+            Branch::Leaf => pages.push((ObjRef::new(num, 0), ai)),
+            Branch::Visited => continue,
+            Branch::Pair(a, b) => {
+                *branch = Branch::Visited;
+                stack.push((b, ai));
+                stack.push((a, ai));
+            }
+            Branch::Other(i) => {
+                *branch = Branch::Visited;
+                let node = &nodes[i as usize];
+                let child_ai = if let Some(a) = &node.attrs {
+                    let base = &attrs[ai as usize];
+                    attrs.push(Inherited {
+                        resources: a.resources.as_ref().or(base.resources.as_ref()).cloned(),
+                        media_box: a.media_box.as_ref().or(base.media_box.as_ref()).cloned(),
+                        crop_box: a.crop_box.as_ref().or(base.crop_box.as_ref()).cloned(),
+                        rotate: a.rotate.as_ref().or(base.rotate.as_ref()).cloned(),
+                    });
                     (attrs.len() - 1) as u32
                 } else {
                     ai
                 };
-                stack.push((kid, 0, child_ai));
-            };
-            for kid in kids {
-                visit(kid, 1, &mut stack, &mut pages, &mut attrs, &mut visited);
-                while let Some(top) = stack.last_mut() {
-                    let (num, k, ai) = *top;
-                    let rec = table[num as usize];
-                    if k >= rec[1] {
-                        stack.pop();
-                        continue;
-                    }
-                    top.1 += 1;
-                    let kid = kids_flat[(rec[0] + k) as usize];
-                    visit(kid, ai, &mut stack, &mut pages, &mut attrs, &mut visited);
-                }
+                stack.extend(node.kids.iter().rev().map(|&k| (k, child_ai)));
             }
-        }
-        _ => {
-            // No usable tree: every page object, in object-number order.
-            leaves.sort_unstable();
-            pages = leaves.into_iter().map(|n| (ObjRef::new(n, 0), 0)).collect();
         }
     }
     crate::trace("flat: dfs", t0);
     FlatIndex { pages, attrs }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt::Write;
+
+    #[test]
+    fn deep_tree_preserves_order_and_inheritance() {
+        let n = MAX_DESCENT + 12;
+        let mut pdf = String::from("%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+        for i in 0..n {
+            let attrs = match i {
+                0 => "/MediaBox [0 0 120 80] /Rotate 90",
+                5 => "/Rotate 180",
+                9 => "/CropBox [0 0 50 40]",
+                _ => "",
+            };
+            let next = if i + 1 == n { 1000 + n } else { i + 3 };
+            writeln!(pdf, "{} 0 obj << /Type /Pages /Count {} /Kids [{} 0 R {next} 0 R] {attrs} >> endobj",
+                i + 2, n + 1 - i, i + 1000).unwrap();
+        }
+        for i in 0..=n {
+            writeln!(pdf, "{} 0 obj << /Type /Page >> endobj", 1000 + i).unwrap();
+        }
+        let doc = Document::from_bytes(pdf.into_bytes()).unwrap();
+        assert_eq!(doc.pages.page(&doc, 0).unwrap().size(), (80.0, 120.0));
+        assert!(!doc.pages.is_indexed());
+        doc.pages.page(&doc, n).unwrap();
+        assert!(doc.pages.is_indexed());
+        assert_eq!(doc.pages.count(), n + 1);
+        for i in 0..=n {
+            let page = doc.pages.page(&doc, i).unwrap();
+            assert_eq!(page.id.unwrap().num as usize, 1000 + i);
+            assert_eq!(page.rotate, if i < 5 { 90 } else { 180 });
+            assert_eq!(page.size(), match i {
+                0..=4 => (80.0, 120.0),
+                5..=8 => (120.0, 80.0),
+                _ => (50.0, 40.0),
+            });
+        }
+    }
+
+    #[test]
+    fn flat_handles_escaped_keys_indirect_kids_cycles_and_repeated_pages() {
+        // Missing /Count forces the fallback. The branch in the object
+        // stream references an indirect array and points back to itself.
+        let body = "3 0 << /Type /Pages /#4Bids 4 0 R >>";
+        let pdf = format!("%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R 5 0 R] >> endobj
+4 0 obj [6 0 R 3 0 R 6 0 R] endobj
+5 0 obj << /Type /Page >> endobj
+6 0 obj << /Type /Page >> endobj
+7 0 obj << /Type /ObjStm /N 1 /First 4 /Length {} >>
+stream
+{body}
+endstream
+endobj", body.len());
+        let doc = Document::from_bytes(pdf.into_bytes()).unwrap();
+        assert_eq!(doc.pages.count(), 3);
+        for (i, id) in [6, 6, 5].into_iter().enumerate() {
+            assert_eq!(doc.pages.page(&doc, i).unwrap().id.unwrap().num, id);
+        }
+    }
+
+    #[test]
+    fn without_a_root_only_live_page_objects_count() {
+        let doc = Document::from_bytes(b"%PDF-1.7
+5 0 obj << /Type /Page >> endobj
+4 0 obj << /Type /Pages /Kids [5 0 R] >> endobj
+3 0 obj << /Type /Page >> endobj".to_vec()).unwrap();
+        assert_eq!(doc.pages.count(), 2);
+        assert_eq!(doc.pages.page(&doc, 0).unwrap().id.unwrap().num, 3);
+        assert_eq!(doc.pages.page(&doc, 1).unwrap().id.unwrap().num, 5);
+    }
 }

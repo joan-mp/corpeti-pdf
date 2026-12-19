@@ -53,29 +53,33 @@ impl<'a> ContentLexer<'a> {
             self.eof = true;
             return;
         };
-        while self.buf.len() < target {
-            let old = self.buf.len();
-            self.buf.resize(target, 0);
-            match src.read(&mut self.buf[old..]) {
-                Ok(0) => {
-                    self.buf.truncate(old);
+        // A short read (for example a /Contents separator) must not
+        // zero-fill the entire remainder of the window on every retry.
+        let mut filled = self.buf.len();
+        self.buf.resize(target, 0);
+        while filled < target {
+            match src.read(&mut self.buf[filled..]) {
+                Ok(0) | Err(_) => {
                     self.eof = true;
                     break;
                 }
-                Ok(n) => self.buf.truncate(old + n),
-                Err(_) => {
-                    self.buf.truncate(old);
-                    self.eof = true;
-                    break;
-                }
+                Ok(n) => filled += n,
             }
         }
+        self.buf.truncate(filled);
     }
 
     /// Read the next operator. Operands are pushed into `args` (cleared first).
     /// Returns the operator as a short byte string, or None at end.
     pub fn next(&mut self, args: &mut Vec<Object>, op: &mut [u8; 16]) -> Option<usize> {
         args.clear();
+        self.next_append(args, op)
+    }
+
+    /// Append directly to a batch without copying each operator's operands
+    /// through a second Vec. Keep the operand limit local to this operator.
+    fn next_append(&mut self, args: &mut Vec<Object>, op: &mut [u8; 16]) -> Option<usize> {
+        let start_args = args.len();
         loop {
             self.ensure(MIN_AHEAD);
             let mut lookahead = MIN_AHEAD;
@@ -136,7 +140,7 @@ impl<'a> ContentLexer<'a> {
                 self.pos = end;
                 match res {
                     Tok::Operand(o) => {
-                        if args.len() < 4096 {
+                        if args.len() - start_args < 4096 {
                             args.push(o);
                         }
                     }
@@ -274,6 +278,13 @@ fn inline_len(d: &Dict) -> Option<usize> {
 /// A source of content-stream operations.
 pub trait OpStream {
     fn next_op(&mut self, args: &mut Vec<Object>, op: &mut [u8; 16]) -> Option<usize>;
+    /// A borrowed view lets the interpreter consume a pipelined batch in
+    /// place. Streaming lexers use the caller's scratch buffers instead.
+    fn next_view<'a>(&'a mut self, args: &'a mut Vec<Object>, op: &'a mut [u8; 16]) -> Option<Op<'a>> {
+        let n = self.next_op(args, op)?;
+        Some(Op { op: &op[..n], args })
+    }
+
     /// Called right after a `BI` operator.
     fn inline_image(&mut self) -> Option<InlineImage>;
 }
@@ -294,23 +305,22 @@ pub struct OpBatch {
     images: std::collections::VecDeque<Option<InlineImage>>,
 }
 
-const BATCH_OPS: usize = 8192;
+const BATCH_OPS: usize = 2048;
 
 /// Lex `lex` to completion on the current thread, sending batches. Stops
 /// early when the receiver hangs up.
 pub fn produce(mut lex: ContentLexer<'_>, tx: std::sync::mpsc::SyncSender<OpBatch>) {
-    let mut args = Vec::with_capacity(16);
     let mut opb = [0u8; 16];
     loop {
         let mut b = OpBatch { ops: Vec::with_capacity(BATCH_OPS), args: Vec::with_capacity(BATCH_OPS * 2), images: Default::default() };
         let mut done = false;
         while b.ops.len() < BATCH_OPS {
-            let Some(n) = lex.next(&mut args, &mut opb) else {
+            let start = b.args.len();
+            let Some(n) = lex.next_append(&mut b.args, &mut opb) else {
                 done = true;
                 break;
             };
-            b.ops.push((n as u8, opb, args.len() as u32));
-            b.args.append(&mut args);
+            b.ops.push((n as u8, opb, (b.args.len() - start) as u32));
             if &opb[..n] == b"BI" {
                 b.images.push_back(lex.inline_image());
             }
@@ -333,29 +343,68 @@ impl PipedOps {
     pub fn new(rx: std::sync::mpsc::Receiver<OpBatch>) -> Self {
         PipedOps { rx, cur: None, i: 0, a: 0 }
     }
+
+    fn advance(&mut self) -> Option<(&mut OpBatch, usize, std::ops::Range<usize>)> {
+        while self.cur.as_ref().is_none_or(|b| self.i >= b.ops.len()) {
+            self.cur = Some(self.rx.recv().ok()?);
+            self.i = 0;
+            self.a = 0;
+        }
+        let batch = self.cur.as_mut()?;
+        let i = self.i;
+        let start = self.a;
+        self.i += 1;
+        self.a += batch.ops[i].2 as usize;
+        Some((batch, i, start..self.a))
+    }
 }
 
 impl OpStream for PipedOps {
     fn next_op(&mut self, args: &mut Vec<Object>, op: &mut [u8; 16]) -> Option<usize> {
         args.clear();
-        loop {
-            if let Some(b) = &mut self.cur {
-                if self.i < b.ops.len() {
-                    let (n, o, na) = b.ops[self.i];
-                    self.i += 1;
-                    *op = o;
-                    let na = na as usize;
-                    args.extend(b.args[self.a..self.a + na].iter_mut().map(std::mem::take));
-                    self.a += na;
-                    return Some(n as usize);
-                }
-            }
-            self.cur = Some(self.rx.recv().ok()?);
-            self.i = 0;
-            self.a = 0;
-        }
+        let (batch, i, range) = self.advance()?;
+        let (n, o, _) = batch.ops[i];
+        *op = o;
+        args.extend(batch.args[range].iter_mut().map(std::mem::take));
+        Some(n as usize)
     }
+
+    fn next_view<'a>(&'a mut self, _: &'a mut Vec<Object>, _: &'a mut [u8; 16]) -> Option<Op<'a>> {
+        let (batch, i, range) = self.advance()?;
+        let (n, op, _) = &batch.ops[i];
+        Some(Op { op: &op[..*n as usize], args: &batch.args[range] })
+    }
+
     fn inline_image(&mut self) -> Option<InlineImage> {
         self.cur.as_mut()?.images.pop_front().flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_operands_and_inline_images_cross_batch_boundaries() {
+        let mut bytes = b"1 2 m ".repeat(BATCH_OPS - 1);
+        bytes.extend_from_slice(b"BI /W 1 /H 1 /CS /G /BPC 8 ID X EI (word) Tj Q");
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        produce(ContentLexer::from_bytes(bytes), tx);
+        let mut stream = PipedOps::new(rx);
+        let (mut args, mut op) = (Vec::new(), [0; 16]);
+        for _ in 0..BATCH_OPS - 1 {
+            let view = stream.next_view(&mut args, &mut op).unwrap();
+            assert_eq!(view.op, b"m");
+            assert!(matches!(view.args, [Object::Int(1), Object::Int(2)]));
+        }
+        assert_eq!(stream.next_view(&mut args, &mut op).unwrap().op, b"BI");
+        assert_eq!(&*stream.inline_image().unwrap().data, b"X");
+        let view = stream.next_view(&mut args, &mut op).unwrap();
+        assert_eq!(view.op, b"Tj");
+        assert_eq!(view.args[0].as_str_bytes().unwrap(), b"word");
+        assert_eq!(stream.next_op(&mut args, &mut op), Some(1));
+        assert_eq!(op[0], b'Q');
+        assert!(args.is_empty());
+        assert!(stream.next_view(&mut args, &mut op).is_none());
     }
 }

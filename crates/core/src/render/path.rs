@@ -3,7 +3,7 @@
 use crate::geom::{Matrix, Rect};
 use tiny_skia::PathBuilder;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Seg {
     M(f64, f64),
     L(f64, f64),
@@ -11,30 +11,102 @@ pub enum Seg {
     Z,
 }
 
+#[derive(Clone, Copy)]
+enum Verb {
+    Move,
+    Line,
+    Cubic,
+    Close,
+}
+
+type Point = (f64, f64);
+
+/// Store only the coordinates each command needs. A line costs 17 bytes
+/// and a close costs one, with full f64 precision even at extreme zoom.
 #[derive(Default, Clone)]
 pub struct UPath {
-    pub segs: Vec<Seg>,
+    verbs: Vec<Verb>,
+    points: Vec<Point>,
     cur: Option<(f64, f64)>,
     start: (f64, f64),
 }
 
 impl UPath {
     pub fn clear(&mut self) {
-        self.segs.clear();
+        self.verbs.clear();
+        self.points.clear();
         self.cur = None;
     }
     pub fn is_empty(&self) -> bool {
-        self.segs.is_empty()
+        self.verbs.is_empty()
     }
+    pub fn len(&self) -> usize {
+        self.verbs.len()
+    }
+    pub fn segments(&self) -> impl ExactSizeIterator<Item = Seg> + '_ {
+        Self::iter(&self.verbs, &self.points)
+    }
+
+    fn iter<'a>(verbs: &'a [Verb], points: &'a [Point]) -> impl ExactSizeIterator<Item = Seg> + 'a {
+        let mut points = points.iter().copied();
+        verbs.iter().map(move |verb| match verb {
+            Verb::Move => {
+                let (x, y) = points.next().unwrap();
+                Seg::M(x, y)
+            }
+            Verb::Line => {
+                let (x, y) = points.next().unwrap();
+                Seg::L(x, y)
+            }
+            Verb::Cubic => {
+                let (a, b) = points.next().unwrap();
+                let (c, d) = points.next().unwrap();
+                let (x, y) = points.next().unwrap();
+                Seg::C(a, b, c, d, x, y)
+            }
+            Verb::Close => Seg::Z,
+        })
+    }
+
+    /// Split a stroke without changing its subpaths. One forward pass over
+    /// the verbs locates chunk boundaries, even for one long polyline.
+    pub(super) fn chunks(&self, per: usize) -> Vec<(Point, Point, impl Iterator<Item = Seg> + '_)> {
+        let mut chunks = Vec::new();
+        let mut start = (0.0, 0.0);
+        let mut cur = start;
+        let mut offset = 0;
+        for verbs in self.verbs.chunks(per.max(1)) {
+            chunks.push((cur, start, Self::iter(verbs, &self.points[offset..])));
+            if chunks.len() * per >= self.len() {
+                break;
+            }
+            for verb in verbs {
+                match verb {
+                    Verb::Move => {
+                        start = self.points[offset];
+                        offset += 1;
+                    }
+                    Verb::Line => offset += 1,
+                    Verb::Cubic => offset += 3,
+                    Verb::Close => {}
+                }
+            }
+            cur = if matches!(verbs.last(), Some(Verb::Close)) { start } else { self.points[offset - 1] };
+        }
+        chunks
+    }
+
     pub fn current(&self) -> Option<(f64, f64)> {
         self.cur
     }
     pub fn move_to(&mut self, x: f64, y: f64) {
         // Collapse consecutive movetos.
-        if let Some(Seg::M(..)) = self.segs.last() {
-            self.segs.pop();
+        if let Some(Verb::Move) = self.verbs.last() {
+            self.points.pop();
+        } else {
+            self.verbs.push(Verb::Move);
         }
-        self.segs.push(Seg::M(x, y));
+        self.points.push((x, y));
         self.cur = Some((x, y));
         self.start = (x, y);
     }
@@ -43,19 +115,21 @@ impl UPath {
             self.move_to(x, y);
             return;
         }
-        self.segs.push(Seg::L(x, y));
+        self.verbs.push(Verb::Line);
+        self.points.push((x, y));
         self.cur = Some((x, y));
     }
     pub fn curve_to(&mut self, a: f64, b: f64, c: f64, d: f64, x: f64, y: f64) {
         if self.cur.is_none() {
             self.move_to(a, b);
         }
-        self.segs.push(Seg::C(a, b, c, d, x, y));
+        self.verbs.push(Verb::Cubic);
+        self.points.extend([(a, b), (c, d), (x, y)]);
         self.cur = Some((x, y));
     }
     pub fn close(&mut self) {
         if self.cur.is_some() {
-            self.segs.push(Seg::Z);
+            self.verbs.push(Verb::Close);
             self.cur = Some(self.start);
         }
     }
@@ -90,20 +164,9 @@ impl UPath {
     /// Bounding box of the control points in device space.
     pub fn device_bounds(&self, m: &Matrix) -> Rect {
         let mut r = Rect::EMPTY;
-        for s in &self.segs {
-            match *s {
-                Seg::M(x, y) | Seg::L(x, y) => {
-                    let (a, b) = m.apply(x, y);
-                    r.add_point(a, b);
-                }
-                Seg::C(x1, y1, x2, y2, x3, y3) => {
-                    for (x, y) in [(x1, y1), (x2, y2), (x3, y3)] {
-                        let (a, b) = m.apply(x, y);
-                        r.add_point(a, b);
-                    }
-                }
-                Seg::Z => {}
-            }
+        for &(x, y) in &self.points {
+            let (a, b) = m.apply(x, y);
+            r.add_point(a, b);
         }
         r
     }
@@ -121,9 +184,9 @@ impl UPath {
         if b.x0 < -LIMIT || b.y0 < -LIMIT || b.x1 > LIMIT || b.y1 > LIMIT {
             return self.to_device_clipped(m, clip);
         }
-        let mut pb = PathBuilder::with_capacity(self.segs.len(), self.segs.len() * 2);
-        for s in &self.segs {
-            match *s {
+        let mut pb = PathBuilder::with_capacity(self.len(), self.points.len());
+        for s in self.segments() {
+            match s {
                 Seg::M(x, y) => {
                     let (a, b) = m.apply(x, y);
                     pb.move_to(a as f32, b as f32);
@@ -165,8 +228,8 @@ impl UPath {
             poly.clear();
         };
         let mut cur = (0.0, 0.0);
-        for s in &self.segs {
-            match *s {
+        for s in self.segments() {
+            match s {
                 Seg::M(x, y) => {
                     flush(&mut poly, &mut pb);
                     cur = m.apply(x, y);
@@ -242,4 +305,45 @@ fn clip_polygon(poly: &[(f64, f64)], r: &Rect) -> Vec<(f64, f64)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_recover_current_point_and_subpath_start() {
+        let mut path = UPath::default();
+        path.line_to(0.0, 0.0);
+        path.move_to(1.0, 2.0);
+        path.line_to(3.0, 4.0);
+        path.curve_to(5.0, 6.0, 7.0, 8.0, 9.0, 10.0);
+        path.close();
+        path.line_to(11.0, 12.0);
+        path.rect(13.0, 14.0, 15.0, 16.0);
+        let expected = path.segments().collect::<Vec<_>>();
+        assert_eq!(expected[0], Seg::M(1.0, 2.0));
+        assert_eq!(expected[2], Seg::C(5.0, 6.0, 7.0, 8.0, 9.0, 10.0));
+        for per in 1..=path.len() {
+            let mut start = (0.0, 0.0);
+            let mut cur = start;
+            let mut actual = Vec::new();
+            for (c, s, chunk) in path.chunks(per) {
+                assert_eq!((c, s), (cur, start));
+                for seg in chunk {
+                    actual.push(seg);
+                    match seg {
+                        Seg::M(x, y) => { start = (x, y); cur = start; }
+                        Seg::L(x, y) | Seg::C(_, _, _, _, x, y) => cur = (x, y),
+                        Seg::Z => cur = start,
+                    }
+                }
+            }
+            assert_eq!(actual, expected);
+        }
+        path.clear();
+        path.curve_to(1.0, 2.0, 3.0, 4.0, 5.0, 6.0);
+        assert_eq!(path.len(), 2);
+        assert_eq!(path.segments().next(), Some(Seg::M(1.0, 2.0)));
+    }
 }

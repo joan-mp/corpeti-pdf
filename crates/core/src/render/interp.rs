@@ -16,6 +16,33 @@ use crate::shading::{self, Shading};
 use std::sync::Arc;
 use tiny_skia::{BlendMode, FillRule, Paint, PathBuilder, Pixmap, Transform};
 
+/// Open just one decoder at a time. Eagerly chaining a /Contents array
+/// creates a worker pool per large stream and recurses on every read.
+struct PageContents<'a> {
+    doc: &'a Document,
+    streams: std::slice::Iter<'a, Arc<Stream>>,
+    current: Option<Box<dyn std::io::Read + Send + 'a>>,
+}
+
+impl std::io::Read for PageContents<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Some(reader) = &mut self.current {
+            let n = reader.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            self.current = None;
+        }
+        let Some(stream) = self.streams.next() else { return Ok(0) };
+        self.current = Some(self.doc.stream_reader(stream).0);
+        buf[0] = b'\n'; // separate tokens across streams
+        Ok(1)
+    }
+}
+
 const MAX_DEPTH: u32 = 64;
 
 #[derive(Clone)]
@@ -193,21 +220,8 @@ impl<'a> Interp<'a> {
             self.res.push(r.clone());
         }
         // Page-level transparency group: treated as the page itself.
-        let doc = self.doc;
-        // Concatenate the content streams with a separator.
-        let readers: Vec<Box<dyn std::io::Read + Send + '_>> = streams
-            .iter()
-            .map(|s| {
-                let (r, _) = doc.stream_reader(s);
-                use std::io::Read;
-                Box::new(std::io::Cursor::new(b"\n".to_vec()).chain(r)) as Box<dyn std::io::Read + Send + '_>
-            })
-            .collect();
-        let chained = readers.into_iter().fold(Box::new(std::io::empty()) as Box<dyn std::io::Read + Send + '_>, |acc, r| {
-            use std::io::Read;
-            Box::new(acc.chain(r))
-        });
-        let lex = ContentLexer::new(chained);
+        let contents = PageContents { doc: self.doc, streams: streams.iter(), current: None };
+        let lex = ContentLexer::new(Box::new(contents));
         // Large pages: decode and lex on another core while we interpret.
         let big: usize = streams.iter().map(|s| s.dict.get("Length").and_then(|o| self.doc.resolve(o).as_f64()).unwrap_or(0.0) as usize).sum();
         if big >= 256 * 1024 {
@@ -252,12 +266,12 @@ impl<'a> Interp<'a> {
         let base_clip = self.canvas.clip_depth();
         let mut prof: Option<std::collections::HashMap<Vec<u8>, (u64, f64)>> =
             if self.depth == 0 && std::env::var_os("CORPETI_OPPROF").is_some() { Some(Default::default()) } else { None };
-        while let Some(n) = lex.next_op(&mut args, &mut opb) {
+        while let Some(view) = lex.next_view(&mut args, &mut opb) {
             self.ops += 1;
             if self.check_cancel() {
                 break;
             }
-            let op = &opb[..n];
+            let op = view.op;
             if op == b"BI" {
                 if let Some(ii) = lex.inline_image() {
                     self.draw_inline_image(&ii.dict, &ii.data);
@@ -266,12 +280,12 @@ impl<'a> Interp<'a> {
             }
             if prof.is_some() {
                 let t = std::time::Instant::now();
-                self.exec(op, &args);
+                self.exec(op, view.args);
                 let e = prof.as_mut().unwrap().entry(op.to_vec()).or_insert((0u64, 0f64));
                 e.0 += 1;
                 e.1 += t.elapsed().as_secs_f64();
             } else {
-                self.exec(op, &args);
+                self.exec(op, view.args);
             }
         }
         if let Some(p) = prof {
@@ -628,7 +642,7 @@ impl<'a> Interp<'a> {
             && self.gs.smask.is_none()
             && bounds.width() <= 24.0
             && bounds.height() <= 24.0
-            && path.segs.len() <= 64
+            && path.len() <= 64
             && super::raster::is_single_convex(path)
         {
             let area = IRect::from_rect(&bounds).intersect(&clip);
@@ -641,7 +655,7 @@ impl<'a> Interp<'a> {
         }
         // Very large paths: area-accumulation rasterizer (parallel, no edge
         // sorting, density mode for sub-pixel overlapping geometry).
-        if path.segs.len() > 20_000 && self.gs.fill.pattern.is_none() {
+        if path.len() > 20_000 && self.gs.fill.pattern.is_none() {
             let area = IRect::from_rect(&bounds).intersect(&clip);
             if area.is_empty() {
                 return;
@@ -715,7 +729,7 @@ impl<'a> Interp<'a> {
         const LIM: f64 = 3.0e4;
         let huge = b.x0 < -LIM || b.y0 < -LIM || b.x1 > LIM || b.y1 > LIM || dev_w > 1.0e4;
         // Huge thin paths: quads into the accumulation rasterizer.
-        if path.segs.len() > 20_000 && lw * scale <= 2.0 && dash.is_none() {
+        if path.len() > 20_000 && lw * scale <= 2.0 && dash.is_none() {
             let area = IRect::from_rect(&b).intersect(&clip);
             if area.is_empty() {
                 return;
@@ -1090,6 +1104,10 @@ impl<'a> Interp<'a> {
             Some(i) => i,
             None => {
                 let Some(pm) = self.render_impostor(s, fid, bb, r, iw as u32, ih as u32, resources) else { return false };
+                if self.cancelled || (self.cancel)() {
+                    self.cancelled = true;
+                    return true;
+                }
                 let pm = Arc::new(pm);
                 self.cache.impostors.lock().put(key, pm.clone());
                 pm
@@ -1182,6 +1200,10 @@ impl<'a> Interp<'a> {
                     None => {
                         let res = self.res.last().cloned();
                         let i = decode_image_cancellable(self.doc, ImageSource::Stream(s), res.as_deref(), Some((tw, th)), self.cancel).map(Arc::new);
+                        if (self.cancel)() {
+                            self.cancelled = true;
+                            return;
+                        }
                         if let Some(i) = &i {
                             self.cache.images.lock().put(key, i.clone());
                         }
@@ -1455,6 +1477,10 @@ impl<'a> Interp<'a> {
         let ystep = d.get("YStep").and_then(|o| self.doc.resolve(o).as_f64()).unwrap_or(bbox.height());
         let n = 16u32;
         let tile = self.render_cell(s, paint_type, bbox, xstep, ystep, n, n)?;
+        if self.cancelled || (self.cancel)() {
+            self.cancelled = true;
+            return None;
+        }
         let mut acc = [0u64; 4];
         for p in tile.data().chunks_exact(4) {
             for k in 0..4 {
@@ -1599,8 +1625,8 @@ fn path_length(p: &UPath) -> f64 {
     let mut len = 0.0;
     let mut cur = (0.0, 0.0);
     let mut start = (0.0, 0.0);
-    for s in &p.segs {
-        match *s {
+    for s in p.segments() {
+        match s {
             Seg::M(x, y) => {
                 cur = (x, y);
                 start = cur;
