@@ -143,6 +143,8 @@ pub struct Interp<'a> {
     cancelled: bool,
     /// Drawing a tile at several times the resolution it is seen at.
     fine: bool,
+    /// Saved states that belong to the streams around this one.
+    floor: usize,
     /// Open marked-content sections: whether each one hides its content.
     marked: Vec<bool>,
     /// How many of them do.
@@ -210,6 +212,7 @@ impl<'a> Interp<'a> {
             ops: 0,
             cancelled: false,
             fine: false,
+            floor: 0,
             marked: Vec::new(),
             hidden: 0,
             device_rect: Rect::new(pr.x as f64, pr.y as f64, (pr.x + pr.w) as f64, (pr.y + pr.h) as f64),
@@ -318,6 +321,7 @@ impl<'a> Interp<'a> {
         let mut args: Vec<Object> = Vec::with_capacity(16);
         let mut opb = [0u8; 16];
         let base_stack = self.stack.len();
+        let outer = std::mem::replace(&mut self.floor, base_stack);
         let base_clip = self.canvas.clip_depth();
         let mut prof: Option<std::collections::HashMap<Vec<u8>, (u64, f64)>> =
             if self.depth == 0 && std::env::var_os("CORPETI_OPPROF").is_some() { Some(Default::default()) } else { None };
@@ -357,6 +361,7 @@ impl<'a> Interp<'a> {
             self.canvas.restore_to(d);
         }
         self.canvas.restore_to(base_clip);
+        self.floor = outer;
     }
 
     fn exec(&mut self, op: &[u8], a: &[Object]) {
@@ -369,7 +374,9 @@ impl<'a> Interp<'a> {
                 }
             }
             b"Q" => {
-                if let Some((g, d)) = self.stack.pop() {
+                // A stream cannot undo what was saved outside it.
+                if self.stack.len() > self.floor {
+                    let (g, d) = self.stack.pop().unwrap();
                     self.gs = g;
                     self.canvas.restore_to(d);
                 }
@@ -773,6 +780,32 @@ impl<'a> Interp<'a> {
         if alpha <= 0.0 {
             return;
         }
+        if self.gs.stroke.pattern.is_some() {
+            let Some(up) = path.to_device(&Matrix::IDENTITY, &Rect::INFINITE) else { return };
+            let st = tiny_skia::Stroke {
+                width: lw.max(1.0 / scale.max(1e-300)) as f32,
+                miter_limit: self.gs.miter as f32,
+                line_cap: self.gs.cap,
+                line_join: self.gs.join,
+                dash: None,
+            };
+            let res = (scale as f32).clamp(1e-3, 1e4);
+            let dashed = dash.and_then(|_| {
+                let mut pat: Vec<f32> = self.gs.dash.iter().map(|&v| v as f32).collect();
+                if pat.len() % 2 == 1 {
+                    pat.extend_from_within(..);
+                }
+                up.dash(&tiny_skia::StrokeDash::new(pat, self.gs.dash_phase as f32)?, res)
+            });
+            let Some(outline) = dashed.as_ref().unwrap_or(&up).stroke(&st, res) else { return };
+            let Some(dp) = UPath::from_skia(&outline).to_device(&ctm, &self.device_rect) else { return };
+            std::mem::swap(&mut self.gs.fill, &mut self.gs.stroke);
+            let fill_alpha = std::mem::replace(&mut self.gs.fill_alpha, alpha);
+            self.fill_with_pattern(&dp, FillRule::Winding, true);
+            self.gs.fill_alpha = fill_alpha;
+            std::mem::swap(&mut self.gs.fill, &mut self.gs.stroke);
+            return;
+        }
         // Single segments: the stroke is a parallelogram, exact at any width.
         if dash.is_none() && dev_w > 0.0 && self.gs.blend == BlendMode::SourceOver && self.gs.cap != tiny_skia::LineCap::Round {
             if let Some(quads) = path.segment_quad(lw, self.gs.cap == tiny_skia::LineCap::Square) {
@@ -894,6 +927,13 @@ impl<'a> Interp<'a> {
         static DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *DBG.get_or_init(|| std::env::var_os("CORPETI_DEBUG_TEXT").is_some()) {
             eprintln!("[text] {} size {} mode {} tm {:?} ctm {:?}: {:?}", font.name, fs, mode, self.tm, self.gs.ctm, String::from_utf8_lossy(s));
+            let mut p = 0;
+            while p < s.len() {
+                let c = font.next_char(s, &mut p);
+                let g = if font.uses_code_as_glyph() { c.code } else { c.glyph };
+                eprint!(" {:x}>{}{}", c.code, g, if font.outline(g).is_some() { "" } else { "(blank)" });
+            }
+            eprintln!();
         }
         while pos < s.len() {
             let ch = font.next_char(s, &mut pos);

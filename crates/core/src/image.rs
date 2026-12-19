@@ -234,7 +234,8 @@ fn decode_codec(doc: &Document, codec: &FilterSpec, data: &[u8], p: &Params, dic
             use zune_core::bytestream::ZCursor;
             use zune_core::colorspace::ColorSpace as ZC;
             use zune_core::options::DecoderOptions;
-            let mut dec = zune_jpeg::JpegDecoder::new(ZCursor::new(data));
+            let limits = DecoderOptions::default().set_max_width(1 << 17).set_max_height(1 << 17).set_strict_mode(false);
+            let mut dec = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), limits);
             dec.decode_headers().ok()?;
             let input = dec.input_colorspace()?;
             let out = match input {
@@ -242,30 +243,18 @@ fn decode_codec(doc: &Document, codec: &FilterSpec, data: &[u8], p: &Params, dic
                 ZC::CMYK | ZC::YCCK => ZC::CMYK,
                 _ => ZC::RGB,
             };
-            let opts = DecoderOptions::default()
-                .jpeg_set_out_colorspace(out)
-                .set_max_width(1 << 17)
-                .set_max_height(1 << 17)
-                .set_strict_mode(false);
+            // CMYK samples are used as stored: files that hold them inverted
+            // say so with a Decode array.
+            let opts = limits.jpeg_set_out_colorspace(out);
             let mut dec = zune_jpeg::JpegDecoder::new(ZCursor::new(data));
             dec.set_options(opts);
-            let mut px = dec.decode().ok()?;
+            let px = dec.decode().ok()?;
             let info = dec.info()?;
             let comps = match out {
                 ZC::Luma => 1,
                 ZC::CMYK => 4,
                 _ => 3,
             };
-            if comps == 4 {
-                // Adobe CMYK JPEGs store inverted values.
-                let adobe = crate::parse::find(&data[..data.len().min(1 << 16)], b"Adobe", 0).is_some();
-                let explicit_decode = dict.get("Decode").is_some() || dict.get("D").is_some();
-                if adobe && !explicit_decode {
-                    for v in px.iter_mut() {
-                        *v = 255 - *v;
-                    }
-                }
-            }
             Some((info.width as usize, info.height as usize, comps, px))
         }
         Filter::Jpx => {

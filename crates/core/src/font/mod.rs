@@ -313,8 +313,11 @@ impl Font {
             }
             Program::Cff(d) => {
                 if let Some(t) = ttf_parser::cff::Table::parse(d) {
+                    // Built from the glyphs: lookup by name does not know
+                    // the predefined charsets.
+                    let gids: HashMap<&str, u32> = (0..t.number_of_glyphs()).rev().filter_map(|g| Some((t.glyph_name(ttf_parser::GlyphId(g))?, g as u32))).collect();
                     for code in 0..256usize {
-                        let by_name = names[code].as_deref().and_then(|n| t.glyph_index_by_name(n)).map(|g| g.0 as u32);
+                        let by_name = names[code].as_deref().and_then(|n| gids.get(n).copied());
                         let by_code = t.glyph_index(code as u8).map(|g| g.0 as u32);
                         f.code_gid[code] = if has_explicit { by_name.or(by_code) } else { by_code.or(by_name) }.unwrap_or(0);
                     }
@@ -614,7 +617,10 @@ impl Font {
     /// Glyph id for a glyph name in the CFF charset (for seac composites).
     fn cff_gid_by_name(&self, name: &str) -> Option<u32> {
         match &self.program {
-            Program::Cff(d) => ttf_parser::cff::Table::parse(d)?.glyph_index_by_name(name).map(|g| g.0 as u32),
+            Program::Cff(d) => {
+                let t = ttf_parser::cff::Table::parse(d)?;
+                (0..t.number_of_glyphs()).find(|&g| t.glyph_name(ttf_parser::GlyphId(g)) == Some(name)).map(|g| g as u32)
+            }
             Program::Sfnt(d) => ttf_parser::Face::parse(d, 0).ok()?.glyph_index_by_name(name).map(|g| g.0 as u32),
             _ => None,
         }
@@ -712,6 +718,10 @@ fn sfnt_glyph(face: &ttf_parser::Face, code: u32, name: Option<&str>, symbolic: 
     }
     if let Some(g) = lookup(Windows, 1, code).or_else(|| lookup(Unicode, 3, code)) {
         return g;
+    }
+    // Any other table, by code.
+    if let Some(g) = cmap.and_then(|c| c.subtables.into_iter().find_map(|t| t.glyph_index(code).filter(|g| g.0 != 0))) {
+        return g.0 as u32;
     }
     // No cmap hit: TrueType fonts without a usable cmap map codes to gids.
     if cmap.map(|c| c.subtables.is_empty()).unwrap_or(true) {
