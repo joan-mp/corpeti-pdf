@@ -60,6 +60,31 @@ pub struct Image {
     /// Between its pixels, mix them.
     pub smooth: bool,
     pub alpha: u8,
+    /// For those that only have an alpha, their color.
+    pub tint: Option<[u8; 3]>,
+}
+
+/// Where an image goes that may not be decoded yet.
+#[derive(Clone)]
+pub struct Place {
+    /// From pixels of the layer to the unit square.
+    pub to_unit: Matrix,
+    /// Pixels of the layer along the sides of the unit square.
+    pub sides: (f64, f64),
+    pub alpha: u8,
+    pub tint: Option<[u8; 3]>,
+}
+
+impl Place {
+    pub fn image(&self, i: &Arc<crate::image::DecodedImage>) -> Image {
+        // Image space: unit square, first row at the top.
+        let [u0, v0, u1, v1] = i.part;
+        let (pw, ph) = ((u1 - u0) / i.width as f64, (v1 - v0) / i.height as f64);
+        let to_image = self.to_unit.then(&Matrix::new(1.0 / pw, 0.0, 0.0, -1.0 / ph, -u0 / pw, (1.0 - v0) / ph));
+        // Much enlarged samples show as the squares they are.
+        let blocky = !i.interpolate && self.sides.0 * pw >= 4.0 && self.sides.1 * ph >= 4.0;
+        Image { px: i.clone(), size: (i.width, i.height), to_image, smooth: !blocky, alpha: self.alpha, tint: self.tint.filter(|_| i.stencil) }
+    }
 }
 
 /// An image from some pixel of the layer on.
@@ -85,6 +110,17 @@ impl<'a> Samples<'a> {
     /// Sixteen pixels, `at` further on.
     #[inline]
     fn read(&self, at: usize, out: &mut [[u8; 4]; N]) {
+        self.texels(at, out);
+        if let Some(c) = self.image.tint {
+            for p in out {
+                let a = p[3] as u32;
+                *p = [(c[0] as u32 * a / 255) as u8, (c[1] as u32 * a / 255) as u8, (c[2] as u32 * a / 255) as u8, p[3]];
+            }
+        }
+    }
+
+    #[inline]
+    fn texels(&self, at: usize, out: &mut [[u8; 4]; N]) {
         let m = &self.image.to_image;
         let (w, h) = (self.image.size.0 as i32, self.image.size.1 as i32);
         let (x, y) = ((self.x + at) as f64 + 0.5, self.y as f64 + 0.5);
@@ -190,7 +226,7 @@ mod tests {
         };
         for to_image in [Matrix::IDENTITY, Matrix::new(0.31, 0.1, -0.2, 0.17, -1.3, 2.2), Matrix::new(-1.7, 0.0, 0.0, 0.4, 12.0, -1.0), Matrix::new(5000.0, 0.0, 0.0, 0.4, -20000.0, -1.0)] {
             for smooth in [false, true] {
-                let im = Image { px: Arc::new(px.clone()), size: (w, h), to_image, smooth, alpha: 255 };
+                let im = Image { px: Arc::new(px.clone()), size: (w, h), to_image, smooth, alpha: 255, tint: None };
                 for y in 0..20 {
                     let mut out = vec![0u8; 45 * 4];
                     Samples::new(&im, 3, y).blend(&mut out, Cov::Run(45, 255), None);

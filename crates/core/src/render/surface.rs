@@ -7,7 +7,8 @@
 use super::canvas::{IRect, SoftMask};
 use super::clip::{Clip, Sheet, Walk, WALK};
 use super::fill::{div255, Colors, Ink, Cov, Line, Scratch, Shape, SolidBlend};
-use super::sample::{Drawn, Image, Samples, Texels};
+use super::later::{after, Later};
+use super::sample::{Drawn, Image, Place, Samples, Texels};
 use super::path::{Piece, UPath};
 use super::GlyphMask;
 use crate::geom::Matrix;
@@ -45,6 +46,7 @@ pub enum Paint {
     Solid(SolidBlend),
     Pixels(Picture),
     Image(Image),
+    Later(Arc<Later>, Place),
 }
 
 /// Premultiplied pixels for a rectangle of the layer.
@@ -154,6 +156,8 @@ struct Waiting {
     /// Pictures there are, by address, and bytes of these and masks.
     held: std::collections::HashSet<usize>,
     pixels: usize,
+    /// Images that have to be decoded first.
+    later: Vec<Arc<Later>>,
     /// Rough drawing time in nanoseconds.
     cost: usize,
 }
@@ -183,6 +187,9 @@ impl Surface {
 
     fn done(&mut self) -> &mut Pixmap {
         self.wait();
+        for i in self.waiting.later.drain(..) {
+            i.wait();
+        }
         let pix = self.pix.as_mut().unwrap();
         self.waiting.draw(pix);
         pix
@@ -223,7 +230,8 @@ impl Surface {
         let mut pix = self.pix.take().unwrap();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.busy = Some(rx);
-        rayon::spawn(move || {
+        let first = std::mem::take(&mut w.later);
+        after(&first, move || {
             w.draw(&mut pix);
             let _ = tx.send((pix, w));
         });
@@ -272,10 +280,16 @@ impl Surface {
             item.through.clip = w.clips.len() as u32 - 1;
         }
         let px = match &item.ink {
-            Paint::Solid(_) => None,
+            Paint::Solid(_) | Paint::Later(..) => None,
             Paint::Pixels(p) => Some(&p.px),
             Paint::Image(i) => Some(&i.px),
         };
+        if let Paint::Later(i, _) = &item.ink {
+            if w.held.insert(Arc::as_ptr(i) as usize) {
+                w.pixels += i.bytes;
+                w.later.push(i.clone());
+            }
+        }
         // The same image may be drawn many times.
         if let Some(px) = px.filter(|px| w.held.insert(Arc::as_ptr(px).cast::<()>() as usize)) {
             w.pixels += px.bytes();
@@ -525,6 +539,11 @@ impl Item {
                 self.draw_in(ink, s, k, q, px, top, bottom)
             }
             Paint::Image(i) => self.draw_in(|x, y, _| Samples::new(i, x, y), s, k, q, px, top, bottom),
+            Paint::Later(i, at) => {
+                if let Some(i) = i.get().map(|i| at.image(i)) {
+                    self.draw_in(|x, y, _| Samples::new(&i, x, y), s, k, q, px, top, bottom)
+                }
+            }
         }
     }
 

@@ -7,6 +7,7 @@ pub mod path;
 mod annots;
 mod fill;
 mod layers;
+mod later;
 mod pool;
 mod sample;
 mod surface;
@@ -31,7 +32,7 @@ use std::sync::Arc;
 #[derive(Default)]
 pub struct ResourceCache {
     pub(crate) fonts: Mutex<HashMap<ObjRef, Option<Arc<Font>>>>,
-    pub(crate) images: Mutex<ImageCache>,
+    pub(crate) images: Arc<Mutex<ImageCache>>,
     pub(crate) impostors: Mutex<ImpostorCache>,
     /// Forms that are known to have no text, when drawn at this depth of
     /// nesting or deeper.
@@ -212,9 +213,6 @@ pub(crate) struct ImageCache {
 const IMAGE_BUDGET: usize = 256 << 20;
 
 impl ImageCache {
-    pub(crate) fn has(&self, k: &ImageKey) -> bool {
-        self.map.contains_key(k)
-    }
     pub(crate) fn get(&mut self, k: &ImageKey) -> Option<Arc<DecodedImage>> {
         self.tick += 1;
         let t = self.tick;
@@ -306,6 +304,7 @@ impl Renderer {
         {
             let check = || cancel.is_set();
             let mut it = interp::Interp::new(&self.doc, &self.cache, &mut canvas, m, &check);
+            it.images = Some(later::Decoder::new(self.doc.clone(), self.cache.images.clone(), cancel.clone()));
             it.run_page(page);
             it.draw_annotations(page);
         }

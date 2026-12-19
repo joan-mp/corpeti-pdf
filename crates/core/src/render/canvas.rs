@@ -3,9 +3,10 @@
 
 use super::clip::Clip;
 use super::fill::SolidBlend;
+use super::later::Later;
 use super::pool;
 use super::path::UPath;
-use super::sample::{Drawn, Image, Texels};
+use super::sample::{Drawn, Image, Place, Texels};
 use super::surface::{Paint as Ink, Picture, Surface, Through, Veil};
 use crate::geom::Matrix;
 use std::sync::Arc;
@@ -487,7 +488,17 @@ impl Canvas {
     pub(super) fn fill_image(&mut self, path: &UPath, m: &Matrix, px: Arc<dyn Texels>, size: (u32, u32), to_device: &Matrix, smooth: bool, alpha: f32, smask: Option<&Arc<SoftMask>>) {
         let Some(inv) = to_device.invert() else { return };
         let bounds = IRect::from_rect(&path.device_bounds(m));
-        self.fill_with(path, m, bounds, false, alpha, smask, &|(ox, oy)| Ink::Image(Image { px: px.clone(), size, to_image: Matrix::translate(ox as f64, oy as f64).then(&inv), smooth, alpha: opacity(alpha) }));
+        self.fill_with(path, m, bounds, false, alpha, smask, &|(ox, oy)| Ink::Image(Image { px: px.clone(), size, to_image: Matrix::translate(ox as f64, oy as f64).then(&inv), smooth, alpha: opacity(alpha), tint: None }));
+    }
+
+    /// The same for one that may not be decoded yet, on the unit square of
+    /// `unit`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fill_later(&mut self, path: &UPath, m: &Matrix, img: &Arc<Later>, unit: &Matrix, tint: Option<[u8; 3]>, alpha: f32, smask: Option<&Arc<SoftMask>>) {
+        let Some(inv) = unit.invert() else { return };
+        let bounds = IRect::from_rect(&path.device_bounds(m));
+        let sides = (unit.a.hypot(unit.b), unit.c.hypot(unit.d));
+        self.fill_with(path, m, bounds, false, alpha, smask, &|(ox, oy)| Ink::Later(img.clone(), Place { to_unit: Matrix::translate(ox as f64, oy as f64).then(&inv), sides, tint, alpha: opacity(alpha) }));
     }
 
     /// `ink` is what to paint with, given the place of the surface.

@@ -296,11 +296,6 @@ pub trait OpStream {
 
     /// Called right after a `BI` operator.
     fn inline_image(&mut self) -> Option<InlineImage>;
-
-    /// The batch that the next operation is the first of, if that is so.
-    fn fresh(&mut self) -> Option<&OpBatch> {
-        None
-    }
 }
 
 impl OpStream for ContentLexer<'_> {
@@ -491,7 +486,6 @@ enum Batches<'a> {
 /// Operations read a batch at a time, so that what comes next can be seen.
 pub struct PipedOps<'a> {
     from: Batches<'a>,
-    fresh: bool,
     cur: Option<OpBatch>,
     i: usize,
     a: usize,
@@ -500,12 +494,12 @@ pub struct PipedOps<'a> {
 
 impl<'a> PipedOps<'a> {
     pub fn new(pieces: Pieces) -> Self {
-        PipedOps { from: Batches::Sent(pieces, Default::default()), fresh: false, cur: None, i: 0, a: 0, piece: 0 }
+        PipedOps { from: Batches::Sent(pieces, Default::default()), cur: None, i: 0, a: 0, piece: 0 }
     }
 
     /// Lex on this thread.
     pub fn lexing(lex: ContentLexer<'a>) -> Self {
-        PipedOps { from: Batches::Lexed(Some(lex)), fresh: false, cur: None, i: 0, a: 0, piece: 0 }
+        PipedOps { from: Batches::Lexed(Some(lex)), cur: None, i: 0, a: 0, piece: 0 }
     }
 
     /// Get another batch if this one is over.
@@ -541,7 +535,6 @@ impl<'a> PipedOps<'a> {
                     b
                 }
             });
-            self.fresh = true;
             self.i = 0;
             self.a = 0;
             self.piece = 0;
@@ -551,11 +544,6 @@ impl<'a> PipedOps<'a> {
 }
 
 impl OpStream for PipedOps<'_> {
-    fn fresh(&mut self) -> Option<&OpBatch> {
-        self.load()?;
-        std::mem::take(&mut self.fresh).then_some(self.cur.as_ref()?)
-    }
-
     fn next_view<'a>(&'a mut self, _: &'a mut Vec<Object>, _: &'a mut [u8; 16]) -> Option<Op<'a>> {
         self.load()?;
         let batch = self.cur.as_ref()?;

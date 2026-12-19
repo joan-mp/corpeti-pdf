@@ -9,7 +9,8 @@ use crate::document::Document;
 use crate::font::{Font, Kind as FontKind};
 use crate::function::Function;
 use crate::geom::{Matrix, Rect};
-use crate::image::{decode_image, decode_image_cancellable, DecodedImage, ImageSource};
+use super::later::Later;
+use crate::image::{decode_image, DecodedImage, ImageSource};
 use crate::object::{Dict, ObjRef, Object, Stream};
 use crate::pages::Page;
 use crate::shading::{self, Shading};
@@ -186,8 +187,8 @@ pub struct Interp<'a> {
     used: HashMap<ObjRef, u32>,
     /// Groups that were drawn.
     drawn: std::collections::HashSet<ObjRef>,
-    /// Images that the page draws next.
-    ahead: std::collections::VecDeque<(super::ImageKey, Arc<Stream>)>,
+    /// Decodes images; None where none are drawn.
+    pub(super) images: Option<Arc<super::later::Decoder>>,
 }
 
 fn blend_mode(o: &Object) -> BlendMode {
@@ -261,7 +262,7 @@ impl<'a> Interp<'a> {
             text: None,
             used: Default::default(),
             drawn: Default::default(),
-            ahead: Default::default(),
+            images: None,
         }
     }
 
@@ -386,9 +387,6 @@ impl<'a> Interp<'a> {
         let mut prof: Option<std::collections::HashMap<Vec<u8>, (u64, f64)>> =
             if self.depth == 0 && std::env::var_os("CORPETI_OPPROF").is_some() { Some(Default::default()) } else { None };
         loop {
-            if let Some(b) = lex.fresh() {
-                self.look_ahead(b);
-            }
             let Some(view) = lex.next_view(&mut args, &mut opb) else { break };
             self.ops += 1;
             if self.check_cancel() {
@@ -431,76 +429,6 @@ impl<'a> Interp<'a> {
         self.canvas.restore_to(base_clip);
         self.floor = outer;
         (self.path, self.pending_clip, self.text_clip) = begun;
-    }
-
-    /// Note the images that a batch of operations is going to draw.
-    fn look_ahead(&mut self, batch: &crate::content::OpBatch) {
-        self.ahead.clear();
-        if self.text.is_some() {
-            return;
-        }
-        let mut ctm = self.gs.ctm;
-        let mut saved = Vec::new();
-        for o in batch.iter() {
-            match (o.op, o.args) {
-                (b"q", _) => saved.push(ctm),
-                (b"Q", _) => ctm = saved.pop().unwrap_or(ctm),
-                (b"cm", a) if a.len() >= 6 => ctm = Matrix::new(num(a, 0), num(a, 1), num(a, 2), num(a, 3), num(a, 4), num(a, 5)).then(&ctm),
-                (b"Do", [x]) => {
-                    let Some(o) = x.as_name().and_then(|n| self.lookup("XObject", n)) else { continue };
-                    let Some(r) = o.as_ref() else { continue };
-                    let Some(s) = self.doc.resolve(&o).as_stream().filter(|s| s.dict.name("Subtype") == Some(b"Image")).cloned() else { continue };
-                    if ctm.transform_rect(&Rect::new(0.0, 0.0, 1.0, 1.0)).intersects(&self.device_rect) {
-                        let ((w, h), part) = self.image_need(&ctm, &s.dict);
-                        if part.is_none() {
-                            self.ahead.push_back(((r, w, h, [0; 4]), s));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Decode an image that is drawn now, and others that come after it.
-    fn decode_ahead(&mut self, key: &super::ImageKey) -> Option<Arc<DecodedImage>> {
-        // Enough at once to keep the cores busy, not to fill the cache.
-        const BYTES: usize = 32 << 20;
-        const MOST: usize = 64;
-        let at = self.ahead.iter().position(|(k, _)| k == key)?;
-        self.ahead.drain(..at);
-        let mut list: Vec<(super::ImageKey, Arc<Stream>)> = Vec::new();
-        let mut bytes = 0;
-        {
-            let cache = self.cache.images.lock();
-            while let Some((k, s)) = self.ahead.front() {
-                bytes += k.1 as usize * k.2 as usize * 4;
-                if list.len() >= MOST || !list.is_empty() && bytes > BYTES {
-                    break;
-                }
-                if !cache.has(k) && !list.iter().any(|(l, _)| l == k) {
-                    list.push((*k, s.clone()));
-                }
-                self.ahead.pop_front();
-            }
-        }
-        if list.len() < 2 {
-            return None;
-        }
-        use rayon::prelude::*;
-        let (doc, cancel, res) = (self.doc, self.cancel, self.res.last().cloned());
-        let done: Vec<_> = list.par_iter().with_max_len(1).map(|(k, s)| (*k, decode_image_cancellable(doc, ImageSource::Stream(s), res.as_deref(), Some((k.1, k.2)), None, cancel).map(Arc::new))).collect();
-        if (self.cancel)() {
-            return None;
-        }
-        let first = done[0].1.clone();
-        let mut cache = self.cache.images.lock();
-        for (k, i) in done {
-            if let Some(i) = i {
-                cache.put(k, i);
-            }
-        }
-        first
     }
 
     fn exec(&mut self, op: &[u8], a: &[Object]) {
@@ -1608,6 +1536,7 @@ impl<'a> Interp<'a> {
         {
             let cancel = self.cancel;
             let mut sub = Interp::new(self.doc, self.cache, &mut canvas, m, cancel);
+            sub.images = self.images.clone();
             sub.depth = self.depth + 1;
             sub.forms = self.forms.clone();
             sub.forms.push(fid);
@@ -1680,39 +1609,16 @@ impl<'a> Interp<'a> {
             return;
         }
         let ((tw, th), part) = self.image_need(&ctm, &s.dict);
-        let img = match id {
-            Some(r) => {
-                let key = (r, tw, th, part.unwrap_or_default().map(|v| (v as f32).to_bits()));
-                let cached = self.cache.images.lock().get(&key);
-                let cached = cached.or_else(|| self.decode_ahead(&key));
-                match cached {
-                    Some(i) => Some(i),
-                    None => {
-                        let res = self.res.last().cloned();
-                        let i = decode_image_cancellable(self.doc, ImageSource::Stream(s), res.as_deref(), Some((tw, th)), part, self.cancel).map(Arc::new);
-                        if (self.cancel)() {
-                            self.cancelled = true;
-                            return;
-                        }
-                        if let Some(i) = &i {
-                            self.cache.images.lock().put(key, i.clone());
-                        }
-                        i
-                    }
-                }
-            }
-            None => {
-                let res = self.res.last().cloned();
-                decode_image_cancellable(self.doc, ImageSource::Stream(s), res.as_deref(), Some((tw, th)), part, self.cancel).map(Arc::new)
-            }
-        };
-        if let Some(img) = img {
-            // Its own soft mask takes the place of the current one.
-            let sm = if s.dict.get("SMask").is_some_and(|o| self.doc.resolve(o).as_stream().is_some()) { self.gs.smask.take() } else { None };
-            self.draw_decoded_image(&img);
-            if sm.is_some() {
-                self.gs.smask = sm;
-            }
+        let Some(images) = self.images.clone() else { return };
+        let key = id.map(|r| (r, tw, th, part.unwrap_or_default().map(|v| (v as f32).to_bits())));
+        let img = images.begin(s, self.res.last().cloned(), (tw, th), part, key);
+        let get = |k| s.dict.get(k).map(|o| self.doc.resolve(o));
+        let (stencil, masked) = (get("ImageMask").and_then(|o| o.as_bool()).unwrap_or(false), get("SMask").is_some_and(|o| o.as_stream().is_some()));
+        // Its own soft mask takes the place of the current one.
+        let sm = if masked { self.gs.smask.take() } else { None };
+        self.draw_image(&img, stencil);
+        if sm.is_some() {
+            self.gs.smask = sm;
         }
     }
 
@@ -1723,10 +1629,40 @@ impl<'a> Interp<'a> {
         let (tw, th) = self.image_target(&self.gs.ctm);
         let res = self.res.last().cloned();
         if let Some(img) = decode_image(self.doc, ImageSource::Inline(d, data), res.as_deref(), Some((tw, th))) {
-            self.draw_decoded_image(&Arc::new(img));
+            let stencil = img.stencil;
+            self.draw_image(&Later::ready(Arc::new(img)), stencil);
         }
     }
 
+    fn draw_image(&mut self, img: &Arc<Later>, stencil: bool) {
+        let colored = !stencil || self.gs.fill.pattern.is_none();
+        if self.gs.blend != BlendMode::SourceOver || !colored || !stencil && self.gs.transfer.is_some() {
+            // These need its pixels now.
+            if let Some(i) = img.wait() {
+                self.draw_decoded_image(i);
+            }
+            return;
+        }
+        let ctm = self.gs.ctm;
+        let mut p = UPath::default();
+        p.rect(0.0, 0.0, 1.0, 1.0);
+        let mut to = ctm;
+        // Upright images paint every pixel they touch. Where two of them
+        // meet, what is behind would show through soft edges.
+        let upright = ctm.b.abs() + ctm.c.abs() < 1e-6 || ctm.a.abs() + ctm.d.abs() < 1e-6;
+        if upright && !stencil {
+            let r = p.device_bounds(&ctm);
+            let (x, y) = ((r.x0 + 0.02).floor(), (r.y0 + 0.02).floor());
+            p = UPath::default();
+            p.rect(x, y, ((r.x1 - 0.02).ceil() - x).max(1.0), ((r.y1 - 0.02).ceil() - y).max(1.0));
+            to = Matrix::IDENTITY;
+        }
+        let tint = stencil.then(|| self.out(self.gs.fill.rgb).map(|v| (v * 255.0) as u8));
+        let sm = self.gs.smask.clone();
+        self.canvas.fill_later(&p, &to, img, &ctm, tint, self.gs.fill_alpha, sm.as_ref());
+    }
+
+    /// With anything but a color and normal blending.
     fn draw_decoded_image(&mut self, img: &Arc<DecodedImage>) {
         let (w, h) = (img.width, img.height);
         let ctm = self.gs.ctm;
@@ -1760,24 +1696,12 @@ impl<'a> Interp<'a> {
         let blocky = !img.interpolate && ctm.a.hypot(ctm.b) * pw >= 4.0 && ctm.c.hypot(ctm.d) * ph >= 4.0;
         let quality = if blocky { tiny_skia::FilterQuality::Nearest } else { tiny_skia::FilterQuality::Bilinear };
         if !patterned && self.gs.blend == BlendMode::SourceOver {
-            let sm = self.gs.smask.clone();
-            let px: Arc<dyn super::sample::Texels> = match own {
-                Some(v) => Arc::new(v),
-                None => img.clone(),
-            };
-            // Upright images paint every pixel they touch. Where two of them
-            // meet, what is behind would show through soft edges.
-            let upright = ctm.b.abs() + ctm.c.abs() < 1e-6 || ctm.a.abs() + ctm.d.abs() < 1e-6;
-            let (p, to) = if upright && !img.stencil {
-                let r = p.device_bounds(&ctm);
-                let (x, y) = ((r.x0 + 0.02).floor(), (r.y0 + 0.02).floor());
-                let mut p = UPath::default();
-                p.rect(x, y, ((r.x1 - 0.02).ceil() - x).max(1.0), ((r.y1 - 0.02).ceil() - y).max(1.0));
-                (p, Matrix::IDENTITY)
-            } else {
-                (p, ctm)
-            };
-            return self.canvas.fill_image(&p, &to, px, (w, h), &im, !blocky, self.gs.fill_alpha, sm.as_ref());
+            let own = DecodedImage { rgba: own.unwrap_or_else(|| img.rgba.clone()), stencil: false, ..**img };
+            // Nothing is left but to draw it.
+            let transfer = self.gs.transfer.take();
+            self.draw_image(&Later::ready(Arc::new(own)), false);
+            self.gs.transfer = transfer;
+            return;
         }
         let Some(pm) = tiny_skia::PixmapRef::from_bytes(own.as_deref().unwrap_or(&img.rgba), w, h) else { return };
         let mut paint = Paint::default();
@@ -2002,6 +1926,7 @@ impl<'a> Interp<'a> {
             let ctm = Matrix::translate(i as f64 * xstep, j as f64 * ystep).then(m);
             let cancel = self.cancel;
             let mut sub = Interp::new(self.doc, self.cache, canvas, ctm, cancel);
+            sub.images = self.images.clone();
             sub.depth = self.depth + 1;
             sub.fine = self.fine;
             sub.forms = self.forms.clone();
