@@ -61,8 +61,13 @@ impl<'a> ContentLexer<'a> {
         // A short read (for example a /Contents separator) must not
         // zero-fill the entire remainder of the window on every retry.
         let mut filled = self.buf.len();
-        self.buf.resize(target, 0);
+        // Most forms are tiny: don't clear a large buffer for each.
+        let mut step = 4096;
         while filled < target {
+            if filled == self.buf.len() {
+                self.buf.resize((filled + step).min(target), 0);
+                step *= 2;
+            }
             match src.read(&mut self.buf[filled..]) {
                 Ok(0) | Err(_) => {
                     self.eof = true;

@@ -3,6 +3,7 @@
 
 use super::clip::Clip;
 use super::fill::SolidBlend;
+use super::pool;
 use super::path::UPath;
 use super::sample::{Drawn, Image, Texels};
 use super::surface::{Paint as Ink, Picture, Surface, Through, Veil};
@@ -110,7 +111,7 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn new(w: u32, h: u32, background: Option<[u8; 4]>) -> Option<Canvas> {
-        let mut pix = Pixmap::new(w.max(1), h.max(1))?;
+        let mut pix = pool::take(w.max(1), h.max(1))?;
         if let Some(bg) = background {
             pix.fill(tiny_skia::Color::from_rgba8(bg[0], bg[1], bg[2], bg[3]));
         }
@@ -585,7 +586,7 @@ impl Canvas {
         let clip = self.clip_rect();
         let rect = bounds.intersect(&clip).intersect(&self.layers[0].rect);
         let rect = if rect.is_empty() { IRect { x: 0, y: 0, w: 1, h: 1 } } else { rect };
-        let mut pix = Pixmap::new(rect.w as u32, rect.h as u32).unwrap();
+        let mut pix = pool::take(rect.w as u32, rect.h as u32).unwrap();
         if let LayerKind::MaskBuild { luminosity: true, backdrop, .. } = &kind {
             pix.fill(tiny_skia::Color::from_rgba(backdrop[0], backdrop[1], backdrop[2], 1.0).unwrap_or(tiny_skia::Color::BLACK));
         }

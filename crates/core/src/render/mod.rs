@@ -7,6 +7,7 @@ pub mod path;
 mod annots;
 mod fill;
 mod layers;
+mod pool;
 mod sample;
 mod surface;
 mod tile;
@@ -312,6 +313,7 @@ impl Renderer {
             return None;
         }
         let mut pixmap = canvas.into_pixmap();
+        pool::clear();
         if apart {
             let mut paper = tiny_skia::Pixmap::new(w.max(1), h.max(1))?;
             paper.data_mut().fill(255);

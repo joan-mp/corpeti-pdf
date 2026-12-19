@@ -20,6 +20,14 @@ pub struct Drawn {
     pub part: IRect,
 }
 
+impl Drop for Drawn {
+    fn drop(&mut self) {
+        if let Some(one) = tiny_skia::Pixmap::new(1, 1) {
+            super::pool::give(std::mem::replace(&mut self.pix, one), self.part);
+        }
+    }
+}
+
 impl Texels for Drawn {
     fn rgba(&self) -> &[u8] {
         self.pix.data()

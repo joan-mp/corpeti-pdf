@@ -184,8 +184,8 @@ pub struct Interp<'a> {
     pub(super) text: Option<crate::text::Collector>,
     /// How often patterns were painted.
     used: HashMap<ObjRef, u32>,
-    /// Forms that were drawn large.
-    large: std::collections::HashSet<ObjRef>,
+    /// Groups that were drawn.
+    drawn: std::collections::HashSet<ObjRef>,
     /// Images that the page draws next.
     ahead: std::collections::VecDeque<(super::ImageKey, Arc<Stream>)>,
 }
@@ -260,7 +260,7 @@ impl<'a> Interp<'a> {
             device_rect: Rect::new(pr.x as f64, pr.y as f64, (pr.x + pr.w) as f64, (pr.y + pr.h) as f64),
             text: None,
             used: Default::default(),
-            large: Default::default(),
+            drawn: Default::default(),
             ahead: Default::default(),
         }
     }
@@ -1497,6 +1497,12 @@ impl<'a> Interp<'a> {
         true
     }
 
+    fn has_forms(&self, res: Option<&Dict>) -> bool {
+        let Some(x) = res.and_then(|r| r.get("XObject")).map(|x| self.doc.resolve(x)) else { return false };
+        let is_form = |o: &Object| self.doc.resolve(o).as_stream().is_some_and(|s| s.dict.name("Subtype") == Some(b"Form"));
+        x.as_dict().is_some_and(|d| d.iter().any(|(_, o)| is_form(o)))
+    }
+
     /// Whether anything in the form may blend other than normally.
     fn form_blends(&self, id: Option<ObjRef>, res: Option<&Dict>) -> bool {
         let Some(res) = res else { return true };
@@ -1524,11 +1530,13 @@ impl<'a> Interp<'a> {
         if dev.width() * dev.height() > 4.0 * (pr.w as f64 * pr.h as f64).max(1.0) {
             return false;
         }
-        // Once, something large is better drawn where it goes: exactly as large
-        // as it is seen, and only what is in sight.
+        // Once, it is better drawn where it goes: exactly as large as it is
+        // seen, and only what is in sight. Unless there are forms within it:
+        // drawing each of them twice would double the work at every level.
         let c = self.canvas.clip_rect();
         let seen = dev.intersect(&Rect::new(c.x as f64, c.y as f64, (c.x + c.w) as f64, (c.y + c.h) as f64));
-        if seen.width() * seen.height() > 0.75 * pr.w as f64 * pr.h as f64 && self.large.insert(fid) {
+        let large = seen.width() * seen.height() > 0.75 * pr.w as f64 * pr.h as f64;
+        if self.drawn.insert(fid) && (large || !self.has_forms(resources.as_deref())) {
             return false;
         }
         // Resolution bucket: powers of sqrt(2) at or above the device scale.
