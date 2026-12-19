@@ -1280,12 +1280,17 @@ impl<'a> Interp<'a> {
             return;
         }
         let ctm = self.gs.ctm;
-        let buf = self.render_shading(&sh, &ctm, area, false);
+        let buf = self.render_shading(&sh, s.as_ref(), &ctm, area, false);
         let sm = self.gs.smask.clone();
         self.canvas.draw_buffer(area, buf, self.gs.fill_alpha, self.gs.blend, sm.as_ref());
     }
 
-    fn render_shading(&self, sh: &Shading, m: &Matrix, area: IRect, background: bool) -> Vec<u8> {
+    fn render_shading(&self, sh: &Shading, id: Option<ObjRef>, m: &Matrix, area: IRect, background: bool) -> Vec<u8> {
+        let key = id.map(|shading| super::ShadingKey { shading, m: *m, area: [area.x, area.y, area.w, area.h], background });
+        if let Some(hit) = key.and_then(|k| self.cache.shadings.lock().get(&k)) {
+            return (*hit).clone();
+        }
+        let t0 = std::time::Instant::now();
         let mut buf = vec![0u8; (area.w as usize) * (area.h as usize) * 4];
         if background {
             if let Some(bg) = sh.background {
@@ -1297,6 +1302,11 @@ impl<'a> Interp<'a> {
         }
         let cancel = self.cancel;
         sh.render(self.doc, m, shading::IRect { x: area.x, y: area.y, w: area.w, h: area.h }, &mut buf, &|| cancel());
+        if let Some(k) = key {
+            if t0.elapsed().as_millis() >= 5 && !cancel() {
+                self.cache.shadings.lock().put(k, Arc::new(buf.clone()));
+            }
+        }
         buf
     }
 
@@ -1318,7 +1328,7 @@ impl<'a> Interp<'a> {
             let Some(sho) = pd.get("Shading") else { return };
             let res = self.res.last().cloned();
             let Some(sh) = Shading::parse(self.doc, sho, res.as_deref()) else { return };
-            self.render_shading(&sh, &m, area, true)
+            self.render_shading(&sh, sho.as_ref(), &m, area, true)
         } else {
             match self.render_tiling(&po, pid, &m, area) {
                 Some(b) => b,

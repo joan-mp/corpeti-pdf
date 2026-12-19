@@ -20,6 +20,14 @@ opt-level = 1
 [profile.dev.package."*"]
 opt-level = 3
 
+# Same optimizations without LTO: quick rebuilds while iterating.
+# cargo build --profile fast  ->  target/fast/corpeti
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
 [profile.profiling]
 inherits = "release"
 debug = true

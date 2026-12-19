@@ -812,9 +812,10 @@ def main():
         i = args.index("--scale")
         scale = float(args[i + 1])
         del args[i:i + 2]
-    if not args:
+    if not args or any(a.startswith("-") for a in args) or not set(args[1:]) <= set(CASES):
         print(__doc__)
-        sys.exit(1)
+        print("cases:", " ".join(CASES))
+        sys.exit(0 if args in (["--help"], ["-h"]) else 1)
     outdir = args[0]
     names = args[1:] or list(CASES)
     os.makedirs(outdir, exist_ok=True)

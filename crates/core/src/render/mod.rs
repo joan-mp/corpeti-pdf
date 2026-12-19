@@ -23,6 +23,44 @@ pub struct ResourceCache {
     pub(crate) images: Mutex<ImageCache>,
     pub(crate) impostors: Mutex<ImpostorCache>,
     pub(crate) glyphs: Mutex<GlyphCache>,
+    pub(crate) shadings: Mutex<ShadingCache>,
+}
+
+/// Shadings that took long to draw, as drawn: a mesh is often used twice on
+/// a page (as paint and as mask), or behind content that changes.
+#[derive(Default)]
+pub(crate) struct ShadingCache {
+    /// Most recent last.
+    list: Vec<(ShadingKey, Arc<Vec<u8>>)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct ShadingKey {
+    pub shading: ObjRef,
+    pub m: Matrix,
+    pub area: [i32; 4],
+    pub background: bool,
+}
+
+const SHADING_BUDGET: usize = 32 << 20;
+
+impl ShadingCache {
+    pub(crate) fn get(&mut self, k: &ShadingKey) -> Option<Arc<Vec<u8>>> {
+        let i = self.list.iter().position(|e| e.0 == *k)?;
+        let e = self.list.remove(i);
+        let v = e.1.clone();
+        self.list.push(e);
+        Some(v)
+    }
+    pub(crate) fn put(&mut self, k: ShadingKey, v: Arc<Vec<u8>>) {
+        if v.len() > SHADING_BUDGET {
+            return;
+        }
+        self.list.push((k, v));
+        while self.list.iter().map(|e| e.1.len()).sum::<usize>() > SHADING_BUDGET {
+            self.list.remove(0);
+        }
+    }
 }
 
 /// Rasterized glyph coverage, keyed by font, glyph, quantized device matrix

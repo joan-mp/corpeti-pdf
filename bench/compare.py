@@ -7,7 +7,7 @@ import os, subprocess, sys, time
 import numpy as np
 from PIL import Image
 
-EXE = os.path.join(os.path.dirname(__file__), '..', 'target', 'release', 'corpeti')
+EXE = os.environ.get('CORPETI') or os.path.join(os.path.dirname(__file__), '..', 'target', 'release', 'corpeti')
 
 def read_ppm(p):
     return np.asarray(Image.open(p).convert('RGB'), dtype=np.int16)

@@ -495,12 +495,65 @@ impl Document {
     /// A streaming reader over the decoded stream. If the chain ends with an
     /// image codec, the reader yields the codec's input and the spec is returned.
     pub fn stream_reader<'a>(&'a self, s: &'a Stream) -> (Box<dyn Read + Send + 'a>, Option<FilterSpec>) {
+        self.stream_reader_from(s, PARALLEL_INFLATE_MIN)
+    }
+
+    /// As [`Self::stream_reader`] for consumers faster than one core can
+    /// inflate: goes parallel from 1 MiB.
+    pub(crate) fn stream_reader_eager<'a>(&'a self, s: &'a Stream) -> Box<dyn Read + Send + 'a> {
+        self.stream_reader_from(s, 1 << 20).0
+    }
+
+    /// Decode a large plain Flate stream on all cores, straight into place.
+    /// None if the stream is not of that kind, is cancelled, or decodes to
+    /// more than `limit` bytes.
+    pub(crate) fn decode_large(&self, s: &Stream, limit: usize, cancel: &(dyn Fn() -> bool + Sync)) -> Option<Vec<u8>> {
+        use std::sync::atomic::AtomicUsize;
+        let chain = self.filter_chain(&s.dict);
+        let len = match &s.data {
+            StreamData::File { len, .. } => *len as usize,
+            StreamData::Owned(v) => v.len(),
+        };
+        let plain = chain.len() == 1
+            && chain[0].filter == filters::Filter::Flate
+            && chain[0].params.as_ref().and_then(|d| d.get("Predictor")).and_then(|o| o.as_i64()).unwrap_or(1) <= 1;
+        if !plain || len < 1 << 20 || len > limit {
+            return None;
+        }
+        let raw = self.stream_raw(s);
+        // Untouched capacity costs address space, not memory.
+        let mut out: Vec<u8> = Vec::with_capacity(limit);
+        struct Dst(*mut u8);
+        unsafe impl Sync for Dst {}
+        let dst = Dst(out.as_mut_ptr());
+        let over = AtomicBool::new(false);
+        let written = AtomicUsize::new(0);
+        let sink = |off: u64, b: &[u8]| {
+            let dst = &dst;
+            if off + b.len() as u64 > limit as u64 {
+                over.store(true, Ordering::Relaxed);
+                return;
+            }
+            // SAFETY: in bounds (checked above), and pieces never overlap.
+            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), dst.0.add(off as usize), b.len()) };
+            written.fetch_add(b.len(), Ordering::Relaxed);
+        };
+        let total = crate::inflate::inflate_parallel_each(&raw, 256 << 10, &sink, &|p| self.release(p), &|| over.load(Ordering::Relaxed) || cancel());
+        if over.load(Ordering::Relaxed) || cancel() || written.load(Ordering::Relaxed) as u64 != total {
+            return None;
+        }
+        // SAFETY: the pieces cover 0..total, as their sizes add up to it.
+        unsafe { out.set_len(total as usize) };
+        Some(out)
+    }
+
+    fn stream_reader_from<'a>(&'a self, s: &'a Stream, parallel_min: usize) -> (Box<dyn Read + Send + 'a>, Option<FilterSpec>) {
         let chain = self.filter_chain(&s.dict);
         // Large Flate streams: parallel inflate over shared bytes.
         if let Some(first) = chain.first() {
             let big = match &s.data {
-                StreamData::File { len, .. } => *len as usize >= PARALLEL_INFLATE_MIN,
-                StreamData::Owned(v) => v.len() >= PARALLEL_INFLATE_MIN,
+                StreamData::File { len, .. } => *len as usize >= parallel_min,
+                StreamData::Owned(v) => v.len() >= parallel_min,
             };
             if first.filter == filters::Filter::Flate && big && std::env::var_os("CORPETI_NO_PINFLATE").is_none() {
                 let shared = match self.stream_raw(s) {
