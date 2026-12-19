@@ -129,13 +129,17 @@ header, sidebar, search box and scrollbar.
 | File | Purpose |
 |---|---|
 | `view.rs` | where we are: a page and an offset, so only visible pages are measured |
-| `pool.rs` | two threads that draw pages, with cancel and prefetch; one that reads text; search in four, told in page order; copying |
+| `pool.rs` | two threads that draw pages, with cancel and prefetch, and one for rough pictures of slow pages (over 1 s); which of those are better drawn in tiles is told by a small sample; one that reads text; search in four, told in page order; copying |
 | `app.rs` | input, modes, selection, search, drawing of everything |
 | `paint.rs` | fonts, shapes, icons, highlights |
 | `pinch.rs` | touchpad pinch, straight from the Wayland protocol |
 | `recent.rs` | recent files and their place, `~/.local/state/corpeti-pdf/recent` |
 | `main.rs` | window, clipboard, test modes |
 
+- The window must never use rayon's common threads: while they draw a page it
+  would stand still until that is done (it did, for up to 10 s). To replay a
+  session without a window: `corpeti-pdf --snapshot OUT.ppm 2560x1600@1 FILE
+  ctrl=1 press=+++ ctrl=0 roll=120 go=500 ...`; it prints the longest frame.
 - `tools/install.sh` builds and installs it in `~/.local`. Without `--default`
   the desktop entry must not list `application/pdf`: where the user has set no
   default, that alone makes it the default app.
@@ -348,6 +352,12 @@ They showed what neither the arena nor the pdf.js corpus did; see
   on other cores while the page is read on. Tasks never wait for each other:
   rayon may give a waiting thread the work it waits for. What needs several is
   started by the last of them (`after`).
+- `render/pen.rs`: strokes are queued as path and pen, and outlined where they
+  are drawn. `path::flat` leaves out points that move thin lines by less than
+  0.05 pixels.
+- Edge samples are averaged when a batch ends, so where batches are cut
+  changes some pixels a little. Compare with a finer drawing, not with the
+  one before.
 - After changing anything, look at times too (`bench/parallel.py`): the checks
   of pictures did not notice cebolla going from 1.6 to 41 s.
 - The queue is drawn in the background while more is read.

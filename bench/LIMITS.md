@@ -45,32 +45,32 @@ than a 7.9th, but for what the second thread of each core adds.
 
 | Case | One core | All | A 7.9th | Ratio |
 |---|---|---|---|---|
-| gigapixel | 17.38 | 1.958 | 2.199 | 0.9 |
-| enigma | 8.07 | 1.235 | 1.022 | 1.2 |
-| firmamento | 0.58 | 0.108 | 0.074 | 1.5 |
-| ovillo | 0.90 | 0.166 | 0.113 | 1.5 |
-| plan_mislata | 0.52 | 0.104 | 0.066 | 1.6 |
-| topo_scan_1984 | 0.55 | 0.111 | 0.069 | 1.6 |
-| cebolla | 7.11 | 1.581 | 0.900 | 1.8 |
-| malla | 0.82 | 0.182 | 0.103 | 1.8 |
-| park_north_manitou | 0.28 | 0.062 | 0.035 | 1.8 |
-| geology_arkansas | 1.92 | 0.490 | 0.243 | 2.0 |
-| geology_deathvalley | 1.47 | 0.383 | 0.186 | 2.1 |
-| oraculo | 0.17 | 0.045 | 0.022 | 2.1 |
-| abismo | 2.44 | 0.661 | 0.309 | 2.1 |
-| geology_fraser | 1.88 | 0.674 | 0.238 | 2.8 |
-| topo_wetlands | 0.13 | 0.051 | 0.016 | 3.1 |
-| topo_canyon | 0.33 | 0.130 | 0.041 | 3.2 |
-| infinito | 0.18 | 0.073 | 0.022 | 3.3 |
-| topo_rockies | 0.27 | 0.112 | 0.034 | 3.3 |
-| topo_manhattan | 0.41 | 0.174 | 0.052 | 3.3 |
-| icemap | 0.07 | 0.031 | 0.008 | 3.7 |
-| vaccination_sites | 0.87 | 0.437 | 0.111 | 4.0 |
-| fractal | 0.09 | 0.052 | 0.011 | 4.6 |
-| park_valley_forge | 0.59 | 0.397 | 0.075 | 5.3 |
-| geology_michie | 0.24 | 0.174 | 0.030 | 5.8 |
-| scan_ankara_1924 | 0.32 | 0.263 | 0.041 | 6.5 |
-| babel:2 | 0.06 | 0.090 | 0.008 | 11.3 |
+| gigapixel | 17.43 | 1.973 | 2.207 | 0.9 |
+| enigma | 8.07 | 1.239 | 1.022 | 1.2 |
+| firmamento | 0.58 | 0.100 | 0.073 | 1.4 |
+| ovillo | 0.88 | 0.162 | 0.111 | 1.5 |
+| plan_mislata | 0.52 | 0.106 | 0.066 | 1.6 |
+| topo_scan_1984 | 0.53 | 0.113 | 0.067 | 1.7 |
+| cebolla | 7.16 | 1.596 | 0.906 | 1.8 |
+| malla | 0.81 | 0.180 | 0.102 | 1.8 |
+| park_north_manitou | 0.27 | 0.062 | 0.034 | 1.8 |
+| oraculo | 0.16 | 0.037 | 0.020 | 1.8 |
+| topo_canyon | 0.30 | 0.070 | 0.038 | 1.9 |
+| geology_deathvalley | 1.44 | 0.354 | 0.182 | 1.9 |
+| geology_arkansas | 1.85 | 0.459 | 0.234 | 2.0 |
+| topo_rockies | 0.26 | 0.068 | 0.032 | 2.1 |
+| abismo | 2.40 | 0.660 | 0.304 | 2.2 |
+| topo_manhattan | 0.36 | 0.099 | 0.046 | 2.2 |
+| infinito | 0.15 | 0.050 | 0.019 | 2.7 |
+| topo_wetlands | 0.11 | 0.038 | 0.014 | 2.7 |
+| geology_fraser | 1.81 | 0.653 | 0.229 | 2.9 |
+| vaccination_sites | 0.76 | 0.322 | 0.096 | 3.4 |
+| fractal | 0.08 | 0.037 | 0.010 | 3.8 |
+| icemap | 0.06 | 0.033 | 0.007 | 4.5 |
+| park_valley_forge | 0.59 | 0.413 | 0.075 | 5.5 |
+| geology_michie | 0.22 | 0.161 | 0.028 | 5.7 |
+| scan_ankara_1924 | 0.32 | 0.260 | 0.040 | 6.5 |
+| babel:2 | 0.06 | 0.080 | 0.008 | 10.5 |
 
 Within 1.5x: gigapixel, enigma, firmamento, ovillo. Too short to tell (guiones, babel): most of
 it is starting the program.
@@ -78,7 +78,10 @@ it is starting the program.
 ## Known not to be at the limit
 
 - **One thread reads the page** and the others wait for it: fraser,
-  vaccination, abismo, the topo maps. Much of it is allocating memory.
+  abismo, michie. Much of it is allocating memory.
+- **A batch waits for the one before it**, also to make its lines, which only
+  its drawing has to (`Surface::send`). One huge stroke or path is still
+  worked out by one core: vaccination, the topo maps.
 - **park_valley_forge**: groups that are not isolated, with opacity or a blend
   mode, still stop the queue (`Canvas::make_backdrop`, `element`).
 - **scan_ankara_1924**: one JPEG without a way to read it in parts, as far as
@@ -103,21 +106,21 @@ it is starting the program.
 
 ```
                       ours s   CPU s     MB   poppler s   MB   mean difference
-geology_arkansas        0.51    3.76    352        5.76   55   2.88
-geology_deathvalley     0.40    3.29    625        3.25   53   3.16
-geology_fraser          0.73    5.28    372        5.94   41   2.09
-geology_michie          0.18    0.41    169        2.38   60   66.13
-icemap                  0.04    0.14     74        0.17   35   4.32
-park_north_manitou      0.08    0.98    244        0.56   30   1.77
-park_valley_forge       0.43    1.09    557        0.89   67   1.71
-plan_mislata            0.12    1.47    129        1.31   31   1.36
-scan_ankara_1924        0.28    0.46    243        0.77   39   5.62
-topo_canyon             0.14    0.59    134        0.82   37   3.38
-topo_manhattan          0.18    0.70    149        0.89   48   1.95
-topo_rockies            0.13    0.50    132        0.71   37   2.27
-topo_scan_1984          0.13    1.86    262        1.00   31   2.87
-topo_wetlands           0.07    0.24    118        0.40   35   0.73
-vaccination_sites       0.45    1.53    336       87.51  157   1.31
+geology_arkansas        0.48    4.26    358        5.76   55   2.84
+geology_deathvalley     0.37    3.38    598        3.25   53   3.13
+geology_fraser          0.65    5.44    401        5.94   41   2.08
+geology_michie          0.17    0.42    168        2.38   60   66.13
+icemap                  0.03    0.14     74        0.17   35   4.32
+park_north_manitou      0.08    0.97    236        0.56   30   1.77
+park_valley_forge       0.42    1.08    572        0.89   67   1.71
+plan_mislata            0.13    1.53    129        1.31   31   1.36
+scan_ankara_1924        0.27    0.45    242        0.77   39   5.62
+topo_canyon             0.08    0.75    125        0.82   37   3.38
+topo_manhattan          0.11    0.86    140        0.89   48   1.95
+topo_rockies            0.08    0.58    115        0.71   37   2.27
+topo_scan_1984          0.13    1.83    250        1.00   31   2.87
+topo_wetlands           0.05    0.23     83        0.40   35   0.73
+vaccination_sites       0.33    1.88    340       87.51  157   1.31
 ```
 
 geology_michie differs because Poppler shows a photo whose parent layer is
