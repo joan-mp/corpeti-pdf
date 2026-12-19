@@ -65,8 +65,7 @@ impl Fallback {
             _ => HashMap::new(),
         };
         let encoding = font.get("Encoding").map(|o| doc.resolve(o));
-        let unicode_codes = encoding.as_ref().and_then(|o| o.as_name()).is_some_and(|n| n.starts_with(b"Uni") && (n.windows(4).any(|w| w == b"UCS2") || n.windows(5).any(|w| w == b"UTF16")));
-        let source = if unicode_codes {
+        let source = if encoding.as_ref().and_then(|o| o.as_name()).is_some_and(codes_are_unicode) {
             Source::Code
         } else {
             let info = cid_font.get("CIDSystemInfo").map(|o| doc.resolve(o));
@@ -112,8 +111,13 @@ impl Fallback {
     }
 }
 
+/// Whether the codes of a predefined CMap are UTF-16.
+pub(super) fn codes_are_unicode(cmap: &[u8]) -> bool {
+    cmap.starts_with(b"Uni") && (cmap.windows(4).any(|w| w == b"UCS2") || cmap.windows(5).any(|w| w == b"UTF16"))
+}
+
 /// CID to Unicode for an Adobe collection, from the system's tables.
-fn collection(ordering: &[u8]) -> Option<Arc<Vec<u32>>> {
+pub(super) fn collection(ordering: &[u8]) -> Option<Arc<Vec<u32>>> {
     static TABLES: Mutex<Vec<(&'static str, Option<Arc<Vec<u32>>>)>> = Mutex::new(Vec::new());
     let name = ["Japan1", "GB1", "CNS1", "Korea1"].into_iter().find(|n| n.as_bytes() == ordering)?;
     let mut t = TABLES.lock();
@@ -130,17 +134,28 @@ fn collection(ordering: &[u8]) -> Option<Arc<Vec<u32>>> {
 
 /// First character each code stands for.
 pub fn parse_to_unicode(data: &[u8]) -> HashMap<u32, u32> {
-    const MAX: usize = 1 << 17;
     let mut map = HashMap::new();
+    read_to_unicode(data, &mut |code, u, add| {
+        if let Some(c) = char::decode_utf16(u.iter().copied()).next().and_then(|c| c.ok()) {
+            map.insert(code, c as u32 + add);
+        }
+    });
+    map
+}
+
+/// Give `put` each code, the UTF-16 text it stands for, and what to add to
+/// the last character of it.
+pub(super) fn read_to_unicode(data: &[u8], put: &mut dyn FnMut(u32, &[u16], u32)) {
+    const MAX: usize = 1 << 17;
+    let mut count = 0;
     let mut p = Parser::new(data, 0);
     let mut args: Vec<Object> = Vec::new();
     let num = |o: &Object| o.as_str_bytes().map(|b| b.iter().take(4).fold(0u32, |a, &c| a << 8 | c as u32));
     let text = |o: &Object| {
         let b = o.as_str_bytes()?;
-        let u: Vec<u16> = if b.len() == 1 { vec![b[0] as u16] } else { b.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect() };
-        char::decode_utf16(u).next()?.ok().map(|c| c as u32)
+        Some(if b.len() == 1 { vec![b[0] as u16] } else { b.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect::<Vec<u16>>() })
     };
-    while map.len() < MAX {
+    while count < MAX {
         p.skip_ws();
         let Some(c) = p.peek() else { break };
         if matches!(c, b'/' | b'(' | b'<' | b'[') {
@@ -161,7 +176,8 @@ pub fn parse_to_unicode(data: &[u8]) -> HashMap<u32, u32> {
             b"endbfchar" => {
                 for a in args.as_chunks::<2>().0 {
                     if let (Some(c), Some(u)) = (num(&a[0]), text(&a[1])) {
-                        map.insert(c, u);
+                        put(c, &u, 0);
+                        count += 1;
                     }
                 }
                 args.clear();
@@ -172,11 +188,13 @@ pub fn parse_to_unicode(data: &[u8]) -> HashMap<u32, u32> {
                     let hi = hi.min(lo.saturating_add(0xffff));
                     if let Some(list) = a[2].as_array() {
                         for (c, o) in (lo..=hi).zip(list) {
-                            text(o).map(|u| map.insert(c, u));
+                            text(o).map(|u| put(c, &u, 0));
+                            count += 1;
                         }
                     } else if let Some(u) = text(&a[2]) {
                         for c in lo..=hi {
-                            map.insert(c, u + (c - lo));
+                            put(c, &u, c - lo);
+                            count += 1;
                         }
                     }
                 }
@@ -185,7 +203,6 @@ pub fn parse_to_unicode(data: &[u8]) -> HashMap<u32, u32> {
             _ => {}
         }
     }
-    map
 }
 
 #[cfg(test)]

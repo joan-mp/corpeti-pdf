@@ -5,6 +5,7 @@ pub mod cmap;
 pub mod encodings;
 pub mod glyphlist;
 mod fallback;
+mod text;
 pub mod std14;
 pub mod type1;
 
@@ -77,6 +78,9 @@ pub struct Font {
     cff: Option<Arc<cff::Cff>>,
     /// Set when a composite font is not embedded.
     fallback: Option<fallback::Fallback>,
+    /// What it was loaded from, and the text of its codes once asked for.
+    dict: Dict,
+    text: std::sync::OnceLock<text::CodeText>,
 }
 
 /// One decoded character.
@@ -139,11 +143,13 @@ impl Font {
         let r = |d: &Dict, k: &str| d.get(k).map(|o| doc.resolve(o));
         let subtype = r(dict, "Subtype").and_then(|o| o.as_name().map(|n| n.to_vec())).unwrap_or_default();
         let base = r(dict, "BaseFont").and_then(|o| o.as_name().map(|n| String::from_utf8_lossy(n).into_owned())).unwrap_or_default();
-        match subtype.as_slice() {
+        let mut f = match subtype.as_slice() {
             b"Type0" => Self::load_type0(doc, dict, base),
             b"Type3" => Self::load_type3(doc, dict, base),
             _ => Self::load_simple(doc, dict, base, &subtype),
-        }
+        }?;
+        f.dict = dict.clone();
+        Some(f)
     }
 
     fn blank(name: String, kind: Kind) -> Font {
@@ -171,6 +177,8 @@ impl Font {
             cff_cid_to_gid: None,
             cff: None,
             fallback: None,
+            dict: Dict::new(),
+            text: Default::default(),
         }
     }
 

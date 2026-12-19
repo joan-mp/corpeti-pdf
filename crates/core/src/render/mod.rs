@@ -310,6 +310,24 @@ impl Renderer {
         }
         Some(RenderedPage { width: w, height: h, pixmap })
     }
+
+    /// The text of a page and where it is. Pages that take too long give the
+    /// part found in time; cancelled ones, None.
+    pub fn text(&self, page: &Page, cancel: &Cancel) -> Option<crate::text::PageText> {
+        let (w, h) = page.size();
+        // The canvas only keeps track of clips: no need for detail.
+        let scale = (1000.0 / w.max(h)).min(1.0);
+        let (m, w, h) = page_matrix(page, scale);
+        let mut canvas = canvas::Canvas::new(w, h, None)?;
+        let start = std::time::Instant::now();
+        let check = || cancel.is_set() || start.elapsed().as_secs() >= 3;
+        let mut it = interp::Interp::new(&self.doc, &self.cache, &mut canvas, m, &check);
+        it.text = Some(Default::default());
+        it.run_page(page);
+        it.draw_annotations(page);
+        let text = it.text.take()?;
+        (!cancel.is_set()).then(|| text.finish(scale))
+    }
 }
 
 #[cfg(test)]
@@ -364,6 +382,49 @@ endstream endobj
 6 0 obj << /Subtype /Square /Rect [4 0 8 4] /IC [1 0 0] /BS << /W 0 >> >> endobj
 7 0 obj << /Subtype /Square /Rect [0 0 4 4] /IC [1 0 0] /F 2 >> endobj");
         assert_eq!([px[0], px[7], px[7 * 8], px[7 * 8 + 7]], [RED, WHITE, WHITE, RED]);
+    }
+
+    #[test]
+    fn text_comes_with_its_place_and_reads_in_lines() {
+        let text = |content: &str| {
+            let doc = Document::from_bytes(format!("%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj
+3 0 obj << /Type /Page /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /Font << /F 5 0 R /U 6 0 R >> >> >> endobj
+4 0 obj << /Length {} >> stream\n{content}\nendstream endobj
+5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding << /Differences [1 /fi /eacute] >> >> endobj
+6 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Courier /ToUnicode 7 0 R >> endobj
+7 0 obj << /Length 62 >> stream
+1 beginbfchar <41> <0058005900> endbfchar 1 beginbfrange <42>  
+endstream endobj", content.len()).into_bytes()).unwrap();
+            let page = doc.pages.page(&doc, 0).unwrap();
+            Renderer::new(doc).text(&page, &Cancel::default()).unwrap()
+        };
+        // Kerned pieces join, gaps are spaces, lower lines are new ones,
+        // invisible text counts and what is cut off does not.
+        let t = text("BT /F 10 Tf 10 80 Td [(He) 20 (llo)] TJ 40 0 Td (big) Tj -40 -12 Td 3 Tr (\\001x\\002) Tj 0 500 Td (off) Tj ET");
+        assert_eq!(t.text, "Hello big\nfixé");
+        let h = t.chars[0];
+        assert!((h.rect[0] - 10.0).abs() < 0.01 && (h.rect[2] - 16.0).abs() < 0.01, "{h:?}");
+        assert!(h.rect[1] < 14.0 && h.rect[3] > 20.0 && h.rect[3] < 23.0, "{h:?}");
+        assert_eq!(t.chars.iter().map(|c| c.line).max(), Some(1));
+        // Drawn twice to look bold: there once. Codes that stand for several.
+        let t = text("BT /F 10 Tf 10 80 Td (ab) Tj 0.3 0 Td (ab) Tj /U 10 Tf 30 0 Td (A) Tj ET");
+        assert_eq!(t.text, "ab XY");
+        assert_eq!(t.slice(1..4), "b XY");
+        assert_eq!(t.find("B x"), vec![1..3]);
+    }
+
+    #[test]
+    fn clips_of_the_page_do_not_cut_annotations() {
+        let px = draw("1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj
+3 0 obj << /Type /Page /MediaBox [0 0 8 8] /Contents 4 0 R /Annots [5 0 R] >> endobj
+4 0 obj << /Length 14 >> stream
+0 0 1 1 re W n
+endstream endobj
+5 0 obj << /Subtype /Square /Rect [4 0 8 4] /IC [1 0 0] /BS << /W 0 >> >> endobj");
+        assert_eq!(px[7 * 8 + 7], RED);
     }
 
     #[test]

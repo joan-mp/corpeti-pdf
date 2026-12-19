@@ -165,6 +165,14 @@ fn main() {
             eprintln!("{}x{} in {:.1} ms", w, h, t.elapsed().as_secs_f64() * 1e3);
             write_ppm(&args[4], &img.pixmap).unwrap();
         }
-        _ => eprintln!("usage: corpeti info FILE... | render FILE PAGE OUT.ppm [SIDE] | arena FILE SIDE PREFIX PAGE..."),
+        Some("text") if args.len() >= 4 => {
+            let doc = Document::open(&args[2]).expect("open");
+            let page = doc.pages.page(&doc, args[3].parse::<usize>().unwrap().saturating_sub(1)).expect("page");
+            let t = Instant::now();
+            let text = Renderer::new(doc).text(&page, &Cancel::default()).expect("text");
+            eprintln!("{} characters in {:.1} ms", text.chars.len(), t.elapsed().as_secs_f64() * 1e3);
+            let _ = std::io::stdout().write_all(text.text.as_bytes());
+        }
+        _ => eprintln!("usage: corpeti info FILE... | text FILE PAGE | render FILE PAGE OUT.ppm [SIDE] | arena FILE SIDE PREFIX PAGE..."),
     }
 }

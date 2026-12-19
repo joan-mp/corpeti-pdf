@@ -962,7 +962,7 @@ impl App {
                 };
                 let near = grow(vw / 16, vh / 8);
                 let old = b.parts.get(&p.page).filter(|o| o.scale == v.scale).map(|o| o.part);
-                old.filter(|o| o[0] <= near[0] && o[1] <= near[1] && o[0] + o[2] >= near[0] + near[2] && o[1] + o[3] >= near[1] + near[3]).unwrap_or_else(|| grow(vw / 4, vh / 2))
+                old.filter(|o| o[0] <= near[0] && o[1] <= near[1] && o[0] + o[2] >= near[0] + near[2] && o[1] + o[3] >= near[1] + near[3]).unwrap_or_else(|| grow(vw / 8, vh / 3))
             };
             let key = Part { page: p.page, scale: v.scale, part };
             parts.insert(p.page, key);

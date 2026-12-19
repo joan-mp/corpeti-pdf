@@ -153,6 +153,8 @@ pub struct Interp<'a> {
     /// How many of them do.
     hidden: u32,
     device_rect: Rect,
+    /// Collecting the text instead of drawing.
+    pub(super) text: Option<crate::text::Collector>,
 }
 
 fn blend_mode(o: &Object) -> BlendMode {
@@ -219,10 +221,13 @@ impl<'a> Interp<'a> {
             marked: Vec::new(),
             hidden: 0,
             device_rect: Rect::new(pr.x as f64, pr.y as f64, (pr.x + pr.w) as f64, (pr.y + pr.h) as f64),
+            text: None,
         }
     }
 
     pub fn run_page(&mut self, page: &Page) {
+        // Clips of the page itself end with it: annotations are not cut.
+        self.canvas.save();
         let contents = match page.dict.get("Contents") {
             Some(c) => self.doc.resolve(c),
             None => return,
@@ -720,7 +725,7 @@ impl<'a> Interp<'a> {
             self.path.close();
         }
         let path = std::mem::take(&mut self.path);
-        if !path.is_empty() && self.hidden == 0 && !self.canvas.clip_is_empty() {
+        if !path.is_empty() && self.hidden == 0 && self.text.is_none() && !self.canvas.clip_is_empty() {
             if fill {
                 self.fill_path(&path, rule);
             }
@@ -1025,7 +1030,15 @@ impl<'a> Interp<'a> {
             if let Some((_, vx, vy)) = down {
                 trm = Matrix::translate(-vx, -vy).then(&trm);
             }
-            if mode != 3 {
+            if let Some(t) = &mut self.text {
+                // The box of the character, in ems.
+                let (w, d) = if down.is_some() { (1.0, 0.0) } else { (ch.width / font.squeeze(ch.code).max(1e-6), 0.22) };
+                let c = self.canvas.clip_rect();
+                if self.hidden == 0 && !c.is_empty() {
+                    let clip = Rect::new(c.x as f64, c.y as f64, (c.x + c.w) as f64, (c.y + c.h) as f64);
+                    t.push(self.doc, &font, &ch, &trm, Rect::new(0.0, -d, w, 1.0 - d), &clip);
+                }
+            } else if mode != 3 {
                 self.draw_glyph(&font, ch.glyph, ch.code, &trm, mode);
             }
             let ws = if ch.is_space { self.gs.word_space } else { 0.0 };
@@ -1240,7 +1253,7 @@ impl<'a> Interp<'a> {
         // resolution bucket and composite the cached image ("impostor").
         let isolated = is_group
             && group.as_ref().and_then(|g| g.as_dict()).and_then(|g| g.get("I")).and_then(|o| self.doc.resolve(o).as_bool()).unwrap_or(false);
-        if let (true, Some(bb), Some(fid)) = (isolated && !self.canvas.special() && self.gs.transfer.is_none(), bbox, id) {
+        if let (true, Some(bb), Some(fid)) = (isolated && self.text.is_none() && !self.canvas.special() && self.gs.transfer.is_none(), bbox, id) {
             if self.gs.fill.pattern.is_none() && self.gs.stroke.pattern.is_none() && self.draw_impostor(s, fid, bb, &ctm, resources.clone()) {
                 return;
             }
@@ -1260,7 +1273,7 @@ impl<'a> Interp<'a> {
         self.base_ctm = ctm;
         let mut pushed_group = false;
         let knockout = is_group && group_knockout(self.doc, group.as_ref());
-        if is_group && (knockout || self.canvas.special() || isolated && self.form_blends(id, resources.as_deref()) || self.gs.blend != BlendMode::SourceOver || self.gs.fill_alpha < 1.0 || self.gs.smask.is_some()) {
+        if is_group && self.text.is_none() && (knockout || self.canvas.special() || isolated && self.form_blends(id, resources.as_deref()) || self.gs.blend != BlendMode::SourceOver || self.gs.fill_alpha < 1.0 || self.gs.smask.is_some()) {
             let b = bbox.map(|bb| ctm.transform_rect(&bb)).unwrap_or(self.device_rect);
             self.canvas.push_layer(
                 IRect::from_rect(&b),
@@ -1451,6 +1464,9 @@ impl<'a> Interp<'a> {
     }
 
     fn draw_image_stream(&mut self, s: &Arc<Stream>, id: Option<ObjRef>) {
+        if self.text.is_some() {
+            return;
+        }
         let ctm = self.gs.ctm;
         let db = ctm.transform_rect(&Rect::new(0.0, 0.0, 1.0, 1.0));
         let clip = self.canvas.clip_rect();
@@ -1495,7 +1511,7 @@ impl<'a> Interp<'a> {
     }
 
     fn draw_inline_image(&mut self, d: &Dict, data: &[u8]) {
-        if self.hidden > 0 {
+        if self.hidden > 0 || self.text.is_some() {
             return;
         }
         let (tw, th) = self.image_target();
@@ -1564,6 +1580,9 @@ impl<'a> Interp<'a> {
     // ------------------------------------------------------------------ shadings & patterns
 
     fn paint_shading_op(&mut self, s: &Object) {
+        if self.text.is_some() {
+            return;
+        }
         let res = self.res.last().cloned();
         let Some(sh) = Shading::parse(self.doc, s, res.as_deref()) else { return };
         let clip = self.canvas.clip_rect();
@@ -1844,6 +1863,9 @@ impl<'a> Interp<'a> {
     // ------------------------------------------------------------------ soft masks
 
     fn build_soft_mask(&mut self, sm: &Dict) -> Option<SoftMask> {
+        if self.text.is_some() {
+            return None;
+        }
         let g = self.doc.resolve(sm.get("G")?);
         let gs = g.as_stream()?.clone();
         let luminosity = sm.name("S") != Some(b"Alpha");

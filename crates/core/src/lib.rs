@@ -21,6 +21,7 @@ pub mod psc;
 pub mod render;
 mod mesh;
 pub mod shading;
+pub mod text;
 pub mod xref;
 
 pub use document::Document;
