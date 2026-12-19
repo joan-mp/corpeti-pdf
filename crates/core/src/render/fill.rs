@@ -514,7 +514,8 @@ impl Grid<'_> {
 /// Source-over of one premultiplied color over a row of pixels.
 #[derive(Clone, Copy)]
 pub struct SolidBlend {
-    c: [u8; 4],
+    /// RGBA as one word: written as bytes and read as a word, it stalls.
+    c: u32,
 }
 
 /// Rounded x / 255 for x <= 255 * 255.
@@ -528,7 +529,11 @@ impl SolidBlend {
     pub fn new(rgb: [f32; 3], alpha: f32) -> SolidBlend {
         let a = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
         let c = rgb.map(|v| (v.clamp(0.0, 1.0) * a as f32 + 0.5) as u8);
-        SolidBlend { c: [c[0], c[1], c[2], a as u8] }
+        SolidBlend { c: u32::from_le_bytes([c[0], c[1], c[2], a as u8]) }
+    }
+
+    pub fn opaque(&self) -> bool {
+        self.c >> 24 == 255
     }
 
     /// `dst` is RGBA; `mask` gives one more factor per pixel.
@@ -552,33 +557,30 @@ impl SolidBlend {
     }
 
     fn run(&self, dst: &mut [u8], k: u8) {
-        let s = self.c.map(|c| div255(c as u16 * k as u16) as u8);
-        if s[3] == 255 {
-            for d in dst.as_chunks_mut::<4>().0 {
-                *d = s;
-            }
-            return;
+        let s = scale(self.c, k as u32);
+        let px = dst.as_chunks_mut::<4>().0;
+        let inv = 255 - (s >> 24);
+        if inv == 0 {
+            return px.fill(s.to_le_bytes());
         }
-        let inv = 255 - s[3] as u16;
-        for d in dst.as_chunks_mut::<4>().0 {
-            for i in 0..4 {
-                d[i] = s[i] + div255(d[i] as u16 * inv) as u8;
-            }
+        for d in px {
+            *d = (s + scale(u32::from_le_bytes(*d), inv)).to_le_bytes();
         }
     }
 
     fn cells(&self, dst: &mut [u8], cov: &[u8]) {
-        let (d8, d) = dst.as_chunks_mut::<32>();
-        let (k8, k) = cov.as_chunks::<8>();
-        for (d, k) in d8.iter_mut().zip(k8) {
-            match u64::from_ne_bytes(*k) {
+        const N: usize = 16;
+        let (dn, d) = dst.as_chunks_mut::<{ N * 4 }>();
+        let (kn, k) = cov.as_chunks::<N>();
+        for (d, k) in dn.iter_mut().zip(kn) {
+            match u128::from_ne_bytes(*k) {
                 0 => {}
-                u64::MAX if self.c[3] == 255 => d.as_chunks_mut::<4>().0.fill(self.c),
+                u128::MAX if self.opaque() => d.as_chunks_mut::<4>().0.fill(self.c.to_le_bytes()),
                 _ => self.mix(d, k),
             }
         }
         if !k.is_empty() {
-            let (mut t, mut c) = ([0u8; 32], [0u8; 8]);
+            let (mut t, mut c) = ([0u8; N * 4], [0u8; N]);
             t[..d.len()].copy_from_slice(d);
             c[..k.len()].copy_from_slice(k);
             self.mix(&mut t, &c);
@@ -586,20 +588,36 @@ impl SolidBlend {
         }
     }
 
-    /// Eight pixels at once.
+    /// Sixteen pixels at once. Each is one 32-bit lane from start to end:
+    /// anything that gathers bytes of a pixel compiles to scalar code whose
+    /// small stores stall the wide load after them.
     #[inline(always)]
-    fn mix(&self, d: &mut [u8; 32], k: &[u8; 8]) {
-        let mut s = [0u16; 32];
-        let mut inv = [0u16; 32];
-        for i in 0..32 {
-            let k = k[i / 4] as u16;
-            s[i] = div255(self.c[i % 4] as u16 * k);
-            inv[i] = 255 - div255(self.c[3] as u16 * k);
+    fn mix(&self, d: &mut [u8; 64], k: &[u8; 16]) {
+        let c = self.c;
+        let px = d.as_chunks_mut::<4>().0;
+        let mut v = [0u32; 16];
+        for i in 0..16 {
+            v[i] = u32::from_le_bytes(px[i]);
         }
-        for i in 0..32 {
-            d[i] = (s[i] + div255(d[i] as u16 * inv[i])) as u8;
+        for i in 0..16 {
+            let s = scale(c, k[i] as u32);
+            v[i] = s + scale(v[i], 255 - (s >> 24));
+        }
+        for i in 0..16 {
+            px[i] = v[i].to_le_bytes();
         }
     }
+}
+
+/// The four bytes of a pixel times k / 255, rounded.
+#[inline(always)]
+pub fn scale(p: u32, k: u32) -> u32 {
+    const M: u32 = 0x00ff00ff;
+    let half = |v: u32| {
+        let v = v * k + 0x00800080;
+        (v + (v >> 8 & M)) >> 8 & M
+    };
+    half(p & M) | half(p >> 8 & M) << 8
 }
 
 #[cfg(test)]
@@ -687,6 +705,31 @@ mod tests {
             let mean = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / a.len() as f64;
             let simple = p.len() == 4;
             assert!(mean < 1.5 && (!simple || worst < 24), "case {case}: worst {worst} mean {mean}");
+        }
+    }
+
+    #[test]
+    fn blending_is_exact_for_every_value() {
+        for k in 0..=255u32 {
+            for v in 0..=255u32 {
+                let want = (v * k * 2 + 255) / 510;
+                assert_eq!(scale(v * 0x01010101, k), want * 0x01010101);
+                assert_eq!(div255((v * k) as u16) as u32, want);
+            }
+        }
+        // Any length and mix of coverages, against one pixel at a time.
+        let b = SolidBlend::new([0.9, 0.2, 0.5], 0.7);
+        for n in 0..70usize {
+            let cov: Vec<u8> = (0..n).map(|i| [0, 255, 13, 128, 200][(i / 20 + i % 3) % 5]).collect();
+            let old: Vec<u8> = (0..n * 4).map(|i| (i * 37 % 256) as u8).collect();
+            let mut new = old.clone();
+            b.cells(&mut new, &cov);
+            for i in 0..n {
+                let mut one = [0; 4];
+                one.copy_from_slice(&old[i * 4..i * 4 + 4]);
+                b.run(&mut one, cov[i]);
+                assert_eq!(new[i * 4..i * 4 + 4], one);
+            }
         }
     }
 
