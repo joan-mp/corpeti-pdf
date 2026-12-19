@@ -14,6 +14,7 @@ use crate::image::{decode_image, decode_image_cancellable, DecodedImage, ImageSo
 use crate::object::{Dict, ObjRef, Object, Stream};
 use crate::pages::Page;
 use crate::shading::{self, Shading};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tiny_skia::{BlendMode, FillRule, Paint, PathBuilder, Pixmap, Transform};
 
@@ -49,16 +50,35 @@ const MAX_DEPTH: u32 = 64;
 #[derive(Clone)]
 struct ColorState {
     cs: Arc<ColorSpace>,
-    comps: Vec<f64>,
     rgb: [f32; 3],
     pattern: Option<Object>,
 }
 
 impl ColorState {
     fn new(cs: ColorSpace) -> Self {
-        let comps = cs.initial_color();
-        let rgb = to_rgb32(&cs, &comps);
-        ColorState { cs: Arc::new(cs), comps, rgb, pattern: None }
+        let rgb = to_rgb32(&cs, &cs.initial_color());
+        ColorState { cs: Arc::new(cs), rgb, pattern: None }
+    }
+}
+
+/// The numbers among some operands, as many as a colour can have.
+struct Numbers([f64; 32], usize);
+
+impl Numbers {
+    fn of(args: &[Object]) -> Numbers {
+        let mut v = Numbers([0.0; 32], 0);
+        for x in args.iter().filter_map(|o| o.as_f64()).take(32) {
+            v.0[v.1] = x;
+            v.1 += 1;
+        }
+        v
+    }
+}
+
+impl std::ops::Deref for Numbers {
+    type Target = [f64];
+    fn deref(&self) -> &[f64] {
+        &self.0[..self.1]
     }
 }
 
@@ -123,6 +143,13 @@ impl GState {
     }
 }
 
+/// What names in the resources of the current stream stand for.
+#[derive(Default)]
+struct Named {
+    fonts: HashMap<Vec<u8>, Option<Arc<Font>>>,
+    colors: HashMap<Vec<u8>, ColorState>,
+}
+
 pub struct Interp<'a> {
     pub(super) doc: &'a Document,
     cache: &'a ResourceCache,
@@ -131,6 +158,7 @@ pub struct Interp<'a> {
     gs: GState,
     stack: Vec<(GState, usize)>,
     res: Vec<Arc<Dict>>,
+    named: Named,
     path: UPath,
     pending_clip: Option<FillRule>,
     tm: Matrix,
@@ -210,6 +238,7 @@ impl<'a> Interp<'a> {
             gs: GState::new(ctm),
             stack: Vec::new(),
             res: Vec::new(),
+            named: Named::default(),
             path: UPath::default(),
             pending_clip: None,
             tm: Matrix::IDENTITY,
@@ -244,7 +273,7 @@ impl<'a> Interp<'a> {
             _ => vec![],
         };
         if let Some(r) = &page.resources {
-            self.res.push(r.clone());
+            self.enter(r);
         }
         // Page-level transparency group: treated as the page itself.
         let contents = PageContents { doc: self.doc, streams: streams.iter(), current: None };
@@ -290,7 +319,7 @@ impl<'a> Interp<'a> {
         self.res.extend(res.cloned());
         let f = self.load_font(name);
         if res.is_some() {
-            self.res.pop();
+            self.leave();
         }
         f
     }
@@ -306,8 +335,19 @@ impl<'a> Interp<'a> {
         self.res.extend(res);
         self.run(&mut ContentLexer::from_bytes(ops));
         if pushed {
-            self.res.pop();
+            self.leave();
         }
+    }
+
+    /// Names stand for what is in `r` first.
+    fn enter(&mut self, r: &Arc<Dict>) {
+        self.res.push(r.clone());
+        self.named = Named::default();
+    }
+
+    fn leave(&mut self) {
+        self.res.pop();
+        self.named = Named::default();
     }
 
     fn lookup(&self, cat: &str, name: &[u8]) -> Option<Object> {
@@ -538,8 +578,14 @@ impl<'a> Interp<'a> {
                     return;
                 }
                 if let Some(o) = a.first() {
-                    let cs = ColorSpace::parse(self.doc, o, self.res.last().map(|r| &**r)).unwrap_or(ColorSpace::Gray);
-                    let st = ColorState::new(cs);
+                    let known = o.as_name().and_then(|n| self.named.colors.get(n)).cloned();
+                    let st = known.unwrap_or_else(|| {
+                        let st = ColorState::new(ColorSpace::parse(self.doc, o, self.res.last().map(|r| &**r)).unwrap_or(ColorSpace::Gray));
+                        if let Object::Name(n) = o {
+                            self.named.colors.insert(n.as_bytes().to_vec(), st.clone());
+                        }
+                        st
+                    });
                     if op == b"CS" {
                         self.gs.stroke = st;
                     } else {
@@ -553,19 +599,17 @@ impl<'a> Interp<'a> {
                 }
                 let stroke = op[0] == b'S';
                 let target = if stroke { &mut self.gs.stroke } else { &mut self.gs.fill };
-                let nums: Vec<f64> = a.iter().filter_map(|o| o.as_f64()).collect();
+                let nums = Numbers::of(a);
                 if let Some(name) = a.last().and_then(|o| o.as_name()) {
                     // Pattern.
                     let pat = self.lookup("Pattern", name);
                     let target = if stroke { &mut self.gs.stroke } else { &mut self.gs.fill };
                     target.pattern = pat;
-                    target.comps = nums;
                     if let ColorSpace::Pattern { under: Some(u) } = &*target.cs.clone() {
-                        target.rgb = to_rgb32(u, &target.comps);
+                        target.rgb = to_rgb32(u, &nums);
                     }
                 } else {
-                    target.comps = nums;
-                    target.rgb = to_rgb32(&target.cs, &target.comps);
+                    target.rgb = to_rgb32(&target.cs, &nums);
                     target.pattern = None;
                 }
             }
@@ -573,14 +617,13 @@ impl<'a> Interp<'a> {
                 if self.no_color {
                     return;
                 }
-                let cs = match op {
-                    b"G" | b"g" => ColorSpace::Gray,
-                    b"RG" | b"rg" => ColorSpace::Rgb,
-                    _ => ColorSpace::Cmyk,
-                };
-                let comps: Vec<f64> = a.iter().filter_map(|o| o.as_f64()).collect();
-                let rgb = to_rgb32(&cs, &comps);
-                let st = ColorState { cs: Arc::new(cs), comps, rgb, pattern: None };
+                static DEVICE: std::sync::LazyLock<[Arc<ColorSpace>; 3]> = std::sync::LazyLock::new(|| [ColorSpace::Gray, ColorSpace::Rgb, ColorSpace::Cmyk].map(Arc::new));
+                let cs = &DEVICE[match op {
+                    b"G" | b"g" => 0,
+                    b"RG" | b"rg" => 1,
+                    _ => 2,
+                }];
+                let st = ColorState { cs: cs.clone(), rgb: to_rgb32(cs, &Numbers::of(a)), pattern: None };
                 if op[0].is_ascii_uppercase() {
                     self.gs.stroke = st;
                 } else {
@@ -660,7 +703,7 @@ impl<'a> Interp<'a> {
                 if let Some(arr) = a.first().and_then(|o| o.as_array()) {
                     for item in arr.iter() {
                         match item {
-                            Object::String(s) => self.show_text(s),
+                            Object::String(s) => self.show_text(s.as_bytes()),
                             o => {
                                 if let Some(v) = o.as_f64() {
                                     let tx = -v / 1000.0 * self.gs.font_size * self.gs.hscale;
@@ -1074,11 +1117,16 @@ impl<'a> Interp<'a> {
     }
 
     fn load_font(&mut self, name: &[u8]) -> Option<Arc<Font>> {
-        match self.lookup("Font", name)? {
-            Object::Ref(r) => self.load_font_ref(r),
-            Object::Dict(d) => Font::load(self.doc, &d).map(Arc::new),
-            _ => None,
+        if let Some(f) = self.named.fonts.get(name) {
+            return f.clone();
         }
+        let f = match self.lookup("Font", name) {
+            Some(Object::Ref(r)) => self.load_font_ref(r),
+            Some(Object::Dict(d)) => Font::load(self.doc, &d).map(Arc::new),
+            _ => None,
+        };
+        self.named.fonts.insert(name.to_vec(), f.clone());
+        f
     }
 
     fn show_text(&mut self, s: &[u8]) {
@@ -1277,14 +1325,14 @@ impl<'a> Interp<'a> {
             self.gs.stroke_alpha = self.gs.fill_alpha;
         }
         if let Some(r) = &t3.resources {
-            self.res.push(r.clone());
+            self.enter(r);
         }
         self.depth += 1;
         let lex = ContentLexer::from_bytes(data);
         self.run(&mut crate::content::PipedOps::lexing(lex));
         self.depth -= 1;
         if t3.resources.is_some() {
-            self.res.pop();
+            self.leave();
         }
         if let Some((g, d)) = self.stack.pop() {
             self.gs = g;
@@ -1412,7 +1460,7 @@ impl<'a> Interp<'a> {
             self.gs.smask = None;
         }
         if let Some(r) = &resources {
-            self.res.push(r.clone());
+            self.enter(r);
         }
         if let Some(r) = id {
             self.forms.push(r);
@@ -1430,7 +1478,7 @@ impl<'a> Interp<'a> {
             self.forms.pop();
         }
         if resources.is_some() {
-            self.res.pop();
+            self.leave();
         }
         if pushed_group {
             self.canvas.pop_group();
@@ -2058,7 +2106,7 @@ impl<'a> Interp<'a> {
         let saved_base = self.base_ctm;
         self.base_ctm = ctm;
         if let Some(r) = &resources {
-            self.res.push(r.clone());
+            self.enter(r);
         }
         if let Some(r) = id {
             self.forms.push(r);
@@ -2071,7 +2119,7 @@ impl<'a> Interp<'a> {
             self.forms.pop();
         }
         if resources.is_some() {
-            self.res.pop();
+            self.leave();
         }
         self.base_ctm = saved_base;
         if let Some((g, d)) = self.stack.pop() {

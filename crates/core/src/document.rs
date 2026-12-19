@@ -611,7 +611,7 @@ fn decrypt_dict(d: &Dict, c: &Decryptor, id: ObjRef) -> Dict {
 
 fn decrypt_strings(o: Object, c: &Decryptor, id: ObjRef) -> Object {
     match o {
-        Object::String(s) => Object::String(Arc::from(c.decrypt_string(id, &s))),
+        Object::String(s) => Object::String(crate::object::Str::new(&c.decrypt_string(id, s.as_bytes()))),
         Object::Array(a) => Object::Array(Arc::new(a.iter().map(|x| decrypt_strings(x.clone(), c, id)).collect())),
         Object::Dict(d) => Object::Dict(Arc::new(decrypt_dict(&d, c, id))),
         Object::Stream(s) => {

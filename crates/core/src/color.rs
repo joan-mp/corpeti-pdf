@@ -209,7 +209,7 @@ impl ColorSpace {
                         let hival = doc.resolve(a.get(2)?).as_i64()?.clamp(0, 255) as usize;
                         let lk = doc.resolve(a.get(3)?);
                         let lookup: Vec<u8> = match &lk {
-                            Object::String(s) => s.to_vec(),
+                            Object::String(s) => s.as_bytes().to_vec(),
                             Object::Stream(s) => doc.decode_stream(s).ok()?,
                             _ => return None,
                         };

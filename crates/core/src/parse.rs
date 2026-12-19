@@ -1,7 +1,7 @@
 //! Lexer and object parser over a byte slice (normally the memory-mapped file).
 
 use crate::error::{Error, Result};
-use crate::object::{Dict, Name, ObjRef, Object};
+use crate::object::{Str, Dict, Name, ObjRef, Object};
 use std::sync::Arc;
 
 pub const MAX_DEPTH: u32 = 256;
@@ -257,6 +257,22 @@ impl<'a> Parser<'a> {
         Name::new(&out)
     }
 
+    fn parse_string(&mut self) -> Str {
+        // Most are short and stand for themselves.
+        let rest = &self.data[self.pos + 1..];
+        for (i, &c) in rest.iter().take(64).enumerate() {
+            match c {
+                b')' => {
+                    self.pos += i + 2;
+                    return Str::new(&rest[..i]);
+                }
+                b'(' | b'\\' | b'\r' => break,
+                _ => {}
+            }
+        }
+        Str::new(&self.parse_literal_string())
+    }
+
     pub fn parse_literal_string(&mut self) -> Vec<u8> {
         let d = self.data;
         let mut p = self.pos + 1;
@@ -364,13 +380,13 @@ impl<'a> Parser<'a> {
         };
         match c {
             b'/' => Ok(Object::Name(self.parse_name())),
-            b'(' => Ok(Object::String(Arc::from(self.parse_literal_string()))),
+            b'(' => Ok(Object::String(self.parse_string())),
             b'<' => {
                 if d.get(self.pos + 1) == Some(&b'<') {
                     self.pos += 2;
                     Ok(Object::Dict(Arc::new(self.parse_dict_body(depth)?)))
                 } else {
-                    Ok(Object::String(Arc::from(self.parse_hex_string())))
+                    Ok(Object::String(Str::new(&self.parse_hex_string())))
                 }
             }
             b'[' => {

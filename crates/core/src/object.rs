@@ -19,6 +19,9 @@ impl ObjRef {
 
 const INLINE: usize = 22;
 
+/// Strings are stored like names: most of those in content are short.
+pub type Str = Name;
+
 /// A PDF name without the leading slash. Names up to 22 bytes are stored inline.
 #[derive(Clone)]
 pub enum Name {
@@ -193,7 +196,7 @@ pub enum Object {
     Bool(bool),
     Int(i64),
     Real(f64),
-    String(Arc<[u8]>),
+    String(Str),
     Name(Name),
     Array(Arc<Vec<Object>>),
     Dict(Arc<Dict>),
@@ -237,7 +240,7 @@ impl Object {
     }
     pub fn as_str_bytes(&self) -> Option<&[u8]> {
         match self {
-            Object::String(s) => Some(s),
+            Object::String(s) => Some(s.as_bytes()),
             _ => None,
         }
     }
@@ -286,7 +289,7 @@ impl fmt::Debug for Object {
             Object::Bool(b) => write!(f, "{b}"),
             Object::Int(i) => write!(f, "{i}"),
             Object::Real(r) => write!(f, "{r}"),
-            Object::String(s) => write!(f, "({})", String::from_utf8_lossy(s)),
+            Object::String(s) => write!(f, "({})", String::from_utf8_lossy(s.as_bytes())),
             Object::Name(n) => write!(f, "{n:?}"),
             Object::Array(a) => {
                 f.write_str("[")?;
