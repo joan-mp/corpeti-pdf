@@ -5,7 +5,7 @@
 //! the queue first.
 
 use super::canvas::{IRect, SoftMask};
-use super::clip::{Clip, Sheet, Walk, WALK};
+use super::clip::{Clip, Sheet, Walk, MAX_CHAIN, WALK};
 use super::fill::{div255, Colors, Ink, Cov, Line, Scratch, Shape, SolidBlend};
 use super::later::{after, Due, Later, Soon};
 use super::sample::{Drawn, Image, Place, Samples, Texels};
@@ -129,8 +129,6 @@ const SHARE: usize = 512;
 const MAX_MASKS: usize = 64;
 /// Bytes of pictures and masks.
 const MAX_PIXELS: usize = 64 << 20;
-/// Steps between clips that are kept whole.
-const MAX_STEPS: u32 = 64;
 
 pub struct Surface {
     size: (u32, u32),
@@ -237,6 +235,8 @@ impl Surface {
     fn send(&mut self) {
         self.wait();
         let mut w = std::mem::replace(&mut self.waiting, std::mem::take(&mut self.spare));
+        // Clips that come from it know from now on.
+        w.clips.last().map(|c| c.settles());
         let mut pix = self.pix.take().unwrap();
         let due = std::mem::take(&mut w.due);
         let busy = Busy::default();
@@ -319,8 +319,8 @@ impl Surface {
 
     /// There is a new clip.
     pub fn clipped(&mut self, c: &Arc<Clip>) {
-        // Chains must not grow for ever, even if nothing is drawn.
-        if c.chain > MAX_LINES {
+        // Even if nothing is drawn.
+        if c.chain > MAX_CHAIN {
             self.waiting.clips.push(c.clone());
             self.send();
         }
@@ -351,8 +351,7 @@ impl Waiting {
         };
         let (items, masks, clips) = (&self.items, &self.masks, &self.clips);
         let all = Queue { items, lines: &lines, masks, clips, w };
-        // Chains of clips must not grow for ever: keep the last one whole.
-        let last = clips.last().filter(|c| (c.steps > MAX_STEPS || c.chain > MAX_LINES) && !c.is_whole());
+        let last = clips.last().filter(|c| c.settles());
         let mut sheet = last.map(|_| Sheet::new((w as u32, h as u32)));
         let px = pix.data_mut();
         if small && last.is_none() {

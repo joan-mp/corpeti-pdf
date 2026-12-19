@@ -34,6 +34,8 @@ pub struct Clip {
     pub chain: usize,
     /// Something may go on from here again.
     fork: AtomicBool,
+    /// It is going to be worked out for the whole layer.
+    settled: AtomicBool,
     whole: OnceLock<Whole>,
 }
 
@@ -55,7 +57,7 @@ impl Drop for Clip {
 
 impl Clip {
     fn new(rect: IRect, size: (u32, u32)) -> Clip {
-        Clip { rect, size, parent: Mutex::new(None), path: None, soft: true, shape: OnceLock::new(), steps: 0, lines: 0, chain: 0, fork: AtomicBool::new(false), whole: OnceLock::new() }
+        Clip { rect, size, parent: Mutex::new(None), path: None, soft: true, shape: OnceLock::new(), steps: 0, lines: 0, chain: 0, fork: AtomicBool::new(false), settled: AtomicBool::new(false), whole: OnceLock::new() }
     }
 
     /// All of `rect`, in a layer of `size`.
@@ -65,7 +67,7 @@ impl Clip {
 
     /// The part of `self` inside `path`, which lies within `rect`.
     pub fn cut(self: &Arc<Clip>, path: UPath, m: Matrix, even_odd: bool, soft: bool, rect: IRect) -> Arc<Clip> {
-        let (steps, chain) = if self.whole.get().is_some() { (1, 0) } else { (self.steps + 1, self.chain) };
+        let (steps, chain) = if self.is_whole() || self.settled.load(Ordering::Relaxed) { (1, 0) } else { (self.steps + 1, self.chain) };
         let lines = path.len() * 8;
         let mut c = Self::new(rect.intersect(&self.rect), self.size);
         c.parent = Mutex::new(Some(self.clone()));
@@ -85,6 +87,15 @@ impl Clip {
             let (p, m, eo) = self.path.as_ref().unwrap();
             (Shape::new(p.segments(), m, self.rect, *eo, &mut lines), lines)
         })
+    }
+
+    /// Whether to work it out for the whole layer, so that others can start
+    /// from there: chains must not grow for ever.
+    pub fn settles(&self) -> bool {
+        if self.steps > MAX_STEPS || self.chain > MAX_CHAIN {
+            self.settled.store(true, Ordering::Relaxed);
+        }
+        self.settled.load(Ordering::Relaxed) && !self.is_whole()
     }
 
     /// Coverage of the whole layer.
@@ -125,6 +136,9 @@ fn mask(cov: Vec<u8>, size: (u32, u32)) -> Arc<Mask> {
 }
 
 const BAND: usize = 32;
+/// Steps, and lines of all of them, between clips that are kept whole.
+const MAX_STEPS: u32 = 64;
+pub const MAX_CHAIN: usize = 1 << 18;
 
 /// Room for a whole layer.
 pub struct Sheet {
