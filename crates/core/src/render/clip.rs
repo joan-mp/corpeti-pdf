@@ -70,23 +70,6 @@ impl Clip {
         Arc::new(c)
     }
 
-    /// The same in a layer that covers `r` of this one's.
-    pub fn crop(self: &Arc<Clip>, r: IRect) -> Arc<Clip> {
-        let from = self.work_out();
-        let (w, h, lw) = (r.w as usize, r.h as usize, self.size.0 as usize);
-        let v = r.intersect(&IRect { x: 0, y: 0, w: self.size.0 as i32, h: self.size.1 as i32 });
-        let (mut cov, mut samples) = (vec![0; w * h], vec![0; w * h]);
-        for y in v.y..v.y + v.h {
-            let a = y as usize * lw + v.x as usize;
-            let b = (y - r.y) as usize * w + (v.x - r.x) as usize;
-            cov[b..b + v.w as usize].copy_from_slice(&from.mask.data()[a..a + v.w as usize]);
-            samples[b..b + v.w as usize].copy_from_slice(&from.samples[a..a + v.w as usize]);
-        }
-        let c = Self::new(IRect { x: 0, y: 0, ..r }, (r.w as u32, r.h as u32));
-        let _ = c.whole.set(Whole { mask: mask(cov, c.size), samples });
-        Arc::new(c)
-    }
-
     /// Something may draw with this clip again after others cut it.
     pub fn keep(&self) {
         self.fork.store(true, Ordering::Relaxed);

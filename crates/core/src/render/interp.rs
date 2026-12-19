@@ -3,7 +3,6 @@
 use super::canvas::{Canvas, IRect, LayerKind, SoftMask};
 use super::path::{Seg, UPath};
 use super::ResourceCache;
-use rayon::prelude::*;
 use crate::color::ColorSpace;
 use crate::content::{ContentLexer, OpStream};
 use crate::document::Document;
@@ -1553,6 +1552,13 @@ impl<'a> Interp<'a> {
         }
         // Image pixels -> form space -> device.
         let img_to_dev = Matrix::new(1.0 / r, 0.0, 0.0, -1.0 / r, bb.x0, bb.y1).then(ctm);
+        if self.gs.blend == BlendMode::SourceOver {
+            let mut p = UPath::default();
+            p.rect(bb.x0, bb.y0, bb.width(), bb.height());
+            let (sm, size) = (self.gs.smask.clone(), (img.width(), img.height()));
+            self.canvas.fill_image(&p, ctm, img, size, &img_to_dev, true, self.gs.fill_alpha, sm.as_ref());
+            return true;
+        }
         let mut paint = Paint::default();
         paint.shader = tiny_skia::Pattern::new(img.as_ref().as_ref(), tiny_skia::SpreadMode::Pad, tiny_skia::FilterQuality::Bilinear, self.gs.fill_alpha, ts_of(&img_to_dev));
         paint.anti_alias = true;
@@ -1690,11 +1696,11 @@ impl<'a> Interp<'a> {
         let (tw, th) = self.image_target(&self.gs.ctm);
         let res = self.res.last().cloned();
         if let Some(img) = decode_image(self.doc, ImageSource::Inline(d, data), res.as_deref(), Some((tw, th))) {
-            self.draw_decoded_image(&img);
+            self.draw_decoded_image(&Arc::new(img));
         }
     }
 
-    fn draw_decoded_image(&mut self, img: &DecodedImage) {
+    fn draw_decoded_image(&mut self, img: &Arc<DecodedImage>) {
         let (w, h) = (img.width, img.height);
         let ctm = self.gs.ctm;
         let mut p = UPath::default();
@@ -1719,7 +1725,6 @@ impl<'a> Interp<'a> {
             self.out_pixels(&mut data);
             own = Some(data);
         }
-        let Some(pm) = tiny_skia::PixmapRef::from_bytes(own.as_deref().unwrap_or(&img.rgba), w, h) else { return };
         // Image space: unit square, first row at the top.
         let [u0, v0, u1, v1] = img.part;
         let (pw, ph) = ((u1 - u0) / w as f64, (v1 - v0) / h as f64);
@@ -1727,6 +1732,27 @@ impl<'a> Interp<'a> {
         // Much enlarged samples show as the squares they are.
         let blocky = !img.interpolate && ctm.a.hypot(ctm.b) * pw >= 4.0 && ctm.c.hypot(ctm.d) * ph >= 4.0;
         let quality = if blocky { tiny_skia::FilterQuality::Nearest } else { tiny_skia::FilterQuality::Bilinear };
+        if !patterned && self.gs.blend == BlendMode::SourceOver {
+            let sm = self.gs.smask.clone();
+            let px: Arc<dyn super::sample::Texels> = match own {
+                Some(v) => Arc::new(v),
+                None => img.clone(),
+            };
+            // Upright images paint every pixel they touch. Where two of them
+            // meet, what is behind would show through soft edges.
+            let upright = ctm.b.abs() + ctm.c.abs() < 1e-6 || ctm.a.abs() + ctm.d.abs() < 1e-6;
+            let (p, to) = if upright && !img.stencil {
+                let r = p.device_bounds(&ctm);
+                let (x, y) = ((r.x0 + 0.02).floor(), (r.y0 + 0.02).floor());
+                let mut p = UPath::default();
+                p.rect(x, y, ((r.x1 - 0.02).ceil() - x).max(1.0), ((r.y1 - 0.02).ceil() - y).max(1.0));
+                (p, Matrix::IDENTITY)
+            } else {
+                (p, ctm)
+            };
+            return self.canvas.fill_image(&p, &to, px, (w, h), &im, !blocky, self.gs.fill_alpha, sm.as_ref());
+        }
+        let Some(pm) = tiny_skia::PixmapRef::from_bytes(own.as_deref().unwrap_or(&img.rgba), w, h) else { return };
         let mut paint = Paint::default();
         paint.anti_alias = true;
         let sm = self.gs.smask.clone();

@@ -102,9 +102,6 @@ impl Shape {
     }
 
     /// Rough drawing time in nanoseconds.
-    pub fn cost(&self) -> usize {
-        self.lines.len() * 20 + self.rows.len() * (20 + self.w / 32)
-    }
 
     /// Rasterize the given rows, calling `emit(x, y, n, coverage)` left to
     /// right, top to bottom. Uncovered runs are not reported.
@@ -597,37 +594,51 @@ impl Ink for Colors<'_> {
         Colors { px: &self.px[i..], ..*self }
     }
     fn blend(&self, dst: &mut [u8], cov: Cov, mask: Option<&[u8]>) {
-        const N: usize = 16;
-        let dst = dst.as_chunks_mut::<4>().0;
-        let src = &self.px[..dst.len()];
-        for (b, (d, s)) in dst.chunks_mut(N).zip(src.chunks(N)).enumerate() {
-            let (n, at) = (d.len(), b * N);
-            let mut k = [0u32; N];
-            match cov {
-                Cov::Run(_, c) => k.fill(c as u32),
-                Cov::Cells(c) => k.iter_mut().zip(&c[at..at + n]).for_each(|(k, &c)| *k = c as u32),
+        mix_colors(dst, cov, mask, self.alpha, |at, out| {
+            let s = &self.px[at..];
+            match s.first_chunk() {
+                Some(s) => *out = *s,
+                None => out[..s.len()].copy_from_slice(s),
             }
-            if let Some(m) = mask {
-                k.iter_mut().zip(&m[at..at + n]).for_each(|(k, &m)| *k = div255(*k as u16 * m as u16) as u32);
+        });
+    }
+}
+
+/// Source-over of pixels that `read` gives, sixteen from some place on.
+#[inline(always)]
+pub fn mix_colors(dst: &mut [u8], cov: Cov, mask: Option<&[u8]>, alpha: u8, read: impl Fn(usize, &mut [[u8; 4]; 16])) {
+    const N: usize = 16;
+    for (b, d) in dst.as_chunks_mut::<4>().0.chunks_mut(N).enumerate() {
+        let (n, at) = (d.len(), b * N);
+        let mut k = [0u32; N];
+        match cov {
+            Cov::Run(_, c) => k.fill(c as u32),
+            Cov::Cells(c) => k.iter_mut().zip(&c[at..at + n]).for_each(|(k, &c)| *k = c as u32),
+        }
+        if let Some(m) = mask {
+            k.iter_mut().zip(&m[at..at + n]).for_each(|(k, &m)| *k = div255(*k as u16 * m as u16) as u32);
+        }
+        if k == [0; N] {
+            continue;
+        }
+        if alpha != 255 {
+            k.iter_mut().for_each(|k| *k = div255(*k as u16 * alpha as u16) as u32);
+        }
+        let mut s = [[0u8; 4]; N];
+        read(at, &mut s);
+        let mix = |d: &mut [[u8; 4]; N]| {
+            for i in 0..N {
+                let s = scale(u32::from_le_bytes(s[i]), k[i]);
+                d[i] = (s + scale(u32::from_le_bytes(d[i]), 255 - (s >> 24))).to_le_bytes();
             }
-            if self.alpha != 255 {
-                k.iter_mut().for_each(|k| *k = div255(*k as u16 * self.alpha as u16) as u32);
-            }
-            let mix = |d: &mut [[u8; 4]; N], s: &[[u8; 4]; N]| {
-                for i in 0..N {
-                    let s = scale(u32::from_le_bytes(s[i]), k[i]);
-                    d[i] = (s + scale(u32::from_le_bytes(d[i]), 255 - (s >> 24))).to_le_bytes();
-                }
-            };
-            if let (Ok(d), Ok(s)) = ((&mut *d).try_into(), s.try_into()) {
-                mix(d, s);
-            } else {
-                let (mut td, mut ts) = ([[0; 4]; N], [[0; 4]; N]);
-                td[..n].copy_from_slice(d);
-                ts[..n].copy_from_slice(s);
-                mix(&mut td, &ts);
-                d.copy_from_slice(&td[..n]);
-            }
+        };
+        if let Ok(d) = (&mut *d).try_into() {
+            mix(d);
+        } else {
+            let mut t = [[0; 4]; N];
+            t[..n].copy_from_slice(d);
+            mix(&mut t);
+            d.copy_from_slice(&t[..n]);
         }
     }
 }

@@ -7,6 +7,7 @@ pub mod path;
 mod annots;
 mod fill;
 mod layers;
+mod sample;
 mod surface;
 mod tile;
 pub mod raster;

@@ -7,6 +7,7 @@
 use super::canvas::IRect;
 use super::clip::{Clip, Sheet, Walk, WALK};
 use super::fill::{Colors, Ink, Cov, Line, Scratch, Shape, SolidBlend};
+use super::sample::{Image, Samples, Texels};
 use super::path::{Piece, UPath};
 use super::GlyphMask;
 use crate::geom::Matrix;
@@ -43,12 +44,13 @@ struct Item {
 pub enum Paint {
     Solid(SolidBlend),
     Pixels(Picture),
+    Image(Image),
 }
 
 /// Premultiplied pixels for a rectangle of the layer.
 #[derive(Clone)]
 pub struct Picture {
-    pub px: Arc<Vec<u8>>,
+    pub px: Arc<dyn Texels>,
     pub rect: IRect,
     pub alpha: u8,
 }
@@ -207,7 +209,10 @@ impl Surface {
             }
         }
         if let Paint::Pixels(p) = &item.ink {
-            w.pixels += p.px.len();
+            w.pixels += p.px.rgba().len();
+        }
+        if let Paint::Image(i) = &item.ink {
+            w.pixels += i.px.rgba().len();
         }
         w.items.push(item);
         w.cost += cost;
@@ -427,7 +432,7 @@ impl Item {
     fn solid(&self) -> Option<&SolidBlend> {
         match &self.ink {
             Paint::Solid(b) => Some(b),
-            Paint::Pixels(_) => None,
+            _ => None,
         }
     }
 
@@ -442,13 +447,14 @@ impl Item {
         match &self.ink {
             Paint::Solid(b) => self.draw_in(|_, _, _| *b, s, k, q, px, top, bottom),
             Paint::Pixels(p) => {
-                let (all, w) = (p.px.as_chunks::<4>().0, p.rect.w as usize);
+                let (all, w) = (p.px.rgba().as_chunks::<4>().0, p.rect.w as usize);
                 let ink = |x: usize, y: usize, n: usize| {
                     let o = (y - p.rect.y as usize) * w + x - p.rect.x as usize;
                     Colors { px: &all[o..o + n], alpha: p.alpha }
                 };
                 self.draw_in(ink, s, k, q, px, top, bottom)
             }
+            Paint::Image(i) => self.draw_in(|x, y, _| Samples::new(i, x, y), s, k, q, px, top, bottom),
         }
     }
 

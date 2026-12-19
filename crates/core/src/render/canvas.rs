@@ -4,6 +4,7 @@
 use super::clip::Clip;
 use super::fill::SolidBlend;
 use super::path::UPath;
+use super::sample::{Image, Texels};
 use super::surface::{Paint as Ink, Picture, Surface, Through};
 use crate::geom::Matrix;
 use std::sync::Arc;
@@ -303,7 +304,10 @@ impl Canvas {
         let e = on_empty(mask);
         // Its shape: alpha with every opacity taken out.
         let shape: Vec<u8> = match shape {
-            Some(s) => s.to_vec(),
+            Some(s) => match self.draw_mask(None).map(crop) {
+                Some(m) => s.iter().zip(m.data()).map(|(&s, &m)| div255(s as u32 * m as u32) as u8).collect(),
+                None => s.to_vec(),
+            },
             None if opacity <= 0.0 => vec![0; (r.w * r.h) as usize],
             None => {
                 let full = smask.map(|_| {
@@ -451,33 +455,38 @@ impl Canvas {
     /// Fill a path with a solid color, normal blending.
     #[allow(clippy::too_many_arguments)]
     pub fn fill_solid(&mut self, path: &UPath, m: &Matrix, bounds: IRect, even_odd: bool, rgb: [f32; 3], alpha: f32, smask: Option<&Arc<SoftMask>>) {
-        let Some((r, mask)) = self.solid_target(bounds, smask) else { return };
-        let fill = |s: &mut Surface, (ox, oy): (i32, i32), through| {
-            let m = m.then(&Matrix::translate(-ox as f64, -oy as f64));
-            s.fill(path, &m, IRect { x: r.x - ox, y: r.y - oy, ..r }, even_odd, Ink::Solid(SolidBlend::new(rgb, alpha)), through);
-        };
-        if self.special() {
-            return self.element(r, alpha, BlendMode::SourceOver, smask, None, &|s, o, _, mask| fill(s, o, mask.cloned().map(Through::Mask)));
-        }
-        let l = self.layers.last_mut().unwrap();
-        fill(&mut l.pix, (l.rect.x, l.rect.y), mask);
+        self.fill_with(path, m, bounds, even_odd, alpha, smask, &|_| Ink::Solid(SolidBlend::new(rgb, alpha)));
     }
 
     /// Fill a path with premultiplied pixels that cover `area`, normal blending.
     #[allow(clippy::too_many_arguments)]
     pub fn fill_pixels(&mut self, path: &UPath, m: &Matrix, area: IRect, even_odd: bool, data: Vec<u8>, alpha: f32, smask: Option<&Arc<SoftMask>>) {
-        let Some((r, mask)) = self.solid_target(area, smask) else { return };
-        let px = Arc::new(data);
+        let px: Arc<dyn Texels> = Arc::new(data);
+        self.fill_with(path, m, area, even_odd, alpha, smask, &|(ox, oy)| Ink::Pixels(Picture { px: px.clone(), rect: IRect { x: area.x - ox, y: area.y - oy, ..area }, alpha: opacity(alpha) }));
+    }
+
+    /// Fill a path with an image, normal blending. `to_device` is where its
+    /// pixels go.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fill_image(&mut self, path: &UPath, m: &Matrix, px: Arc<dyn Texels>, size: (u32, u32), to_device: &Matrix, smooth: bool, alpha: f32, smask: Option<&Arc<SoftMask>>) {
+        let Some(inv) = to_device.invert() else { return };
+        let bounds = IRect::from_rect(&path.device_bounds(m));
+        self.fill_with(path, m, bounds, false, alpha, smask, &|(ox, oy)| Ink::Image(Image { px: px.clone(), size, to_image: Matrix::translate(ox as f64, oy as f64).then(&inv), smooth, alpha: opacity(alpha) }));
+    }
+
+    /// `ink` is what to paint with, given the place of the surface.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_with(&mut self, path: &UPath, m: &Matrix, bounds: IRect, even_odd: bool, alpha: f32, smask: Option<&Arc<SoftMask>>, ink: &dyn Fn((i32, i32)) -> Ink) {
+        let Some((r, through)) = self.solid_target(bounds, smask) else { return };
         let fill = |s: &mut Surface, (ox, oy): (i32, i32), through| {
             let m = m.then(&Matrix::translate(-ox as f64, -oy as f64));
-            let ink = Ink::Pixels(Picture { px: px.clone(), rect: IRect { x: area.x - ox, y: area.y - oy, ..area }, alpha: opacity(alpha) });
-            s.fill(path, &m, IRect { x: r.x - ox, y: r.y - oy, ..r }, even_odd, ink, through);
+            s.fill(path, &m, IRect { x: r.x - ox, y: r.y - oy, ..r }, even_odd, ink((ox, oy)), through);
         };
         if self.special() {
             return self.element(r, alpha, BlendMode::SourceOver, smask, None, &|s, o, _, mask| fill(s, o, mask.cloned().map(Through::Mask)));
         }
         let l = self.layers.last_mut().unwrap();
-        fill(&mut l.pix, (l.rect.x, l.rect.y), mask);
+        fill(&mut l.pix, (l.rect.x, l.rect.y), through);
     }
 
     /// Draw a cached glyph mask at `rect` in a solid color, normal blending.
@@ -563,15 +572,14 @@ impl Canvas {
         if let LayerKind::MaskBuild { luminosity: true, backdrop, .. } = &kind {
             pix.fill(tiny_skia::Color::from_rgba(backdrop[0], backdrop[1], backdrop[2], 1.0).unwrap_or(tiny_skia::Color::BLACK));
         }
-        // The new layer's clip: parent clip cropped to the layer.
+        // What is in it is cut when it is done, not before.
         let parent = self.layers.last().unwrap();
         let pc = parent.clips.last().unwrap().clone();
-        let path = pc.path.as_ref().map(|p| p.crop(IRect { x: rect.x - parent.rect.x, y: rect.y - parent.rect.y, ..rect }));
         let depth = parent.clips.len();
         let id = self.new_id();
         let knockout = matches!(kind, LayerKind::Group { knockout: true, .. });
         let shape = (matches!(kind, LayerKind::Group { .. }) && self.special()).then(|| vec![0; (rect.w * rect.h) as usize]);
-        self.layers.push(Layer { pix: Surface::new(pix), rect, kind, clips: vec![ClipState { rect: pc.rect.intersect(&rect), path, id }], parent_clip_depth: depth, knockout, backdrop: None, shape });
+        self.layers.push(Layer { pix: Surface::new(pix), rect, kind, clips: vec![ClipState { rect: pc.rect.intersect(&rect), path: None, id }], parent_clip_depth: depth, knockout, backdrop: None, shape });
     }
 
     /// End a group: composite it onto the layer below.

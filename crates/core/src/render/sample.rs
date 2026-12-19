@@ -1,0 +1,185 @@
+//! Reads an image through a matrix, for as many pixels as are drawn.
+
+use super::fill::{mix_colors, Cov, Ink};
+use crate::geom::Matrix;
+use std::sync::Arc;
+
+/// Premultiplied RGBA, wherever it is kept.
+pub trait Texels: Send + Sync {
+    fn rgba(&self) -> &[u8];
+}
+
+impl Texels for Vec<u8> {
+    fn rgba(&self) -> &[u8] {
+        self
+    }
+}
+
+impl Texels for tiny_skia::Pixmap {
+    fn rgba(&self) -> &[u8] {
+        self.data()
+    }
+}
+
+impl Texels for crate::image::DecodedImage {
+    fn rgba(&self) -> &[u8] {
+        &self.rgba
+    }
+}
+
+/// An image to paint with.
+#[derive(Clone)]
+pub struct Image {
+    pub px: Arc<dyn Texels>,
+    pub size: (u32, u32),
+    /// From pixels of the layer to those of the image.
+    pub to_image: Matrix,
+    /// Between its pixels, mix them.
+    pub smooth: bool,
+    pub alpha: u8,
+}
+
+/// An image from some pixel of the layer on.
+#[derive(Clone, Copy)]
+pub struct Samples<'a> {
+    image: &'a Image,
+    px: &'a [[u8; 4]],
+    x: usize,
+    y: usize,
+}
+
+const N: usize = 16;
+/// Bits of fractions.
+const F: u32 = 16;
+
+impl<'a> Samples<'a> {
+    pub fn new(image: &'a Image, x: usize, y: usize) -> Samples<'a> {
+        let px = image.px.rgba().as_chunks().0;
+        assert!(px.len() >= image.size.0 as usize * image.size.1 as usize && !px.is_empty());
+        Samples { image, px, x, y }
+    }
+
+    /// Sixteen pixels, `at` further on.
+    #[inline]
+    fn read(&self, at: usize, out: &mut [[u8; 4]; N]) {
+        let m = &self.image.to_image;
+        let (w, h) = (self.image.size.0 as i32, self.image.size.1 as i32);
+        let (x, y) = ((self.x + at) as f64 + 0.5, self.y as f64 + 0.5);
+        let half = if self.image.smooth { 0.5 } else { 0.0 };
+        let (u, v) = m.apply(x, y);
+        let (xs, fx) = along(u - half, m.a);
+        let (ys, fy) = along(v - half, m.b);
+        // SAFETY: `x` and `y` are kept within the image, of which `px` has
+        // all pixels.
+        let texel = |x: i32, y: i32| unsafe {
+            let i = y.clamp(0, h - 1) as usize * w as usize + x.clamp(0, w - 1) as usize;
+            u32::from_le_bytes(*self.px.get_unchecked(i))
+        };
+        if !self.image.smooth {
+            for i in 0..N {
+                out[i] = texel(xs[i], ys[i]).to_le_bytes();
+            }
+            return;
+        }
+        let mut t = [[0u32; N]; 4];
+        for (k, t) in t.iter_mut().enumerate() {
+            let (dx, dy) = (k as i32 & 1, k as i32 >> 1);
+            for i in 0..N {
+                t[i] = texel(xs[i].saturating_add(dx), ys[i].saturating_add(dy));
+            }
+        }
+        for i in 0..N {
+            let a = between(t[0][i], t[1][i], fx[i]);
+            let b = between(t[2][i], t[3][i], fx[i]);
+            out[i] = between(a, b, fy[i]).to_le_bytes();
+        }
+    }
+}
+
+/// Whole and 1/256 parts of sixteen steps from `from` on.
+#[inline(always)]
+fn along(from: f64, step: f64) -> ([i32; N], [u32; N]) {
+    let (mut whole, mut part) = ([0; N], [0; N]);
+    if step.abs() > 1000.0 {
+        for i in 0..N {
+            let v = (from + step * i as f64).clamp(-1e9, 1e9);
+            whole[i] = v.floor() as i32;
+            part[i] = ((v - v.floor()) * 256.0) as u32;
+        }
+        return (whole, part);
+    }
+    let from = from.clamp(-1e9, 1e9);
+    let base = from.floor();
+    let (start, step) = (((from - base) * (1 << F) as f64) as i32, (step * (1 << F) as f64).round() as i32);
+    let base = base as i32;
+    for i in 0..N {
+        let v = start + step * i as i32;
+        whole[i] = base + (v >> F);
+        part[i] = v as u32 >> (F - 8) & 255;
+    }
+    (whole, part)
+}
+
+/// `f` / 256 of the way from a to b.
+#[inline(always)]
+fn between(a: u32, b: u32, f: u32) -> u32 {
+    const M: u32 = 0x00ff00ff;
+    let two = |a: u32, b: u32| ((a & M) * (256 - f) + (b & M) * f + 0x00800080) >> 8 & M;
+    two(a, b) | two(a >> 8, b >> 8) << 8
+}
+
+impl Ink for Samples<'_> {
+    fn at(&self, i: usize) -> u32 {
+        let mut t = [[0; 4]; N];
+        self.read(i, &mut t);
+        super::fill::scale(u32::from_le_bytes(t[0]), self.image.alpha as u32)
+    }
+    fn opaque(&self) -> bool {
+        false
+    }
+    fn from(&self, i: usize) -> Self {
+        Samples { x: self.x + i, ..*self }
+    }
+    fn blend(&self, dst: &mut [u8], cov: Cov, mask: Option<&[u8]>) {
+        mix_colors(dst, cov, mask, self.image.alpha, |at, out| self.read(at, out));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_what_is_there() {
+        let (w, h) = (9u32, 7u32);
+        let px: Vec<u8> = (0..w * h).flat_map(|i| [(i * 3) as u8, (i * 4) as u8, i as u8, 255]).collect();
+        let want = |x: f64, y: f64, smooth: bool| -> [f64; 4] {
+            let t = |x: f64, y: f64, c: usize| px[(y.clamp(0.0, 6.0) as usize * 9 + x.clamp(0.0, 8.0) as usize) * 4 + c] as f64;
+            std::array::from_fn(|c| {
+                if !smooth {
+                    return t(x.floor(), y.floor(), c);
+                }
+                let (x, y) = (x - 0.5, y - 0.5);
+                let (a, b) = (x.floor(), y.floor());
+                let (f, g) = (x - a, y - b);
+                (t(a, b, c) * (1.0 - f) + t(a + 1.0, b, c) * f) * (1.0 - g) + (t(a, b + 1.0, c) * (1.0 - f) + t(a + 1.0, b + 1.0, c) * f) * g
+            })
+        };
+        for to_image in [Matrix::IDENTITY, Matrix::new(0.31, 0.1, -0.2, 0.17, -1.3, 2.2), Matrix::new(-1.7, 0.0, 0.0, 0.4, 12.0, -1.0), Matrix::new(5000.0, 0.0, 0.0, 0.4, -20000.0, -1.0)] {
+            for smooth in [false, true] {
+                let im = Image { px: Arc::new(px.clone()), size: (w, h), to_image, smooth, alpha: 255 };
+                for y in 0..20 {
+                    let mut out = vec![0u8; 45 * 4];
+                    Samples::new(&im, 3, y).blend(&mut out, Cov::Run(45, 255), None);
+                    for x in 0..45 {
+                        let (u, v) = to_image.apply(x as f64 + 3.5, y as f64 + 0.5);
+                        let w = want(u, v, smooth);
+                        for c in 0..4 {
+                            assert!((out[x * 4 + c] as f64 - w[c]).abs() <= 1.2, "{x} {y} {smooth}: {:?} {w:?}", &out[x * 4..x * 4 + 4]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

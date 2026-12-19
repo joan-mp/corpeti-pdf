@@ -15,6 +15,10 @@ pub struct Layers {
 impl Layers {
     pub fn new(doc: &Document) -> Layers {
         let none = Layers { none: true, ..Default::default() };
+        // For tests: show everything.
+        if std::env::var_os("CORPETI_ALL_LAYERS").is_some() {
+            return none;
+        }
         let Some(cat) = doc.catalog() else { return none };
         let Some(Object::Dict(props)) = cat.get("OCProperties").map(|o| doc.resolve(o)) else { return none };
         let Some(Object::Dict(d)) = props.get("D").map(|o| doc.resolve(o)) else { return none };
