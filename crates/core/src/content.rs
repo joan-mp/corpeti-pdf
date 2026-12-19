@@ -3,6 +3,7 @@
 
 use crate::object::{Dict, Object};
 use crate::parse::{is_regular, parse_num, Num, Parser};
+use crate::render::{Piece, UPath};
 use std::io::Read;
 use std::sync::Arc;
 
@@ -16,12 +17,16 @@ pub struct ContentLexer<'a> {
     eof: bool,
     /// Bytes of decoded content consumed so far (for progress/budgets).
     pub consumed: u64,
+    /// Something went up to the very end: it may have been cut there.
+    hit_end: bool,
 }
 
 /// One operation: operator bytes and its operands.
 pub struct Op<'b> {
     pub op: &'b [u8],
     pub args: &'b [Object],
+    /// In place of an operator: a path, put together already.
+    pub path: Option<(&'b UPath, &'b Piece)>,
 }
 
 pub struct InlineImage {
@@ -31,11 +36,11 @@ pub struct InlineImage {
 
 impl<'a> ContentLexer<'a> {
     pub fn new(src: Box<dyn Read + Send + 'a>) -> Self {
-        ContentLexer { src: Some(src), buf: Vec::with_capacity(WINDOW), pos: 0, eof: false, consumed: 0 }
+        ContentLexer { src: Some(src), buf: Vec::with_capacity(WINDOW), pos: 0, eof: false, consumed: 0, hit_end: false }
     }
 
     pub fn from_bytes(data: Vec<u8>) -> Self {
-        ContentLexer { src: None, buf: data, pos: 0, eof: true, consumed: 0 }
+        ContentLexer { src: None, buf: data, pos: 0, eof: true, consumed: 0, hit_end: false }
     }
 
     /// Make sure at least `want` bytes are buffered past `pos` (unless EOF).
@@ -136,6 +141,7 @@ impl<'a> ContentLexer<'a> {
                     self.ensure(self.buf.len() - self.pos + lookahead);
                     continue;
                 }
+                self.hit_end |= end >= self.buf.len();
                 self.consumed += (end - start) as u64;
                 self.pos = end;
                 match res {
@@ -166,12 +172,14 @@ impl<'a> ContentLexer<'a> {
         loop {
             p.skip_ws();
             if p.at_end() {
+                self.hit_end = true;
                 return None;
             }
             if self.buf[p.pos] == b'/' {
                 let k = p.parse_name();
-                let v = p.parse_object(0).ok()?;
-                dict.push(k, v);
+                let v = p.parse_object(0);
+                self.hit_end |= p.at_end();
+                dict.push(k, v.ok()?);
             } else {
                 let t = p.token();
                 if t == b"ID" {
@@ -224,6 +232,7 @@ impl<'a> ContentLexer<'a> {
                 }
                 None => {
                     if self.eof {
+                        self.hit_end = true;
                         let data: Arc<[u8]> = Arc::from(&self.buf[self.pos..]);
                         self.pos = self.buf.len();
                         return Some(InlineImage { dict, data });
@@ -277,13 +286,8 @@ fn inline_len(d: &Dict) -> Option<usize> {
 
 /// A source of content-stream operations.
 pub trait OpStream {
-    fn next_op(&mut self, args: &mut Vec<Object>, op: &mut [u8; 16]) -> Option<usize>;
-    /// A borrowed view lets the interpreter consume a pipelined batch in
-    /// place. Streaming lexers use the caller's scratch buffers instead.
-    fn next_view<'a>(&'a mut self, args: &'a mut Vec<Object>, op: &'a mut [u8; 16]) -> Option<Op<'a>> {
-        let n = self.next_op(args, op)?;
-        Some(Op { op: &op[..n], args })
-    }
+    /// The next one, in place in its batch. Lexers use the caller's buffers.
+    fn next_view<'a>(&'a mut self, args: &'a mut Vec<Object>, op: &'a mut [u8; 16]) -> Option<Op<'a>>;
 
     /// Called right after a `BI` operator.
     fn inline_image(&mut self) -> Option<InlineImage>;
@@ -295,8 +299,9 @@ pub trait OpStream {
 }
 
 impl OpStream for ContentLexer<'_> {
-    fn next_op(&mut self, args: &mut Vec<Object>, op: &mut [u8; 16]) -> Option<usize> {
-        self.next(args, op)
+    fn next_view<'a>(&'a mut self, args: &'a mut Vec<Object>, op: &'a mut [u8; 16]) -> Option<Op<'a>> {
+        let n = self.next(args, op)?;
+        Some(Op { op: &op[..n], args, path: None })
     }
     fn inline_image(&mut self) -> Option<InlineImage> {
         ContentLexer::inline_image(self)
@@ -304,61 +309,177 @@ impl OpStream for ContentLexer<'_> {
 }
 
 /// A batch of lexed operations, produced on another thread.
+#[derive(Default)]
 pub struct OpBatch {
     ops: Vec<(u8, [u8; 16], u32)>,
     args: Vec<Object>,
     images: std::collections::VecDeque<Option<InlineImage>>,
+    /// Paths, whose places among the operators are marked with `PATH`.
+    paths: UPath,
+    pieces: Vec<Piece>,
 }
+
+const PATH: u8 = 0;
 
 const BATCH_OPS: usize = 2048;
 
-/// Lex `lex` to completion on the current thread, sending batches. Stops
-/// early when the receiver hangs up.
-pub fn produce(mut lex: ContentLexer<'_>, tx: std::sync::mpsc::SyncSender<OpBatch>) {
-    loop {
-        let (b, done) = batch(&mut lex);
-        if (!b.ops.is_empty() && tx.send(b).is_err()) || done {
-            return;
+/// A piece of content, read by itself.
+pub struct Lexed {
+    batches: std::collections::VecDeque<OpBatch>,
+    /// It ended between two operations, so what follows was right to start
+    /// where it did.
+    clean: bool,
+    text: Vec<u8>,
+}
+
+impl Lexed {
+    fn new(text: Vec<u8>) -> Lexed {
+        let mut lex = ContentLexer::from_bytes(text);
+        let mut batches = std::collections::VecDeque::new();
+        let mut loose = false;
+        loop {
+            let mut b = OpBatch::default();
+            let done = b.fill(&mut lex);
+            if done {
+                loose = b.args.len() != b.ops.iter().map(|o| o.2 as usize).sum::<usize>();
+            }
+            if !b.ops.is_empty() {
+                batches.push_back(b);
+            }
+            if done {
+                break;
+            }
         }
+        Lexed { batches, clean: !lex.hit_end && !loose, text: lex.buf }
     }
 }
 
-/// The next operations, and whether they are the last.
-fn batch(lex: &mut ContentLexer<'_>) -> (OpBatch, bool) {
-    let mut opb = [0u8; 16];
-    {
-        let mut b = OpBatch { ops: Vec::with_capacity(BATCH_OPS), args: Vec::with_capacity(BATCH_OPS * 2), images: Default::default() };
-        let mut done = false;
-        while b.ops.len() < BATCH_OPS {
-            let start = b.args.len();
-            let Some(n) = lex.next_append(&mut b.args, &mut opb) else {
-                done = true;
-                break;
-            };
-            b.ops.push((n as u8, opb, (b.args.len() - start) as u32));
-            if &opb[..n] == b"BI" {
-                b.images.push_back(lex.inline_image());
+pub type Pieces = std::sync::mpsc::Receiver<std::sync::mpsc::Receiver<Lexed>>;
+
+const PIECE: usize = 512 << 10;
+
+/// Where content can be cut near the end: after a line that ends with what
+/// looks like an operator. Whether that was right shows later.
+fn cut(text: &[u8]) -> Option<usize> {
+    let from = text.len() - text.len() / 4;
+    let after = |i: usize| (text[i - 1].is_ascii_alphabetic() || text[i - 1] == b'*').then_some(i + 1);
+    let line = (from..text.len()).rev().filter(|&i| matches!(text[i], b'\n' | b'\r')).find_map(after);
+    // All in one line. A comment would hide that its end was cut off.
+    line.or_else(|| (from..text.len()).rev().filter(|&i| text[i] == b' ').find_map(after).filter(|_| !text.contains(&b'%')))
+}
+
+/// Read content on other threads: one decodes it and cuts it up, the rest
+/// read the pieces. They stop when the receiver is dropped.
+pub fn read_ahead<'s, 'e: 's>(sc: &'s std::thread::Scope<'s, 'e>, mut src: Box<dyn Read + Send + 'e>) -> Pieces {
+    use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+    let readers = (std::thread::available_parallelism().map_or(2, |n| n.get()) / 3).clamp(1, 6);
+    let (tx, pieces) = sync_channel(readers + 2);
+    let (work_tx, work) = sync_channel::<(Vec<u8>, SyncSender<Lexed>)>(1);
+    let work: std::sync::Arc<std::sync::Mutex<Receiver<_>>> = Arc::new(work.into());
+    for _ in 0..readers {
+        let work = work.clone();
+        sc.spawn(move || loop {
+            let Ok((text, done)) = work.lock().unwrap().recv() else { return };
+            let _ = done.send(Lexed::new(text));
+        });
+    }
+    sc.spawn(move || {
+        let mut rest = Vec::new();
+        loop {
+            let mut text = std::mem::take(&mut rest);
+            let want = (text.len() * 2).max(PIECE);
+            text.reserve(want - text.len());
+            // One byte at a time would do: errors end the content.
+            let full = (&mut src).take((want - text.len()) as u64).read_to_end(&mut text).is_ok() && text.len() >= want;
+            if full {
+                match cut(&text) {
+                    Some(at) => rest = text.split_off(at),
+                    None => {
+                        rest = text;
+                        continue;
+                    }
+                }
+            }
+            let (done, slot) = sync_channel(1);
+            if tx.send(slot).is_err() || work_tx.send((text, done)).is_err() || !full {
+                return;
             }
         }
-        (b, done)
-    }
+    });
+    pieces
 }
 
 impl OpBatch {
+    /// Read operations into it, in place of what it had. True if those are
+    /// the last.
+    fn fill(&mut self, lex: &mut ContentLexer<'_>) -> bool {
+        self.ops.clear();
+        self.args.clear();
+        self.paths.clear();
+        self.pieces.clear();
+        let mut op = [0u8; 16];
+        // Path being put together. It has to start with a point: what goes
+        // on from before is left to whoever knows what that was.
+        let mut open: Option<Piece> = None;
+        for _ in 0..BATCH_OPS * 4 {
+            if self.ops.len() >= BATCH_OPS {
+                break;
+            }
+            let start = self.args.len();
+            let Some(n) = lex.next_append(&mut self.args, &mut op) else { return self.close(open) };
+            let name = &op[..n];
+            if open.is_none() && matches!(name, b"m" | b"re") {
+                open = Some(self.paths.begin());
+            }
+            if open.is_some() {
+                if self.paths.op(name, &self.args[start..]) {
+                    self.args.truncate(start);
+                    continue;
+                }
+                self.close(open.take());
+            }
+            self.ops.push((n as u8, op, (self.args.len() - start) as u32));
+            if name == b"BI" {
+                self.images.push_back(lex.inline_image());
+            }
+        }
+        self.close(open);
+        false
+    }
+
+    fn close(&mut self, open: Option<Piece>) -> bool {
+        if let Some(p) = open {
+            let p = self.paths.piece(p);
+            // Before the operator that ended it, whose operands are in.
+            self.pieces.push(p);
+            self.ops.push((PATH, [0; 16], 0));
+        }
+        true
+    }
+
+    fn op(&self, i: usize, args: std::ops::Range<usize>, piece: &mut usize) -> Op<'_> {
+        let (n, op, _) = &self.ops[i];
+        let path = (*n == PATH).then(|| {
+            *piece += 1;
+            (&self.paths, &self.pieces[*piece - 1])
+        });
+        Op { op: &op[..*n as usize], args: &self.args[args], path }
+    }
+
     /// Its operators and their operands. Those already run have lost them.
     pub fn iter(&self) -> impl Iterator<Item = Op<'_>> {
-        let mut a = 0;
-        self.ops.iter().map(move |(n, op, c)| {
+        let (mut a, mut piece) = (0, 0);
+        (0..self.ops.len()).map(move |i| {
             let from = a;
-            a += *c as usize;
-            Op { op: &op[..*n as usize], args: &self.args[from..a] }
+            a += self.ops[i].2 as usize;
+            self.op(i, from..a, &mut piece)
         })
     }
 }
 
 enum Batches<'a> {
-    /// Lexed on another thread, see [`produce`].
-    Sent(std::sync::mpsc::Receiver<OpBatch>),
+    /// Read on other threads, see [`read_ahead`].
+    Sent(Pieces, std::collections::VecDeque<OpBatch>),
     Lexed(Option<ContentLexer<'a>>),
 }
 
@@ -369,16 +490,17 @@ pub struct PipedOps<'a> {
     cur: Option<OpBatch>,
     i: usize,
     a: usize,
+    piece: usize,
 }
 
 impl<'a> PipedOps<'a> {
-    pub fn new(rx: std::sync::mpsc::Receiver<OpBatch>) -> Self {
-        PipedOps { from: Batches::Sent(rx), fresh: false, cur: None, i: 0, a: 0 }
+    pub fn new(pieces: Pieces) -> Self {
+        PipedOps { from: Batches::Sent(pieces, Default::default()), fresh: false, cur: None, i: 0, a: 0, piece: 0 }
     }
 
     /// Lex on this thread.
     pub fn lexing(lex: ContentLexer<'a>) -> Self {
-        PipedOps { from: Batches::Lexed(Some(lex)), fresh: false, cur: None, i: 0, a: 0 }
+        PipedOps { from: Batches::Lexed(Some(lex)), fresh: false, cur: None, i: 0, a: 0, piece: 0 }
     }
 
     /// Get another batch if this one is over.
@@ -386,10 +508,29 @@ impl<'a> PipedOps<'a> {
     fn load(&mut self) -> Option<()> {
         while self.cur.as_ref().is_none_or(|b| self.i >= b.ops.len()) {
             self.cur = Some(match &mut self.from {
-                Batches::Sent(rx) => rx.recv().ok()?,
+                Batches::Sent(rx, ready) => {
+                    let mut next = || rx.recv().ok()?.recv().ok();
+                    while ready.is_empty() {
+                        let mut p = next()?;
+                        let mut more = 1;
+                        while !p.clean {
+                            // It was cut in the wrong place: join it with
+                            // what follows, more each time.
+                            let len = p.text.len();
+                            (0..more).map_while(|_| next()).for_each(|n| p.text.extend(n.text));
+                            if p.text.len() == len {
+                                break; // that was all
+                            }
+                            p = Lexed::new(p.text);
+                            more *= 2;
+                        }
+                        *ready = p.batches;
+                    }
+                    ready.pop_front()?
+                }
                 Batches::Lexed(lex) => {
-                    let (b, done) = batch(lex.as_mut()?);
-                    if done {
+                    let mut b = self.cur.take().unwrap_or_default();
+                    if b.fill(lex.as_mut()?) {
                         *lex = None;
                     }
                     b
@@ -398,18 +539,9 @@ impl<'a> PipedOps<'a> {
             self.fresh = true;
             self.i = 0;
             self.a = 0;
+            self.piece = 0;
         }
         Some(())
-    }
-
-    fn advance(&mut self) -> Option<(&mut OpBatch, usize, std::ops::Range<usize>)> {
-        self.load()?;
-        let batch = self.cur.as_mut()?;
-        let i = self.i;
-        let start = self.a;
-        self.i += 1;
-        self.a += batch.ops[i].2 as usize;
-        Some((batch, i, start..self.a))
     }
 }
 
@@ -419,19 +551,13 @@ impl OpStream for PipedOps<'_> {
         std::mem::take(&mut self.fresh).then_some(self.cur.as_ref()?)
     }
 
-    fn next_op(&mut self, args: &mut Vec<Object>, op: &mut [u8; 16]) -> Option<usize> {
-        args.clear();
-        let (batch, i, range) = self.advance()?;
-        let (n, o, _) = batch.ops[i];
-        *op = o;
-        args.extend(batch.args[range].iter_mut().map(std::mem::take));
-        Some(n as usize)
-    }
-
     fn next_view<'a>(&'a mut self, _: &'a mut Vec<Object>, _: &'a mut [u8; 16]) -> Option<Op<'a>> {
-        let (batch, i, range) = self.advance()?;
-        let (n, op, _) = &batch.ops[i];
-        Some(Op { op: &op[..*n as usize], args: &batch.args[range] })
+        self.load()?;
+        let batch = self.cur.as_ref()?;
+        let (i, start) = (self.i, self.a);
+        self.i += 1;
+        self.a += batch.ops[i].2 as usize;
+        Some(batch.op(i, start..self.a, &mut self.piece))
     }
 
     fn inline_image(&mut self) -> Option<InlineImage> {
@@ -445,15 +571,13 @@ mod tests {
 
     #[test]
     fn borrowed_operands_and_inline_images_cross_batch_boundaries() {
-        let mut bytes = b"1 2 m ".repeat(BATCH_OPS - 1);
+        let mut bytes = b"1 2 w ".repeat(BATCH_OPS - 1);
         bytes.extend_from_slice(b"BI /W 1 /H 1 /CS /G /BPC 8 ID X EI (word) Tj Q");
-        let (tx, rx) = std::sync::mpsc::sync_channel(2);
-        produce(ContentLexer::from_bytes(bytes), tx);
-        let mut stream = PipedOps::new(rx);
+        let mut stream = PipedOps::lexing(ContentLexer::from_bytes(bytes));
         let (mut args, mut op) = (Vec::new(), [0; 16]);
         for _ in 0..BATCH_OPS - 1 {
             let view = stream.next_view(&mut args, &mut op).unwrap();
-            assert_eq!(view.op, b"m");
+            assert_eq!(view.op, b"w");
             assert!(matches!(view.args, [Object::Int(1), Object::Int(2)]));
         }
         assert_eq!(stream.next_view(&mut args, &mut op).unwrap().op, b"BI");
@@ -461,9 +585,90 @@ mod tests {
         let view = stream.next_view(&mut args, &mut op).unwrap();
         assert_eq!(view.op, b"Tj");
         assert_eq!(view.args[0].as_str_bytes().unwrap(), b"word");
-        assert_eq!(stream.next_op(&mut args, &mut op), Some(1));
-        assert_eq!(op[0], b'Q');
-        assert!(args.is_empty());
+        assert_eq!(stream.next_view(&mut args, &mut op).unwrap().op, b"Q");
         assert!(stream.next_view(&mut args, &mut op).is_none());
+    }
+
+    /// Paths put together in batches are those of their operators one by one.
+    #[test]
+    fn paths_are_the_same_put_together_or_not() {
+        let mut text = String::from("5 5 l 1 2 m 3 4 m 5 6 l h 7 8 l S 1 1 m n 2 2 m 9 9 re W n ");
+        for i in 0..3000 {
+            text += &format!("{i} 1 m {i} 2 l 1 2 3 4 5 6 c 1 2 3 4 v 5 6 7 8 y {}", ["", "h ", "f ", "1 w ", "0 0 4 4 re B "][i % 5]);
+        }
+        let run = |stream: &mut dyn OpStream| {
+            let (mut args, mut op) = (Vec::new(), [0; 16]);
+            let (mut path, mut out) = (UPath::default(), Vec::new());
+            while let Some(v) = stream.next_view(&mut args, &mut op) {
+                if let Some((all, p)) = v.path {
+                    path.append(all, p);
+                } else if !path.op(v.op, v.args) {
+                    out.push((v.op.to_vec(), path.segments().collect::<Vec<_>>(), path.current()));
+                    if v.op != b"w" && v.op != b"W" {
+                        path.clear();
+                    }
+                }
+            }
+            out
+        };
+        let one = run(&mut ContentLexer::from_bytes(text.clone().into_bytes()));
+        assert_eq!(one.len(), 3 + 1 + 1800);
+        assert!(one == run(&mut PipedOps::lexing(ContentLexer::from_bytes(text.into_bytes()))));
+    }
+
+    /// Cut anywhere, content reads the same: in strings, images, comments.
+    #[test]
+    fn content_read_in_pieces_is_the_same() {
+        let hard = [
+            "(a line S\n that ) Tj (goes\n\\) on f\n) Tj ",
+            "BI /W 2 /H 1 /CS /G /BPC 8 ID f\nEI ",
+            "[(x) 3\n (y S\n)] TJ ",
+            "/Name S\n 12 Tf ",
+            "BI /W 900 /H 1 /CS /G /F f\n /BPC 8 ID abc f\n EI\n",
+            "BI /W f\n ",
+            "% comment f\n1 0 0 rg\n",
+            "1 2 m\n3 4 l\nS\n",
+        ];
+        for mix in 0..5usize {
+            let mut text = String::new();
+            let mut i = mix;
+            while text.len() < 3 * PIECE {
+                text += hard[if mix == 3 { i % 2 } else { (i * 7 + i / 5) % [6, 7, 6, 2, 8][mix] }];
+                i += 1;
+            }
+            if mix == 1 {
+                text.insert_str(PIECE / 2, &format!(" ({}) Tj ", "in S\n".repeat(PIECE / 2)));
+            } else if mix == 2 {
+                text = text.replace('\n', " ").replace('%', "");
+            }
+            // What an interpreter sees: where a path is cut doesn't matter.
+            let all = |s: &mut dyn OpStream| {
+                let (mut args, mut op, mut out) = (Vec::new(), [0; 16], Vec::new());
+                let mut path = UPath::default();
+                while let Some(v) = s.next_view(&mut args, &mut op) {
+                    if let Some((all, p)) = v.path {
+                        path.append(all, p);
+                        continue;
+                    }
+                    if path.op(v.op, v.args) {
+                        continue;
+                    }
+                    let bi = v.op == b"BI";
+                    let points = path.segments().collect::<Vec<_>>();
+                    path.clear();
+                    out.push(format!("{:?} {:?} {points:?}", String::from_utf8_lossy(v.op), v.args));
+                    if bi {
+                        out.push(format!("{:?}", s.inline_image().map(|i| i.data.to_vec())));
+                    }
+                }
+                out
+            };
+            let one = all(&mut PipedOps::lexing(ContentLexer::from_bytes(text.clone().into_bytes())));
+            let many = std::thread::scope(|sc| all(&mut PipedOps::new(read_ahead(sc, Box::new(text.as_bytes())))));
+            if let Some(i) = (0..one.len().max(many.len())).find(|&i| one.get(i) != many.get(i)) {
+                let short = |v: &Vec<String>| v.get(i).map(|s| s.chars().take(200).collect::<String>());
+                panic!("mix {mix}, operation {i} of {}: {:?} in one go, {:?} in pieces", one.len(), short(&one), short(&many));
+            }
+        }
     }
 }

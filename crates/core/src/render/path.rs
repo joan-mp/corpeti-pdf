@@ -1,6 +1,7 @@
 //! User-space paths (f64) and their conversion to device-space tiny-skia paths.
 
 use crate::geom::{Matrix, Rect};
+use crate::object::Object;
 use tiny_skia::PathBuilder;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -29,13 +30,64 @@ pub struct UPath {
     points: Vec<Point>,
     cur: Option<(f64, f64)>,
     start: (f64, f64),
+    /// Verbs before this belong to other pieces, see [`UPath::piece`].
+    base: usize,
+}
+
+/// One of the paths kept one after another in a [`UPath`].
+#[derive(Clone)]
+pub struct Piece {
+    verbs: std::ops::Range<usize>,
+    points: std::ops::Range<usize>,
+    cur: Option<Point>,
+    start: Point,
 }
 
 impl UPath {
+    /// Start a path after the ones that are there.
+    pub fn begin(&mut self) -> Piece {
+        self.base = self.verbs.len();
+        self.cur = None;
+        Piece { verbs: self.base..self.base, points: self.points.len()..0, cur: None, start: (0.0, 0.0) }
+    }
+    /// The path begun as `p`, finished.
+    pub fn piece(&self, p: Piece) -> Piece {
+        Piece { verbs: p.verbs.start..self.verbs.len(), points: p.points.start..self.points.len(), cur: self.cur, start: self.start }
+    }
+    /// Go on with a path kept in another one. It starts with a point.
+    pub fn append(&mut self, from: &UPath, p: &Piece) {
+        if self.verbs.len() > self.base && matches!(self.verbs.last(), Some(Verb::Move)) {
+            self.verbs.pop();
+            self.points.pop();
+        }
+        self.verbs.extend_from_slice(&from.verbs[p.verbs.clone()]);
+        self.points.extend_from_slice(&from.points[p.points.clone()]);
+        (self.cur, self.start) = (p.cur, p.start);
+    }
+    /// Run a path operator; false if it isn't one.
+    #[inline]
+    pub fn op(&mut self, op: &[u8], a: &[Object]) -> bool {
+        let n = |i: usize| a.get(i).and_then(|o| o.as_f64()).unwrap_or(0.0);
+        match op {
+            b"l" => self.line_to(n(0), n(1)),
+            b"m" => self.move_to(n(0), n(1)),
+            b"c" => self.curve_to(n(0), n(1), n(2), n(3), n(4), n(5)),
+            b"v" => {
+                let (x, y) = self.cur.unwrap_or((n(0), n(1)));
+                self.curve_to(x, y, n(0), n(1), n(2), n(3));
+            }
+            b"y" => self.curve_to(n(0), n(1), n(2), n(3), n(2), n(3)),
+            b"h" => self.close(),
+            b"re" => self.rect(n(0), n(1), n(2), n(3)),
+            _ => return false,
+        }
+        true
+    }
     pub fn clear(&mut self) {
         self.verbs.clear();
         self.points.clear();
         self.cur = None;
+        self.base = 0;
     }
     pub fn is_empty(&self) -> bool {
         self.verbs.is_empty()
@@ -101,7 +153,7 @@ impl UPath {
     }
     pub fn move_to(&mut self, x: f64, y: f64) {
         // Collapse consecutive movetos.
-        if let Some(Verb::Move) = self.verbs.last() {
+        if let (true, Some(Verb::Move)) = (self.verbs.len() > self.base, self.verbs.last()) {
             self.points.pop();
         } else {
             self.verbs.push(Verb::Move);

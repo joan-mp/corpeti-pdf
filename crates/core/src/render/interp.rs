@@ -245,21 +245,21 @@ impl<'a> Interp<'a> {
         }
         // Page-level transparency group: treated as the page itself.
         let contents = PageContents { doc: self.doc, streams: streams.iter(), current: None };
-        let lex = ContentLexer::new(Box::new(contents));
-        // Large pages: decode and lex on another core while we interpret.
-        let big: usize = streams.iter().map(|s| s.dict.get("Length").and_then(|o| self.doc.resolve(o).as_f64()).unwrap_or(0.0) as usize).sum();
-        if big >= 256 * 1024 {
-            let (tx, rx) = std::sync::mpsc::sync_channel(4);
-            std::thread::scope(|sc| {
-                sc.spawn(move || crate::content::produce(lex, tx));
-                let mut piped = crate::content::PipedOps::new(rx);
-                self.run(&mut piped);
-                // Dropping the receiver stops the producer early on cancel.
-                drop(piped);
-            });
-        } else {
-            self.run(&mut crate::content::PipedOps::lexing(lex));
+        let size = streams.iter().map(|s| self.encoded_len(s)).sum();
+        self.run_stream(Box::new(contents), size);
+    }
+
+    fn encoded_len(&self, s: &Stream) -> usize {
+        s.dict.get("Length").and_then(|o| self.doc.resolve(o).as_f64()).unwrap_or(0.0) as usize
+    }
+
+    /// Run content. Large ones are decoded and read on other cores meanwhile.
+    fn run_stream(&mut self, src: Box<dyn std::io::Read + Send + '_>, size: usize) {
+        if size < 256 << 10 {
+            return self.run(&mut crate::content::PipedOps::lexing(ContentLexer::new(src)));
         }
+        // Dropping the pieces stops the readers early on cancel.
+        std::thread::scope(|sc| self.run(&mut crate::content::PipedOps::new(crate::content::read_ahead(sc, src))));
     }
 
     /// Back to the initial state, for drawing on top of the page.
@@ -345,6 +345,10 @@ impl<'a> Interp<'a> {
             self.ops += 1;
             if self.check_cancel() {
                 break;
+            }
+            if let Some((all, piece)) = view.path {
+                self.path.append(all, piece);
+                continue;
             }
             let op = view.op;
             if op == b"BI" {
@@ -510,16 +514,9 @@ impl<'a> Interp<'a> {
                 }
             }
             // ---------------------------------------------------------- path
-            b"m" => self.path.move_to(num(a, 0), num(a, 1)),
-            b"l" => self.path.line_to(num(a, 0), num(a, 1)),
-            b"c" => self.path.curve_to(num(a, 0), num(a, 1), num(a, 2), num(a, 3), num(a, 4), num(a, 5)),
-            b"v" => {
-                let (x, y) = self.path.current().unwrap_or((num(a, 0), num(a, 1)));
-                self.path.curve_to(x, y, num(a, 0), num(a, 1), num(a, 2), num(a, 3));
+            b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re" => {
+                self.path.op(op, a);
             }
-            b"y" => self.path.curve_to(num(a, 0), num(a, 1), num(a, 2), num(a, 3), num(a, 2), num(a, 3)),
-            b"h" => self.path.close(),
-            b"re" => self.path.rect(num(a, 0), num(a, 1), num(a, 2), num(a, 3)),
             // ---------------------------------------------------------- paint
             b"S" => self.paint(false, true, FillRule::Winding, false),
             b"s" => self.paint(false, true, FillRule::Winding, true),
@@ -1267,8 +1264,8 @@ impl<'a> Interp<'a> {
             self.res.push(r.clone());
         }
         self.depth += 1;
-        let mut lex = ContentLexer::from_bytes(data);
-        self.run(&mut lex);
+        let lex = ContentLexer::from_bytes(data);
+        self.run(&mut crate::content::PipedOps::lexing(lex));
         self.depth -= 1;
         if t3.resources.is_some() {
             self.res.pop();
@@ -1406,9 +1403,9 @@ impl<'a> Interp<'a> {
         }
         self.depth += 1;
         let (reader, _) = self.doc.stream_reader(s);
-        let mut lex = ContentLexer::new(reader);
+        let lex = ContentLexer::new(reader);
         let marked = std::mem::take(&mut self.marked);
-        self.run(&mut lex);
+        self.run(&mut crate::content::PipedOps::lexing(lex));
         // Sections cannot outlive the form.
         self.marked = marked;
         self.hidden = 0;
@@ -2052,8 +2049,7 @@ impl<'a> Interp<'a> {
         }
         self.depth += 1;
         let (reader, _) = self.doc.stream_reader(s);
-        let mut lex = ContentLexer::new(reader);
-        self.run(&mut lex);
+        self.run_stream(reader, self.encoded_len(s));
         self.depth -= 1;
         if id.is_some() {
             self.forms.pop();
