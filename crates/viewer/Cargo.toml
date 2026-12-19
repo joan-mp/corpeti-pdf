@@ -1,0 +1,28 @@
+[package]
+name = "corpeti-viewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Corpeti PDF viewer"
+
+[[bin]]
+name = "corpeti-pdf"
+path = "src/main.rs"
+
+[dependencies]
+corpeti-core = { path = "../core" }
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+tiny-skia = "0.12"
+ttf-parser = "0.25"
+rayon = "1.12"
+parking_lot = "0.12"
+memmap2 = "0.9"
+
+[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))'.dependencies]
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+
+
+

@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/corpeti"]
+members = ["crates/core", "crates/corpeti", "crates/viewer"]
+# The viewer brings a window system along: build it with -p corpeti-viewer.
+default-members = ["crates/core", "crates/corpeti"]
 
 [workspace.package]
 version = "0.1.0"

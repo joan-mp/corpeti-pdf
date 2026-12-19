@@ -12,6 +12,7 @@ pub mod geom;
 mod icc;
 pub mod image;
 pub mod inflate;
+pub mod nav;
 pub mod object;
 pub mod pages;
 pub mod parse;

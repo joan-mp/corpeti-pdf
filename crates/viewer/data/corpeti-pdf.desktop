@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Corpeti PDF
+GenericName=PDF Reader
+GenericName[es]=Lector de PDF
+Comment=Read PDF documents
+Comment[es]=Leer documentos PDF
+Exec=@BIN@/corpeti-pdf %f
+Icon=corpeti-pdf
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/pdf;
+StartupWMClass=corpeti-pdf
+StartupNotify=false

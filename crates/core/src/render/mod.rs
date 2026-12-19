@@ -9,6 +9,8 @@ mod layers;
 mod surface;
 pub mod raster;
 
+pub(crate) use annots::text_string;
+
 use crate::document::Document;
 use crate::font::Font;
 use crate::geom::Matrix;

@@ -179,6 +179,10 @@ pub struct Document {
 
 impl Document {
     pub fn open(path: impl AsRef<Path>) -> Result<Arc<Document>> {
+        Self::open_with(path, "")
+    }
+
+    pub fn open_with(path: impl AsRef<Path>, password: &str) -> Result<Arc<Document>> {
         let f = std::fs::File::open(path)?;
         let len = f.metadata()?.len();
         let src = if len == 0 {
@@ -188,14 +192,14 @@ impl Document {
             // read garbage, which the parser tolerates.
             Source::Mmap(unsafe { memmap2::Mmap::map(&f)? })
         };
-        Self::from_source(src)
+        Self::from_source(src, password)
     }
 
     pub fn from_bytes(data: Vec<u8>) -> Result<Arc<Document>> {
-        Self::from_source(Source::Vec(data))
+        Self::from_source(Source::Vec(data), "")
     }
 
-    fn from_source(src: Source) -> Result<Arc<Document>> {
+    fn from_source(src: Source, password: &str) -> Result<Arc<Document>> {
         let src = Arc::new(src);
         let data = src.bytes();
         if data.is_empty() {
@@ -235,7 +239,7 @@ impl Document {
                     .and_then(|o| o.as_array().and_then(|a| a.first().cloned()))
                     .and_then(|o| o.as_str_bytes().map(|s| s.to_vec()))
                     .unwrap_or_default();
-                match Decryptor::new(ed, &id0, &|o| doc.resolve(o)) {
+                match Decryptor::new(ed, &id0, password.as_bytes(), &|o| doc.resolve(o)) {
                     Ok(d) => {
                         doc.crypt = Some(d);
                         // Objects loaded before decryption was set up hold ciphertext.
@@ -257,6 +261,12 @@ impl Document {
     #[inline]
     pub fn data(&self) -> &[u8] {
         self.src.bytes()
+    }
+
+    /// Encrypted with a password other than the one given. Pages may still
+    /// come out right: some writers get the check wrong.
+    pub fn needs_password(&self) -> bool {
+        self.crypt.as_ref().is_some_and(|c| !c.verified)
     }
 
     pub fn is_encrypted(&self) -> bool {

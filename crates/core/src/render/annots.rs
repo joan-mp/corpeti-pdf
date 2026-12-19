@@ -367,7 +367,7 @@ impl Annot<'_> {
 }
 
 /// A text string object: UTF-16 or UTF-8 with a mark, else close to Latin-1.
-fn text_string(b: &[u8]) -> String {
+pub(crate) fn text_string(b: &[u8]) -> String {
     match b {
         [0xfe, 0xff, t @ ..] => String::from_utf16_lossy(&t.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect::<Vec<_>>()),
         [0xff, 0xfe, t @ ..] => String::from_utf16_lossy(&t.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>()),

@@ -24,6 +24,8 @@ pub struct Decryptor {
     stm: Method,
     str_: Method,
     pub encrypt_metadata: bool,
+    /// Whether a password was accepted.
+    pub verified: bool,
 }
 
 pub fn rc4(key: &[u8], data: &mut [u8]) {
@@ -113,7 +115,9 @@ fn hash_r6(pw: &[u8], salt: &[u8], udata: &[u8], r6: bool) -> Vec<u8> {
 }
 
 impl Decryptor {
-    pub fn new(enc: &Dict, id0: &[u8], resolve: &dyn Fn(&Object) -> Object) -> Result<Decryptor, &'static str> {
+    /// `password` opens the file as its user or its owner; the empty one is
+    /// always tried too.
+    pub fn new(enc: &Dict, id0: &[u8], password: &[u8], resolve: &dyn Fn(&Object) -> Object) -> Result<Decryptor, &'static str> {
         let g = |k: &str| enc.get(k).map(resolve);
         if g("Filter").and_then(|o| o.as_name().map(|n| n.to_vec())).as_deref() != Some(b"Standard") {
             return Err("unsupported security handler");
@@ -161,18 +165,21 @@ impl Decryptor {
             let ue = g("UE").and_then(|o| o.as_str_bytes().map(|s| s.to_vec())).unwrap_or_default();
             let oe = g("OE").and_then(|o| o.as_str_bytes().map(|s| s.to_vec())).unwrap_or_default();
             let r6 = r >= 6;
-            let pw: &[u8] = b"";
-            let key = if hash_r6(pw, &u[32..40], &[], r6)[..] == u[..32] {
-                let ik = hash_r6(pw, &u[40..48], &[], r6);
-                aes256_nopad_decrypt_zero_iv(&ik, &ue[..ue.len().min(32)])
-            } else if hash_r6(pw, &o[32..40], &u[..48], r6)[..] == o[..32] {
-                let ik = hash_r6(pw, &o[40..48], &u[..48], r6);
-                aes256_nopad_decrypt_zero_iv(&ik, &oe[..oe.len().min(32)])
-            } else {
-                None
+            let open = |pw: &[u8]| {
+                let pw = &pw[..pw.len().min(127)];
+                if hash_r6(pw, &u[32..40], &[], r6)[..] == u[..32] {
+                    let ik = hash_r6(pw, &u[40..48], &[], r6);
+                    aes256_nopad_decrypt_zero_iv(&ik, &ue[..ue.len().min(32)])
+                } else if hash_r6(pw, &o[32..40], &u[..48], r6)[..] == o[..32] {
+                    let ik = hash_r6(pw, &o[40..48], &u[..48], r6);
+                    aes256_nopad_decrypt_zero_iv(&ik, &oe[..oe.len().min(32)])
+                } else {
+                    None
+                }
             };
+            let key = open(password).or_else(|| open(b""));
             let key = key.ok_or("password required")?;
-            return Ok(Decryptor { key, stm, str_, encrypt_metadata });
+            return Ok(Decryptor { key, stm, str_, encrypt_metadata, verified: true });
         }
 
         if v >= 4 && (stm == Method::Aes128 || str_ == Method::Aes128) {
@@ -218,33 +225,42 @@ impl Decryptor {
                 u.len() >= 16 && d[..16] == u[..16]
             }
         };
-        let key = compute_key(b"");
-        if check_user(&key) {
-            return Ok(Decryptor { key, stm, str_, encrypt_metadata });
-        }
-        // Try the empty owner password: recover the user password from /O.
-        let mut ok = Md5::digest(PAD).to_vec();
-        if r >= 3 {
-            for _ in 0..50 {
-                ok = Md5::digest(&ok).to_vec();
+        // These revisions take passwords in an 8-bit encoding.
+        let narrow: Option<Vec<u8>> = std::str::from_utf8(password).ok().and_then(|p| p.chars().map(|c| u8::try_from(c as u32).ok()).collect());
+        let password = narrow.as_deref().unwrap_or(password);
+        for pw in [password, b""] {
+            let key = compute_key(pw);
+            if check_user(&key) {
+                return Ok(Decryptor { key, stm, str_, encrypt_metadata, verified: true });
             }
-        }
-        ok.truncate(nbytes);
-        let mut upw = o[..o.len().min(32)].to_vec();
-        if r == 2 {
-            rc4(&ok, &mut upw);
-        } else {
-            for i in (0..=19u8).rev() {
-                let k2: Vec<u8> = ok.iter().map(|b| b ^ i).collect();
-                rc4(&k2, &mut upw);
+            // As the owner's: recover the user password from /O.
+            let mut padded = PAD;
+            let n = pw.len().min(32);
+            padded[..n].copy_from_slice(&pw[..n]);
+            padded[n..].copy_from_slice(&PAD[..32 - n]);
+            let mut ok = Md5::digest(padded).to_vec();
+            if r >= 3 {
+                for _ in 0..50 {
+                    ok = Md5::digest(&ok).to_vec();
+                }
             }
-        }
-        let key2 = compute_key(&upw);
-        if check_user(&key2) {
-            return Ok(Decryptor { key: key2, stm, str_, encrypt_metadata });
+            ok.truncate(nbytes);
+            let mut upw = o[..o.len().min(32)].to_vec();
+            if r == 2 {
+                rc4(&ok, &mut upw);
+            } else {
+                for i in (0..=19u8).rev() {
+                    let k2: Vec<u8> = ok.iter().map(|b| b ^ i).collect();
+                    rc4(&k2, &mut upw);
+                }
+            }
+            let key = compute_key(&upw);
+            if check_user(&key) {
+                return Ok(Decryptor { key, stm, str_, encrypt_metadata, verified: true });
+            }
         }
         // Many broken files still decrypt fine with the empty-password key.
-        Ok(Decryptor { key, stm, str_, encrypt_metadata })
+        Ok(Decryptor { key: compute_key(b""), stm, str_, encrypt_metadata, verified: false })
     }
 
     fn obj_key(&self, id: ObjRef, m: Method) -> Vec<u8> {
