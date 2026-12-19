@@ -15,7 +15,7 @@ use crate::geom::Matrix;
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
-use tiny_skia::{Mask, Pixmap};
+use tiny_skia::{BlendMode, Mask, Pixmap};
 
 enum What {
     /// A path as it came: lines are only made from it when it is drawn,
@@ -61,12 +61,13 @@ pub struct Picture {
 struct Within {
     clip: u32,
     mask: u32,
+    blend: BlendMode,
 }
 
 const NONE: u32 = u32::MAX;
 
 impl Within {
-    const ALL: Within = Within { clip: NONE, mask: NONE };
+    const ALL: Within = Within { clip: NONE, mask: NONE, blend: BlendMode::SourceOver };
 }
 
 /// What something is drawn through.
@@ -74,6 +75,7 @@ impl Within {
 pub struct Through {
     pub clip: Option<Arc<Clip>>,
     pub mask: Option<Veil>,
+    pub blend: BlendMode,
 }
 
 #[derive(Clone)]
@@ -259,7 +261,7 @@ impl Surface {
 
     /// Queue a glyph whose mask starts at `origin`; `r` is the part to draw.
     pub fn glyph(&mut self, g: Arc<GlyphMask>, origin: (i32, i32), r: IRect, ink: Paint, through: Through) {
-        let cost = 50 + r.h as usize * 10;
+        let cost = 50 + r.h as usize * (10 + r.w as usize / 16);
         self.push(Item { what: What::Glyph(g), r, origin, ink, through: Within::ALL }, through, cost);
     }
 
@@ -271,6 +273,7 @@ impl Surface {
 
     fn push(&mut self, mut item: Item, through: Through, cost: usize) {
         self.part = self.part.unite(&item.r);
+        item.through.blend = through.blend;
         let w = &mut self.waiting;
         if let Some(m) = through.mask {
             let known = w.masks.iter().rposition(|k| k.same(&m));
@@ -293,6 +296,12 @@ impl Surface {
                 w.clips.push(c);
             }
             item.through.clip = w.clips.len() as u32 - 1;
+        }
+        if let What::Glyph(g) = &item.what {
+            // Not those that are kept for text anyway.
+            if g.cov.len() > 1 << 16 {
+                w.pixels += g.cov.len();
+            }
         }
         let px = match &item.ink {
             Paint::Solid(_) | Paint::Later(..) => None,
@@ -567,7 +576,7 @@ impl Item {
         if ya >= yb {
             return;
         }
-        let clip = self.through.clip != NONE;
+        let (clip, blend) = (self.through.clip != NONE, self.through.blend);
         if clip {
             k.go(&q.clips[self.through.clip as usize]);
         }
@@ -591,6 +600,18 @@ impl Item {
                     Cov::Cells(&seen)
                 }
             };
+            if blend != BlendMode::SourceOver {
+                if !clip {
+                    return fine.mix(blend, &ink, px, y - top, x, n, cov, None);
+                }
+                return k.inside(x, y, n, |a, b, m| {
+                    let cov = match cov {
+                        Cov::Run(_, k) => Cov::Run(b - a, k),
+                        Cov::Cells(c) => Cov::Cells(&c[a - x..b - x]),
+                    };
+                    fine.mix(blend, &ink.from(a - x), px, y - top, a, b - a, cov, m.map(|m| m.0))
+                });
+            }
             if !clip {
                 return fine.paint(&ink, px, y - top, x, n, cov);
             }

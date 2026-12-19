@@ -413,6 +413,53 @@ impl UPath {
     }
 }
 
+/// Lines in place of curves, within a tenth of a pixel. For thin strokes that
+/// is as good, and the outline of a line takes far less than that of a curve.
+pub fn flat(p: &tiny_skia::Path) -> Option<tiny_skia::Path> {
+    use tiny_skia::PathSegment as S;
+    let mut out = PathBuilder::with_capacity(p.len() * 4, p.len() * 4);
+    let (mut cur, mut start) = ((0f32, 0f32), (0f32, 0f32));
+    for s in p.segments() {
+        let (p1, p2, p3) = match s {
+            S::MoveTo(a) => {
+                out.move_to(a.x, a.y);
+                cur = (a.x, a.y);
+                start = cur;
+                continue;
+            }
+            S::LineTo(a) => {
+                out.line_to(a.x, a.y);
+                cur = (a.x, a.y);
+                continue;
+            }
+            S::Close => {
+                out.close();
+                cur = start;
+                continue;
+            }
+            S::QuadTo(c, a) => {
+                let third = |p: f32, c: f32| p + (c - p) * (2.0 / 3.0);
+                ((third(cur.0, c.x), third(cur.1, c.y)), (third(a.x, c.x), third(a.y, c.y)), (a.x, a.y))
+            }
+            S::CubicTo(a, b, c) => ((a.x, a.y), (b.x, b.y), (c.x, c.y)),
+        };
+        let bend = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| {
+            let (x, y) = (a.0 - 2.0 * b.0 + c.0, a.1 - 2.0 * b.1 + c.1);
+            x * x + y * y
+        };
+        let n = (bend(cur, p1, p2).max(bend(p1, p2, p3)).sqrt() * 7.5).sqrt().ceil().clamp(1.0, 500.0);
+        let k = |a: f32, b: f32, c: f32, d: f32| (d - 3.0 * c + 3.0 * b - a, 3.0 * (c - 2.0 * b + a), 3.0 * (b - a));
+        let ((ax, bx, cx), (ay, by, cy)) = (k(cur.0, p1.0, p2.0, p3.0), k(cur.1, p1.1, p2.1, p3.1));
+        for i in 1..n as usize {
+            let t = i as f32 / n;
+            out.line_to(((ax * t + bx) * t + cx) * t + cur.0, ((ay * t + by) * t + cy) * t + cur.1);
+        }
+        out.line_to(p3.0, p3.1);
+        cur = p3;
+    }
+    out.finish()
+}
+
 fn clip_polygon(poly: &[(f64, f64)], r: &Rect) -> Vec<(f64, f64)> {
     let mut out: Vec<(f64, f64)> = poly.to_vec();
     // Edges: x >= x0, x <= x1, y >= y0, y <= y1

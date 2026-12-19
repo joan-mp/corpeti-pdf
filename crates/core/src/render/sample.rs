@@ -218,6 +218,11 @@ fn between(a: u32, b: u32, f: u32) -> u32 {
 }
 
 impl Ink for Samples<'_> {
+    fn colors(&self, i: usize) -> [u32; 16] {
+        let mut t = [[0; 4]; N];
+        self.read(i, &mut t);
+        t.map(|p| super::fill::scale(u32::from_le_bytes(p), self.image.alpha as u32))
+    }
     fn at(&self, i: usize) -> u32 {
         let mut t = [[0; 4]; N];
         self.read(i, &mut t);

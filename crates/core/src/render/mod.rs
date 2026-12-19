@@ -1,6 +1,7 @@
 //! Page rendering.
 
-pub mod canvas;
+pub mod blends;
+mod canvas;
 mod clip;
 mod interp;
 pub mod path;

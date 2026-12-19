@@ -790,15 +790,6 @@ impl<'a> Interp<'a> {
         self.path.clear();
     }
 
-    fn solid_paint(&self, rgb: [f32; 3], alpha: f32) -> Paint<'static> {
-        let rgb = self.out(rgb);
-        let mut p = Paint::default();
-        p.set_color(tiny_skia::Color::from_rgba(rgb[0].clamp(0.0, 1.0), rgb[1].clamp(0.0, 1.0), rgb[2].clamp(0.0, 1.0), alpha.clamp(0.0, 1.0)).unwrap_or(tiny_skia::Color::BLACK));
-        p.anti_alias = true;
-        p.blend_mode = self.gs.blend;
-        p
-    }
-
     fn fill_path(&mut self, path: &UPath, rule: FillRule) {
         let bounds = path.device_bounds(&self.gs.ctm);
         let clip = self.canvas.clip_rect();
@@ -816,24 +807,18 @@ impl<'a> Interp<'a> {
             let t0 = std::time::Instant::now();
             let (cov, mode) = super::raster::coverage(path, &self.gs.ctm, area, rule == FillRule::EvenOdd, None);
             crate::trace(if mode == super::raster::Mode::Density { "accumulation raster (density)" } else { "accumulation raster" }, t0);
-            let paint = self.solid_paint(self.gs.fill.rgb, self.gs.fill_alpha);
             let sm = self.gs.smask.clone();
-            self.canvas.fill_coverage(area, &cov, &paint, sm.as_ref());
+            let mask = super::GlyphMask { dx: 0, dy: 0, w: area.w, h: area.h, cov };
+            self.canvas.draw_glyph(Arc::new(mask), area, self.out(self.gs.fill.rgb), self.gs.fill_alpha, self.gs.blend, sm.as_ref());
             return;
         }
-        if self.gs.fill.pattern.is_none() && self.gs.blend == BlendMode::SourceOver {
+        if self.gs.fill.pattern.is_none() {
             let sm = self.gs.smask.clone();
-            self.canvas.fill_solid(path, &self.gs.ctm, IRect::from_rect(&bounds), rule == FillRule::EvenOdd, self.out(self.gs.fill.rgb), self.gs.fill_alpha, sm.as_ref());
+            self.canvas.fill_solid(path, &self.gs.ctm, IRect::from_rect(&bounds), rule == FillRule::EvenOdd, self.out(self.gs.fill.rgb), self.gs.fill_alpha, self.gs.blend, sm.as_ref());
             return;
         }
         let Some(dp) = path.to_device(&self.gs.ctm, &self.device_rect) else { return };
-        if self.gs.fill.pattern.is_some() {
-            self.fill_with_pattern(&dp, rule, false);
-            return;
-        }
-        let paint = self.solid_paint(self.gs.fill.rgb, self.gs.fill_alpha);
-        let sm = self.gs.smask.clone();
-        self.canvas.fill_path(&dp, rule, &paint, sm.as_ref(), Transform::identity());
+        self.fill_with_pattern(&dp, rule, false);
     }
 
     /// Lines are at least a pixel wide, as readers expect of tables and
@@ -931,13 +916,13 @@ impl<'a> Interp<'a> {
             return;
         }
         // Single segments: the stroke is a parallelogram, exact at any width.
-        if dash.is_none() && dev_w > 0.0 && self.gs.blend == BlendMode::SourceOver && self.gs.cap != tiny_skia::LineCap::Round {
+        if dash.is_none() && dev_w > 0.0 && self.gs.cap != tiny_skia::LineCap::Round {
             if let Some(quads) = path.segment_quad(lw, self.gs.cap == tiny_skia::LineCap::Square) {
                 let sm = self.gs.smask.clone();
                 let mut b = quads.device_bounds(&ctm);
                 // Keep zero-height bounds alive.
                 b.add_point(b.x0 + 1e-6, b.y0 + 1e-6);
-                self.canvas.fill_solid(&quads, &ctm, IRect::from_rect(&b), false, self.out(self.gs.stroke.rgb), alpha, sm.as_ref());
+                self.canvas.fill_solid(&quads, &ctm, IRect::from_rect(&b), false, self.out(self.gs.stroke.rgb), alpha, self.gs.blend, sm.as_ref());
                 return;
             }
         }
@@ -954,7 +939,6 @@ impl<'a> Interp<'a> {
         }
         let conformal = (ctm.a - ctm.d).abs() <= 1e-6 * scale.max(1e-9) && (ctm.b + ctm.c).abs() <= 1e-6 * scale.max(1e-9)
             || (ctm.a + ctm.d).abs() <= 1e-6 * scale.max(1e-9) && (ctm.b - ctm.c).abs() <= 1e-6 * scale.max(1e-9);
-        let paint = self.solid_paint(self.gs.stroke.rgb, alpha);
         let sm = self.gs.smask.clone();
         const LIM: f64 = 3.0e4;
         let huge = b.x0 < -LIM || b.y0 < -LIM || b.x1 > LIM || b.y1 > LIM || dev_w > 1.0e4;
@@ -973,15 +957,16 @@ impl<'a> Interp<'a> {
                 super::raster::stroke_coverage(path, &ctm, area, wpx, square)
             };
             crate::trace("accumulation stroke", t0);
-            let paint = self.solid_paint(self.gs.stroke.rgb, self.gs.stroke_alpha);
-            self.canvas.fill_coverage(area, &cov, &paint, sm.as_ref());
+            let mask = super::GlyphMask { dx: 0, dy: 0, w: area.w, h: area.h, cov };
+            self.canvas.draw_glyph(Arc::new(mask), area, self.out(self.gs.stroke.rgb), self.gs.stroke_alpha, self.gs.blend, sm.as_ref());
             return;
         }
         if (conformal || lw * scale < 1.0) && !huge {
             let Some(dp) = path.to_device(&ctm, &self.device_rect) else { return };
             let mut st = tiny_skia::Stroke { width: dev_w as f32, miter_limit: self.gs.miter as f32, line_cap: self.gs.cap, line_join: self.gs.join, dash: None };
             st.dash = dash;
-            if self.gs.blend == BlendMode::SourceOver && true_w > 0.0 {
+            let (width, alpha) = if true_w > 0.0 { (true_w, true_alpha) } else { (dev_w, alpha) };
+            {
                 let dashed = st.dash.as_ref().map(|d| dp.dash(d, 1.0));
                 let line = match &dashed {
                     Some(Some(p)) => p,
@@ -989,14 +974,13 @@ impl<'a> Interp<'a> {
                     None => &dp,
                 };
                 st.dash = None;
-                st.width = true_w as f32;
-                let Some(outline) = line.stroke(&st, 1.0) else { return };
+                st.width = width as f32;
+                let thin = if width <= 4.0 { super::path::flat(line) } else { None };
+                let Some(outline) = thin.as_ref().unwrap_or(line).stroke(&st, 1.0) else { return };
                 let u = UPath::from_skia(&outline);
                 let b = u.device_bounds(&Matrix::IDENTITY);
-                self.canvas.fill_solid(&u, &Matrix::IDENTITY, IRect::from_rect(&b), false, self.out(self.gs.stroke.rgb), true_alpha, sm.as_ref());
-                return;
+                self.canvas.fill_solid(&u, &Matrix::IDENTITY, IRect::from_rect(&b), false, self.out(self.gs.stroke.rgb), alpha, self.gs.blend, sm.as_ref());
             }
-            self.canvas.stroke_path(&dp, &paint, &st, sm.as_ref(), Transform::identity());
         } else {
             // Stroke in user space (small numbers), then fill the outline
             // through the f64 transform and clipper.
@@ -1012,13 +996,8 @@ impl<'a> Interp<'a> {
             }
             let Some(outline) = up.stroke(&st, (scale as f32).clamp(1e-3, 1e4)) else { return };
             let u = UPath::from_skia(&outline);
-            if self.gs.blend == BlendMode::SourceOver {
-                let b = u.device_bounds(&ctm);
-                self.canvas.fill_solid(&u, &ctm, IRect::from_rect(&b), false, self.out(self.gs.stroke.rgb), alpha, sm.as_ref());
-                return;
-            }
-            let Some(dp) = u.to_device(&ctm, &self.device_rect) else { return };
-            self.canvas.fill_path(&dp, FillRule::Winding, &paint, sm.as_ref(), Transform::identity());
+            let b = u.device_bounds(&ctm);
+            self.canvas.fill_solid(&u, &ctm, IRect::from_rect(&b), false, self.out(self.gs.stroke.rgb), alpha, self.gs.blend, sm.as_ref());
         }
     }
 
@@ -1151,7 +1130,8 @@ impl<'a> Interp<'a> {
         };
         if mask.w > 0 {
             let r = IRect { x: fx as i32 + mask.dx, y: fy as i32 + mask.dy, w: mask.w, h: mask.h };
-            self.canvas.draw_glyph(mask, r, self.out(self.gs.fill.rgb), self.gs.fill_alpha, None);
+            let sm = self.gs.smask.clone();
+            self.canvas.draw_glyph(mask, r, self.out(self.gs.fill.rgb), self.gs.fill_alpha, self.gs.blend, sm.as_ref());
         }
         true
     }
@@ -1181,7 +1161,7 @@ impl<'a> Interp<'a> {
         // Common case: plain filled text, solid color, normal blending, a
         // moderate size: cached coverage masks.
         static NO_GC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if mode == 0 && em < 256.0 && !*NO_GC.get_or_init(|| std::env::var_os("CORPETI_NO_GLYPHCACHE").is_some()) && self.gs.fill.pattern.is_none() && self.gs.blend == BlendMode::SourceOver && self.gs.smask.is_none() {
+        if mode == 0 && em < 256.0 && !*NO_GC.get_or_init(|| std::env::var_os("CORPETI_NO_GLYPHCACHE").is_some()) && self.gs.fill.pattern.is_none() {
             if self.draw_cached_glyph(font, g, &gm) {
                 return;
             }
@@ -1196,9 +1176,9 @@ impl<'a> Interp<'a> {
                     self.fill_with_pattern(&dp, FillRule::Winding, false);
                 }
             } else {
-                let paint = self.solid_paint(self.gs.fill.rgb, self.gs.fill_alpha);
                 let sm = self.gs.smask.clone();
-                self.canvas.fill_path(&outline, FillRule::Winding, &paint, sm.as_ref(), ts);
+                let path = UPath::from_skia(&outline);
+                self.canvas.fill_solid(&path, &gm, IRect::from_rect(&path.device_bounds(&gm)), false, self.out(self.gs.fill.rgb), self.gs.fill_alpha, self.gs.blend, sm.as_ref());
             }
         }
         if stroke {
@@ -1383,9 +1363,8 @@ impl<'a> Interp<'a> {
         }
         self.depth += 1;
         let (reader, _) = self.doc.stream_reader(s);
-        let lex = ContentLexer::new(reader);
         let marked = std::mem::take(&mut self.marked);
-        self.run(&mut crate::content::PipedOps::lexing(lex));
+        self.run_stream(reader, self.encoded_len(s));
         // Sections cannot outlive the form.
         self.marked = marked;
         self.hidden = 0;
@@ -1485,29 +1464,16 @@ impl<'a> Interp<'a> {
         }
         // Image pixels -> form space -> device.
         let img_to_dev = Matrix::new(1.0 / r, 0.0, 0.0, -1.0 / r, bb.x0, bb.y1).then(ctm);
-        if self.gs.blend == BlendMode::SourceOver {
-            // Between pixels it goes on a bit further.
-            let all = IRect { x: 0, y: 0, w: img.size.0 as i32, h: img.size.1 as i32 };
-            let q = IRect { x: img.part.x - 1, y: img.part.y - 1, w: img.part.w + 2, h: img.part.h + 2 }.intersect(&all);
-            if img.part.is_empty() {
-                return true;
-            }
-            let mut p = UPath::default();
-            p.rect(q.x as f64, q.y as f64, q.w as f64, q.h as f64);
-            let (sm, size) = (self.gs.smask.clone(), (all.w as u32, all.h as u32));
-            self.canvas.fill_image(&p, &img_to_dev, img, size, &img_to_dev, true, self.gs.fill_alpha, sm.as_ref());
+        // Between pixels it goes on a bit further.
+        let all = IRect { x: 0, y: 0, w: img.size.0 as i32, h: img.size.1 as i32 };
+        let q = IRect { x: img.part.x - 1, y: img.part.y - 1, w: img.part.w + 2, h: img.part.h + 2 }.intersect(&all);
+        if img.part.is_empty() {
             return true;
         }
-        let mut paint = Paint::default();
-        img.soon.wait();
-        paint.shader = tiny_skia::Pattern::new(img.soon.get().unwrap().0.pix.as_ref(), tiny_skia::SpreadMode::Pad, tiny_skia::FilterQuality::Bilinear, self.gs.fill_alpha, ts_of(&img_to_dev));
-        paint.anti_alias = true;
-        paint.blend_mode = self.gs.blend;
         let mut p = UPath::default();
-        p.rect(bb.x0, bb.y0, bb.width(), bb.height());
-        let Some(dp) = p.to_device(ctm, &self.device_rect) else { return true };
-        let sm = self.gs.smask.clone();
-        self.canvas.fill_path(&dp, FillRule::Winding, &paint, sm.as_ref(), Transform::identity());
+        p.rect(q.x as f64, q.y as f64, q.w as f64, q.h as f64);
+        let (sm, size) = (self.gs.smask.clone(), (all.w as u32, all.h as u32));
+        self.canvas.fill_image(&p, &img_to_dev, img, size, &img_to_dev, true, self.gs.fill_alpha, self.gs.blend, sm.as_ref());
         true
     }
 
@@ -1621,7 +1587,7 @@ impl<'a> Interp<'a> {
 
     fn draw_image(&mut self, img: &Arc<Later>, stencil: bool) {
         let colored = !stencil || self.gs.fill.pattern.is_none();
-        if self.gs.blend != BlendMode::SourceOver || !colored || !stencil && self.gs.transfer.is_some() {
+        if !colored || !stencil && self.gs.transfer.is_some() {
             // These need its pixels now.
             img.wait();
             if let Some(i) = img.get() {
@@ -1645,35 +1611,25 @@ impl<'a> Interp<'a> {
         }
         let tint = stencil.then(|| self.out(self.gs.fill.rgb).map(|v| (v * 255.0) as u8));
         let sm = self.gs.smask.clone();
-        self.canvas.fill_later(&p, &to, img, &ctm, tint, self.gs.fill_alpha, sm.as_ref());
+        self.canvas.fill_later(&p, &to, img, &ctm, tint, self.gs.fill_alpha, self.gs.blend, sm.as_ref());
     }
 
-    /// With anything but a color and normal blending.
+    /// With a pattern through it, or a transfer function.
     fn draw_decoded_image(&mut self, img: &Arc<DecodedImage>) {
+        if !img.stencil {
+            let mut rgba = img.rgba.clone();
+            self.out_pixels(&mut rgba);
+            // Nothing is left but to draw it.
+            let transfer = self.gs.transfer.take();
+            self.draw_image(&Later::ready(Arc::new(DecodedImage { rgba, ..**img })), false);
+            self.gs.transfer = transfer;
+            return;
+        }
         let (w, h) = (img.width, img.height);
         let ctm = self.gs.ctm;
         let mut p = UPath::default();
         p.rect(0.0, 0.0, 1.0, 1.0);
         let Some(dp) = p.to_device(&ctm, &self.device_rect) else { return };
-        let patterned = img.stencil && self.gs.fill.pattern.is_some();
-        let mut own = None;
-        if img.stencil && !patterned {
-            // Fill color through the stencil alpha.
-            let c = self.out(self.gs.fill.rgb);
-            let (r, g, b) = ((c[0] * 255.0) as u32, (c[1] * 255.0) as u32, (c[2] * 255.0) as u32);
-            let mut data = img.rgba.clone();
-            for px in data.chunks_exact_mut(4) {
-                let a = px[3] as u32;
-                px[0] = (r * a / 255) as u8;
-                px[1] = (g * a / 255) as u8;
-                px[2] = (b * a / 255) as u8;
-            }
-            own = Some(data);
-        } else if !img.stencil && self.gs.transfer.is_some() {
-            let mut data = img.rgba.clone();
-            self.out_pixels(&mut data);
-            own = Some(data);
-        }
         // Image space: unit square, first row at the top.
         let [u0, v0, u1, v1] = img.part;
         let (pw, ph) = ((u1 - u0) / w as f64, (v1 - v0) / h as f64);
@@ -1681,36 +1637,22 @@ impl<'a> Interp<'a> {
         // Much enlarged samples show as the squares they are.
         let blocky = !img.interpolate && ctm.a.hypot(ctm.b) * pw >= 4.0 && ctm.c.hypot(ctm.d) * ph >= 4.0;
         let quality = if blocky { tiny_skia::FilterQuality::Nearest } else { tiny_skia::FilterQuality::Bilinear };
-        if !patterned && self.gs.blend == BlendMode::SourceOver {
-            let own = DecodedImage { rgba: own.unwrap_or_else(|| img.rgba.clone()), stencil: false, ..**img };
-            // Nothing is left but to draw it.
-            let transfer = self.gs.transfer.take();
-            self.draw_image(&Later::ready(Arc::new(own)), false);
-            self.gs.transfer = transfer;
-            return;
-        }
-        let Some(pm) = tiny_skia::PixmapRef::from_bytes(own.as_deref().unwrap_or(&img.rgba), w, h) else { return };
+        let Some(pm) = tiny_skia::PixmapRef::from_bytes(&img.rgba, w, h) else { return };
         let mut paint = Paint::default();
         paint.anti_alias = true;
-        let sm = self.gs.smask.clone();
-        if patterned {
-            let area = IRect::from_rect(&p.device_bounds(&ctm)).intersect(&self.canvas.clip_rect());
-            let Some(mut buf) = self.pattern_pixels(area) else { return };
-            let Some(mut cut) = Pixmap::new(area.w as u32, area.h as u32) else { return };
-            let off = Transform::from_translate(-area.x as f32, -area.y as f32);
-            paint.shader = tiny_skia::Pattern::new(pm, tiny_skia::SpreadMode::Pad, quality, 1.0, ts_of(&im));
-            cut.fill_path(&dp, &paint, FillRule::Winding, off, None);
-            for (p, c) in buf.chunks_exact_mut(4).zip(cut.data().chunks_exact(4)) {
-                for v in p {
-                    *v = (*v as u32 * c[3] as u32 / 255) as u8;
-                }
+        let area = IRect::from_rect(&p.device_bounds(&ctm)).intersect(&self.canvas.clip_rect());
+        let Some(mut buf) = self.pattern_pixels(area) else { return };
+        let Some(mut cut) = Pixmap::new(area.w as u32, area.h as u32) else { return };
+        let off = Transform::from_translate(-area.x as f32, -area.y as f32);
+        paint.shader = tiny_skia::Pattern::new(pm, tiny_skia::SpreadMode::Pad, quality, 1.0, ts_of(&im));
+        cut.fill_path(&dp, &paint, FillRule::Winding, off, None);
+        for (p, c) in buf.chunks_exact_mut(4).zip(cut.data().chunks_exact(4)) {
+            for v in p {
+                *v = (*v as u32 * c[3] as u32 / 255) as u8;
             }
-            self.canvas.draw_buffer(area, buf, self.gs.fill_alpha, self.gs.blend, sm.as_ref());
-            return;
         }
-        paint.blend_mode = self.gs.blend;
-        paint.shader = tiny_skia::Pattern::new(pm, tiny_skia::SpreadMode::Pad, quality, self.gs.fill_alpha, ts_of(&im));
-        self.canvas.fill_path(&dp, FillRule::Winding, &paint, sm.as_ref(), Transform::identity());
+        let sm = self.gs.smask.clone();
+        self.canvas.draw_buffer(area, buf, self.gs.fill_alpha, self.gs.blend, sm.as_ref());
     }
 
     // ------------------------------------------------------------------ shadings & patterns
@@ -1766,20 +1708,8 @@ impl<'a> Interp<'a> {
         let b = dp.bounds();
         let area = IRect::from_rect(&Rect::new(b.left() as f64, b.top() as f64, b.right() as f64, b.bottom() as f64)).intersect(&self.canvas.clip_rect());
         let Some(buf) = self.pattern_pixels(area) else { return };
-        if self.gs.blend == BlendMode::SourceOver {
-            let sm = self.gs.smask.clone();
-            return self.canvas.fill_pixels(&UPath::from_skia(dp), &Matrix::IDENTITY, area, rule == FillRule::EvenOdd, buf, self.gs.fill_alpha, sm.as_ref());
-        }
-        // Use the buffer as a shader clipped by the path.
-        let Some(size) = tiny_skia::IntSize::from_wh(area.w as u32, area.h as u32) else { return };
-        let Some(pm) = Pixmap::from_vec(buf, size) else { return };
-        let shader = tiny_skia::Pattern::new(pm.as_ref(), tiny_skia::SpreadMode::Pad, tiny_skia::FilterQuality::Nearest, self.gs.fill_alpha, Transform::from_translate(area.x as f32, area.y as f32));
-        let mut paint = Paint::default();
-        paint.shader = shader;
-        paint.anti_alias = true;
-        paint.blend_mode = self.gs.blend;
         let sm = self.gs.smask.clone();
-        self.canvas.fill_path(dp, rule, &paint, sm.as_ref(), Transform::identity());
+        self.canvas.fill_pixels(&UPath::from_skia(dp), &Matrix::IDENTITY, area, rule == FillRule::EvenOdd, buf, self.gs.fill_alpha, self.gs.blend, sm.as_ref());
     }
 
     /// The current fill pattern over a part of the page.

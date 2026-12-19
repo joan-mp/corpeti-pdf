@@ -14,7 +14,7 @@ use rayon::prelude::*;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use tiny_skia::Mask;
+use tiny_skia::{BlendMode, Mask};
 
 pub struct Clip {
     /// Nothing is inside beyond this; in pixels of the layer.
@@ -631,6 +631,40 @@ impl Fine {
         b.blend(&mut px[from * 4..(from + n) * 4], cov, None);
     }
 
+    /// The same with another blend mode, through the edge of a clip if any.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mix(&mut self, mode: BlendMode, b: &impl Ink, px: &mut [u8], row: usize, x: usize, n: usize, cov: Cov, clip: Option<&[u8]>) {
+        self.make_way(px, row, x, n);
+        let from = row * self.w + x;
+        let px = px.as_chunks_mut::<4>().0;
+        if self.any {
+            self.each(from, n, |p| px[p.at as usize] = p.resolve().to_le_bytes());
+        }
+        for (i, px) in px[from..from + n].chunks_mut(16).enumerate() {
+            let at = i * 16;
+            let mut k = [0u8; 16];
+            match cov {
+                Cov::Run(_, c) => k[..px.len()].fill(c),
+                Cov::Cells(c) => k[..px.len()].copy_from_slice(&c[at..at + px.len()]),
+            }
+            if let Some(c) = clip {
+                k.iter_mut().zip(&c[at..]).for_each(|(k, &c)| *k = super::fill::div255(*k as u16 * c as u16) as u8);
+            }
+            if k == [0; 16] {
+                continue;
+            }
+            let s = b.colors(at);
+            // Nothing changes nothing, in any mode.
+            if s == [0; 16] {
+                continue;
+            }
+            let mut d = [0u32; 16];
+            d.iter_mut().zip(&*px).for_each(|(d, p)| *d = u32::from_le_bytes(*p));
+            super::blends::blend(mode, &s, &mut d, &k);
+            px.iter_mut().zip(d).for_each(|(p, d)| *p = d.to_le_bytes());
+        }
+    }
+
     /// The same through the edge of a clip.
     pub fn paint_edge(&mut self, b: &impl Ink, px: &mut [u8], row: usize, x: usize, n: usize, cov: Cov, (clip, inside): (&[u8], &[u16])) {
         self.make_way(px, row, x, n);
@@ -832,7 +866,7 @@ mod tests {
             let mut s = Surface::new(tiny_skia::Pixmap::new(90, 70).unwrap());
             for &b in halves {
                 let c = cut(&root(), &half(b));
-                s.fill(&page, &Matrix::IDENTITY, ALL, false, super::super::surface::Paint::Solid(super::super::fill::SolidBlend::new([1.0, 0.0, 0.0], 1.0)), Through { clip: Some(c), mask: None });
+                s.fill(&page, &Matrix::IDENTITY, ALL, false, super::super::surface::Paint::Solid(super::super::fill::SolidBlend::new([1.0, 0.0, 0.0], 1.0)), Through { clip: Some(c), ..Default::default() });
             }
             s.into_pixmap().data().to_vec()
         };

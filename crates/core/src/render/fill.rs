@@ -236,8 +236,11 @@ fn flatten(path: impl Iterator<Item = Seg>, m: &Matrix, rect: IRect, lines: &mut
                     continue;
                 }
                 // Within a tenth of a pixel of the curve.
-                let d = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| (a.0 - 2.0 * b.0 + c.0).hypot(a.1 - 2.0 * b.1 + c.1);
-                let n = (d(p0, p1, p2).max(d(p1, p2, p3)) * 7.5).sqrt().ceil().clamp(1.0, 500.0) as usize;
+                let d = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| {
+                    let (x, y) = (a.0 - 2.0 * b.0 + c.0, a.1 - 2.0 * b.1 + c.1);
+                    x * x + y * y
+                };
+                let n = (d(p0, p1, p2).max(d(p1, p2, p3)).sqrt() * 7.5).sqrt().ceil().clamp(1.0, 500.0) as usize;
                 // Power basis.
                 let c = |a: f64, b: f64, c: f64, d: f64| (d - 3.0 * c + 3.0 * b - a, 3.0 * (c - 2.0 * b + a), 3.0 * (b - a));
                 let (ax, bx, cx) = c(p0.0, p1.0, p2.0, p3.0);
@@ -642,6 +645,8 @@ pub trait Ink: Copy {
     fn opaque(&self) -> bool;
     /// From pixel `i` on.
     fn from(&self, i: usize) -> Self;
+    /// Sixteen of them, from pixel `i` on; those there are not are anything.
+    fn colors(&self, i: usize) -> [u32; 16];
     /// `dst` is RGBA; `mask` gives one more factor per pixel.
     fn blend(&self, dst: &mut [u8], cov: Cov, mask: Option<&[u8]>);
 }
@@ -654,6 +659,9 @@ pub struct Colors<'a> {
 }
 
 impl Ink for Colors<'_> {
+    fn colors(&self, i: usize) -> [u32; 16] {
+        std::array::from_fn(|k| self.px.get(i + k).map_or(0, |p| scale(u32::from_le_bytes(*p), self.alpha as u32)))
+    }
     #[inline(always)]
     fn at(&self, i: usize) -> u32 {
         let c = u32::from_le_bytes(self.px[i]);
@@ -746,6 +754,10 @@ impl Ink for SolidBlend {
     #[inline(always)]
     fn at(&self, _: usize) -> u32 {
         self.c
+    }
+
+    fn colors(&self, _: usize) -> [u32; 16] {
+        [self.c; 16]
     }
 
     #[inline(always)]
@@ -1009,5 +1021,38 @@ mod tests {
             assert_eq!(cross(&mut a, row, 1, line, ends), cross_slow(&mut b, row, 1, line, ends));
             assert!(a == b);
         }
+    }
+
+    /// Thin strokes of curves made from lines are as good as from curves.
+    #[test]
+    fn strokes_of_lines_for_curves() {
+        let mut seed = 11u64;
+        let mut rnd = |b: f32| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            b * (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let (mut curves, mut lines) = (0.0, 0.0);
+        for i in 0..200 {
+            let mut b = tiny_skia::PathBuilder::new();
+            b.move_to(8.0 + rnd(48.0), 8.0 + rnd(48.0));
+            for _ in 0..1 + i % 3 {
+                b.cubic_to(8.0 + rnd(48.0), 8.0 + rnd(48.0), 8.0 + rnd(48.0), 8.0 + rnd(48.0), 8.0 + rnd(48.0), 8.0 + rnd(48.0));
+            }
+            let path = b.finish().unwrap();
+            let width = 0.5 + rnd(3.5);
+            let join = [tiny_skia::LineJoin::Miter, tiny_skia::LineJoin::Round, tiny_skia::LineJoin::Bevel][i % 3];
+            let draw = |p: &tiny_skia::Path, k: f32| {
+                let p = p.clone().transform(tiny_skia::Transform::from_scale(k, k)).unwrap();
+                let o = p.stroke(&tiny_skia::Stroke { width: width * k, line_join: join, ..Default::default() }, 1.0).unwrap();
+                let n = (64.0 * k) as i32;
+                raster(&UPath::from_skia(&o), &Matrix::IDENTITY, IRect { x: 0, y: 0, w: n, h: n }, false)
+            };
+            let big = draw(&path, 8.0);
+            let truth: Vec<f32> = (0..64 * 64).map(|i| (0..64).map(|j| big[(i / 64 * 8 + j / 8) * 512 + i % 64 * 8 + j % 8] as f32).sum::<f32>() / 64.0).collect();
+            let off = |c: Vec<u8>| c.iter().zip(&truth).map(|(&a, &b)| (a as f32 - b).abs()).sum::<f32>() / truth.iter().sum::<f32>();
+            curves += off(draw(&path, 1.0));
+            lines += off(draw(&super::super::path::flat(&path).unwrap(), 1.0));
+        }
+        assert!(lines < curves && lines / 200.0 < 0.04);
     }
 }
