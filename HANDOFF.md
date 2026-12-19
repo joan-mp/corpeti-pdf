@@ -332,6 +332,30 @@ anything. Only page 1 is checked.
 
 ## 5. Latest work
 
+### Real maps and one queue for everything (2026-12-19)
+
+`bench/maps.py` fetches 15 public maps and plans (USGS, NPS, Wikimedia,
+Mozilla's bug tracker) to `../corpeti-bench/maps` and compares with Poppler.
+They showed what neither the arena nor the pdf.js corpus did; see
+`bench/LIMITS.md` for numbers and for what is and isn't proven about limits.
+
+- Everything with normal blending goes through the queue in
+  `render/surface.rs`: colors, pictures, images (`sample.rs`, read when drawn)
+  and groups. Clips (`clip.rs`, a tree) and soft masks are applied to what is
+  drawn, never to whole pages. Other blend modes still use tiny-skia and
+  `Canvas::draw_mask`.
+- The queue is drawn in the background while more is read.
+- A surface knows which part was drawn on (`Drawn.part`); `pool.rs` relies on
+  that to hand out blank pictures: whoever writes pixels another way must go
+  through `Surface::px`, which marks all of it.
+- Groups are drawn directly the first time, unless forms are inside.
+- Upright images paint all pixels they touch: no seams between tiles.
+- Images: CMYK by 16 pixels, rows added up before columns (`Shrink`).
+- Freeing operands on other threads was tried: malloc's locks made it worse.
+- `perf -g` is not permitted here; stopping the program with gdb at intervals
+  shows stacks well enough.
+
+
 - Viewer with selection, copying and search. Clips of a page no longer cut its
   annotations.
 - JPEG 2000 is decoded at the resolution shown, and big images only where they

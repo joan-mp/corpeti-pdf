@@ -1,5 +1,8 @@
 # Corpeti and PDF Arena
 
+> Out of date: timings and the list of readers are from before the speed work
+> of December 2026. Current state: `LIMITS.md`.
+
 Local measurements on 2026-12-18 use a Ryzen AI 9 365 running Linux. The [published results](https://github.com/devruso-php-caca/pdf-arena/blob/62d975a5dd4106626d242e57cad48dfeb75914e3/docs/datos.js) were updated on 2026-12-17 and use an Apple M1 Pro with 32 GB. Hardware and operating systems differ, so the figures indicate where to investigate and do not establish an official ranking.
 
 Both runs use seed `860008013`, a 1,000 px long side and a fresh process for every page. The local generator produced different byte sizes for eight of the nine files. Corpeti values are medians of three release runs per session. The Arena columns use the published values for the fastest reader with a valid result on that row. Arena has not judged Corpeti.
