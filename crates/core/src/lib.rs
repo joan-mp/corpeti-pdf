@@ -21,6 +21,7 @@ pub mod psc;
 pub mod render;
 mod mesh;
 pub mod shading;
+mod simd;
 pub mod text;
 pub mod xref;
 

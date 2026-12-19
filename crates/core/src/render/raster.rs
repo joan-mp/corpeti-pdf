@@ -13,6 +13,7 @@
 use super::canvas::IRect;
 use super::path::{Seg, UPath};
 use crate::geom::Matrix;
+use crate::simd::F16;
 use rayon::prelude::*;
 
 #[derive(Clone, Copy)]
@@ -103,101 +104,106 @@ fn flatten(path: &UPath, m: &Matrix, rect: IRect, orient: bool) -> (Vec<Line>, f
     (lines, area_tot, perim, nsub)
 }
 
-/// Accumulate one line into band rows [by0, by0 + rows) of `acc` (width w+2).
+/// Rows handled together: one column of a band is one vector.
+const ROWS: usize = 16;
+type Column = [f32; ROWS];
+
+/// Add a line to the bands of `acc` (w + 2 columns each), the first of which
+/// starts at row `top`.
 #[inline]
-fn draw_line(acc: &mut [f32], w: usize, by0: usize, rows: usize, l: Line) {
-    let (mut p0, mut p1) = ((l.x0, l.y0), (l.x1, l.y1));
-    if (p0.1 - p1.1).abs() < 1e-9 {
+fn deposit(acc: &mut [Column], w: usize, top: f32, l: &Line) {
+    let (dir, x0, y0, x1, y1) = if l.y0 < l.y1 { (1.0, l.x0, l.y0, l.x1, l.y1) } else { (-1.0, l.x1, l.y1, l.x0, l.y0) };
+    if y1 - y0 < 1e-9 {
         return;
     }
-    let dir = if p0.1 < p1.1 {
-        1.0f32
-    } else {
-        std::mem::swap(&mut p0, &mut p1);
-        -1.0f32
-    };
-    let top = by0 as f32;
-    let bot = (by0 + rows) as f32;
-    if p1.1 <= top || p0.1 >= bot {
-        return;
+    let wf = w as f32;
+    if x0.min(x1) >= 0.0 && x0.max(x1) <= wf {
+        return piece(acc, w, top, dir, (x0, y0, x1, y1));
     }
     // Split at x = 0 and x = w: outside parts become vertical lines on the border.
-    let wf = w as f32;
-    let dxdy = (p1.0 - p0.0) / (p1.1 - p0.1);
-    let mut pieces: [(f32, f32, f32, f32); 3] = [(0.0, 0.0, 0.0, 0.0); 3];
-    let mut np = 0;
-    {
-        // Parametrize by y; find y where x crosses 0 and w.
-        let mut cuts = [p0.1, p1.1, p1.1, p1.1];
-        let mut nc = 1;
-        for xb in [0.0f32, wf] {
-            if (p0.0 - xb) * (p1.0 - xb) < 0.0 {
-                let y = p0.1 + (xb - p0.0) / dxdy;
-                cuts[nc] = y;
-                nc += 1;
-            }
-        }
-        cuts[nc] = p1.1;
-        nc += 1;
-        let c = &mut cuts[..nc];
-        c.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        for k in 0..nc - 1 {
-            let (ya, yb) = (c[k], c[k + 1]);
-            if yb - ya <= 0.0 {
-                continue;
-            }
-            let xa = (p0.0 + (ya - p0.1) * dxdy).clamp(0.0, wf);
-            let xb = (p0.0 + (yb - p0.1) * dxdy).clamp(0.0, wf);
-            pieces[np] = (xa, ya, xb, yb);
-            np += 1;
+    let slope = (x1 - x0) / (y1 - y0);
+    let mut cuts = [y0, y1, y1, y1];
+    let mut n = 1;
+    for x in if x0 < x1 { [0.0, wf] } else { [wf, 0.0] } {
+        if (x0 < x) != (x1 < x) {
+            cuts[n] = (y0 + (x - x0) / slope).clamp(cuts[n - 1], y1);
+            n += 1;
         }
     }
-    let stride = w + 2;
-    for &(x0, y0, x1, y1) in &pieces[..np] {
-        let y0c = y0.max(top);
-        let y1c = y1.min(bot);
-        if y1c <= y0c {
+    cuts[n] = y1;
+    for c in cuts[..=n].windows(2) {
+        if c[0] < c[1] {
+            let at = |y: f32| (x0 + (y - y0) * slope).clamp(0.0, wf);
+            let (a, b) = (at(c[0]), at(c[1]));
+            // Rounding must not tilt what is on the border.
+            let mid = x0 + ((c[0] + c[1]) * 0.5 - y0) * slope;
+            let (a, b) = if mid <= 0.0 { (0.0, 0.0) } else if mid >= wf { (wf, wf) } else { (a, b) };
+            piece(acc, w, top, dir, (a, c[0], b, c[1]));
+        }
+    }
+}
+
+/// The part of a line that is within the width, going down.
+///
+/// In a row where a line goes from `lo` to `hi`, the mean of max(u - x, 0)
+/// over its points x is H(u) = t^2 / 2(hi - lo) + max(u - hi, 0), with t the
+/// part of lo..hi before u. The area to the right of the line inside column
+/// c is the height times H(c + 1) - H(c), and what is kept is how much that
+/// differs from column to column. All of it goes for sixteen rows at once.
+#[inline]
+fn piece(acc: &mut [Column], w: usize, top: f32, dir: f32, (x0, y0, x1, y1): (f32, f32, f32, f32)) {
+    let slope = (x1 - x0) / (y1 - y0);
+    let (left, right) = (x0.min(x1), x0.max(x1));
+    let at = |y: f32| (x0 + (y - y0) * slope).max(left).min(right);
+    const R: f32 = ROWS as f32;
+    const STEPS: [f32; ROWS] = {
+        let mut s = [0.0; ROWS];
+        let mut i = 0;
+        while i < ROWS {
+            s[i] = i as f32;
+            i += 1;
+        }
+        s
+    };
+    let v = F16::splat;
+    let (zero, one, steps) = (v(0.0), v(1.0), F16::load(&STEPS));
+    let first = ((y0 - top).max(0.0) / R) as usize;
+    for (b, acc) in acc.chunks_exact_mut(w + 2).enumerate().skip(first) {
+        let t = top + (b * ROWS) as f32;
+        if t >= y1 {
+            break;
+        }
+        let (p, q) = (at(t.max(y0)), at((t + R).min(y1)));
+        let from = p.min(q) as usize;
+        let cols = &mut acc[from..=p.max(q) as usize + 1];
+        let r = steps + v(t);
+        let (ya, yb) = (r.max(v(y0)), (r + one).min(v(y1)));
+        let d = (yb - ya).max(zero) * v(dir);
+        let mut u = v((from + 1) as f32);
+        if cols.len() == 2 {
+            // Within one column: all of it but the part left of the line.
+            let mid = (ya + yb - v(2.0 * y0)).mul_add(v(0.5 * slope), v(x0));
+            let part = d * (u - mid).max(zero).min(one);
+            (F16::load(&cols[0]) + part).store(&mut cols[0]);
+            (F16::load(&cols[1]) + (d - part)).store(&mut cols[1]);
             continue;
         }
-        let dxdy = if y1 > y0 { (x1 - x0) / (y1 - y0) } else { 0.0 };
-        let mut x = x0 + (y0c - y0) * dxdy;
-        let ys = y0c.floor() as usize;
-        let ye = (y1c.ceil() as usize).min(by0 + rows);
-        for y in ys..ye {
-            let row = (y - by0) * stride;
-            let dy = ((y + 1) as f32).min(y1c) - (y as f32).max(y0c);
-            let xnext = x + dxdy * dy;
-            let d = dy * dir;
-            let (xa, xb) = if x < xnext { (x, xnext) } else { (xnext, x) };
-            let xaf = xa.floor();
-            let xai = xaf as usize;
-            let xbc = xb.ceil();
-            let xbi = xbc as usize;
-            if xbi <= xai + 1 {
-                let xmf = 0.5 * (x + xnext) - xaf;
-                acc[row + xai] += d - d * xmf;
-                acc[row + xai + 1] += d * xmf;
-            } else {
-                let s = 1.0 / (xb - xa);
-                let x0f = xa - xaf;
-                let a0 = 0.5 * s * (1.0 - x0f) * (1.0 - x0f);
-                let x1f = xb - xbc + 1.0;
-                let am = 0.5 * s * x1f * x1f;
-                acc[row + xai] += d * a0;
-                if xbi == xai + 2 {
-                    acc[row + xai + 1] += d * (1.0 - a0 - am);
-                } else {
-                    let a1 = s * (1.5 - x0f);
-                    acc[row + xai + 1] += d * (a1 - a0);
-                    for xi in xai + 2..xbi - 1 {
-                        acc[row + xi] += d * s;
-                    }
-                    let a2 = a1 + (xbi - xai - 3) as f32 * s;
-                    acc[row + xbi - 1] += d * (1.0 - a2 - am);
-                }
-                acc[row + xbi] += d * am;
-            }
-            x = xnext;
+        if cols.len() > 3 * ROWS {
+            shallow(cols, from, t, dir, slope, (ya.to_array(), yb.to_array()), &at);
+            continue;
+        }
+        let x = |y: F16| (y - v(y0)).mul_add(v(slope), v(x0)).max(v(left)).min(v(right));
+        let (p, q) = (x(ya), x(yb));
+        let (lo, hi) = (p.min(q), p.max(q));
+        let wide = hi - lo;
+        let k = wide.max(v(1e-6)).recip_half();
+        let (mut h0, mut h1) = (zero, zero);
+        for a in cols {
+            let t = (u - lo).max(zero).min(wide);
+            let h = (t * t).mul_add(k, (u - hi).max(zero));
+            d.mul_add((h - h1) - (h1 - h0), F16::load(a)).store(a);
+            (h0, h1) = (h1, h);
+            u = u + one;
         }
     }
 }
@@ -210,7 +216,9 @@ pub fn coverage(path: &UPath, m: &Matrix, rect: IRect, even_odd: bool, mode: Opt
         let lines = flatten(path, m, rect, false).0;
         return (resolve(&lines, w, h, Mode::Area, even_odd), Mode::Area);
     }
+    let t0 = std::time::Instant::now();
     let (lines, area, perim, nsub) = flatten(path, m, rect, true);
+    crate::trace("flatten", t0);
     let mode = mode.unwrap_or({
         // Mean width of the pieces, in pixels.
         let mean_w = if perim > 0.0 { 2.0 * area / perim } else { 1.0 };
@@ -420,100 +428,114 @@ pub fn thin_stroke_coverage(path: &UPath, m: &Matrix, rect: IRect, w_px: f64) ->
     acc.iter().map(|&v| (v.min(1.0) * 255.0 + 0.5) as u8).collect()
 }
 
+/// The same for a line that crosses many columns in each row: all but the
+/// first and last two get the same.
+#[allow(clippy::too_many_arguments)]
+fn shallow(cols: &mut [Column], from: usize, top: f32, dir: f32, slope: f32, (ya, yb): ([f32; ROWS], [f32; ROWS]), at: &impl Fn(f32) -> f32) {
+    let each = dir / slope.abs();
+    for i in 0..ROWS {
+        if yb[i] <= ya[i] {
+            continue;
+        }
+        debug_assert!(ya[i] >= top);
+        let d = (yb[i] - ya[i]) * dir;
+        let (p, q) = (at(ya[i]), at(yb[i]));
+        let (lo, hi) = (p.min(q), p.max(q));
+        let (a, b) = (lo as usize, hi as usize);
+        if b < a + 2 {
+            // As in `piece`, for one row.
+            let k = 0.5 / (hi - lo).max(1e-6);
+            let (mut h0, mut h1) = (0.0, 0.0);
+            for c in a..=b + 1 {
+                let u = (c + 1) as f32;
+                let t = (u - lo).max(0.0).min(hi - lo);
+                let h = t * t * k + (u - hi).max(0.0);
+                cols[c - from][i] += d * ((h - h1) - (h1 - h0));
+                (h0, h1) = (h1, h);
+            }
+            continue;
+        }
+        // Area right of the line in the first column, and so on.
+        let l = (a + 1) as f32 - lo;
+        let first = 0.5 * each * l * l;
+        cols[a - from][i] += first;
+        cols[a + 1 - from][i] += each * (l + 0.5) - first;
+        for c in &mut cols[a + 2 - from..b - from] {
+            c[i] += each;
+        }
+        let r = hi - b as f32;
+        // Up to column b, not included, with what is left for after it.
+        let before = each * ((b as f32 - lo) - 0.5);
+        let last = d - 0.5 * each * r * r;
+        cols[b - from][i] += last - before;
+        cols[b + 1 - from][i] += d - last;
+    }
+}
+
 fn resolve(lines: &[Line], w: usize, h: usize, mode: Mode, even_odd: bool) -> Vec<u8> {
     let mut out = vec![0u8; w * h];
     if w == 0 || h == 0 {
         return out;
     }
-    const BAND: usize = 16;
-    let nb = h.div_ceil(BAND);
-    let band_of = |y: f32| ((y.max(0.0) as usize) / BAND).min(nb - 1);
-    // Bucket lines by band (CSR) when lines are short relative to the page;
-    // long lines (spanning many bands) just scan everything.
-    let entries: usize = lines
-        .iter()
-        .map(|l| {
-            let (ya, yb) = if l.y0 < l.y1 { (l.y0, l.y1) } else { (l.y1, l.y0) };
-            if yb <= 0.0 || ya >= h as f32 { 0 } else { band_of(yb) - band_of(ya) + 1 }
-        })
-        .sum();
-    let bucket: Option<(Vec<u32>, Vec<u32>)> = (nb > 1 && entries <= 3 * lines.len() && lines.len() < u32::MAX as usize).then(|| {
-        let mut start = vec![0u32; nb + 1];
-        for l in lines {
-            let (ya, yb) = if l.y0 < l.y1 { (l.y0, l.y1) } else { (l.y1, l.y0) };
-            if yb <= 0.0 || ya >= h as f32 {
-                continue;
-            }
-            for b in band_of(ya)..=band_of(yb) {
-                start[b + 1] += 1;
-            }
-        }
-        for b in 0..nb {
-            start[b + 1] += start[b];
-        }
-        let mut fill = start.clone();
-        let mut idx = vec![0u32; entries];
-        for (i, l) in lines.iter().enumerate() {
-            let (ya, yb) = if l.y0 < l.y1 { (l.y0, l.y1) } else { (l.y1, l.y0) };
-            if yb <= 0.0 || ya >= h as f32 {
-                continue;
-            }
-            for b in band_of(ya)..=band_of(yb) {
-                idx[fill[b] as usize] = i as u32;
-                fill[b] += 1;
-            }
-        }
-        (start, idx)
-    });
+    // Each task reads all the lines: not too many of them, and no more rows
+    // than fit in the second level cache.
+    const BANDS: usize = 2;
     let work = |(b, chunk): (usize, &mut [u8])| {
-        let by0 = b * BAND;
-        let rows = chunk.len() / w;
-        let stride = w + 2;
-        let mut acc = vec![0f32; stride * rows + 2];
-        let (top, bot) = (by0 as f32, (by0 + rows) as f32);
-        let mut one = |l: Line| {
-            let (ya, yb) = if l.y0 < l.y1 { (l.y0, l.y1) } else { (l.y1, l.y0) };
-            if yb <= top || ya >= bot {
-                return;
+        let top = b * BANDS * ROWS;
+        let mut acc = vec![[0f32; ROWS]; (w + 2) * (chunk.len() / w).div_ceil(ROWS)];
+        let (t, e) = (top as f32, (top + chunk.len() / w) as f32);
+        for l in lines {
+            if l.y0.max(l.y1) > t && l.y0.min(l.y1) < e {
+                deposit(&mut acc, w, t, l);
             }
-            draw_line(&mut acc, w, by0, rows, l);
-        };
-        match &bucket {
-            Some((start, idx)) => {
-                for &i in &idx[start[b] as usize..start[b + 1] as usize] {
-                    one(lines[i as usize]);
-                }
-            }
-            None => lines.iter().for_each(|&l| one(l)),
         }
-        for r in 0..rows {
-            let mut s = 0f32;
-            let row = &acc[r * stride..r * stride + w];
-            let o = &mut chunk[r * w..r * w + w];
-            for x in 0..w {
-                s += row[x];
-                let c = match mode {
-                    Mode::Density => 1.0 - (-s.abs()).exp(),
-                    Mode::Area => {
-                        if even_odd {
-                            // Triangle wave of the winding integral.
-                            let t = s.abs() % 2.0;
-                            if t > 1.0 { 2.0 - t } else { t }
-                        } else {
-                            s.abs().min(1.0)
-                        }
-                    }
-                };
-                o[x] = (c * 255.0 + 0.5) as u8;
+        for (acc, chunk) in acc.chunks(w + 2).zip(chunk.chunks_mut(w * ROWS)) {
+            match (mode, even_odd) {
+                (Mode::Density, _) => columns(acc, chunk, w, |s| 1.0 - exp_neg(s.abs())),
+                // Triangle wave of the winding integral.
+                (Mode::Area, true) => columns(acc, chunk, w, |s| (s - 2.0 * (s * 0.5).round_ties_even()).abs()),
+                (Mode::Area, false) => columns(acc, chunk, w, |s| s.abs().min(1.0)),
             }
         }
     };
     if w * h <= 16384 {
-        out.chunks_mut(BAND * w).enumerate().for_each(work);
+        out.chunks_mut(BANDS * ROWS * w).enumerate().for_each(work);
     } else {
-        out.par_chunks_mut(BAND * w).enumerate().for_each(work);
+        out.par_chunks_mut(BANDS * ROWS * w).enumerate().with_max_len(1).for_each(work);
     }
     out
+}
+
+/// Sum a band from left to right and turn it into coverage.
+#[inline(always)]
+fn columns(acc: &[Column], out: &mut [u8], w: usize, cov: impl Fn(f32) -> f32) {
+    let mut sum = [0f32; ROWS];
+    let mut block = [[0u8; ROWS]; 64];
+    for x in (0..w).step_by(64) {
+        let n = (w - x).min(64);
+        for (b, a) in block[..n].iter_mut().zip(&acc[x..]) {
+            for i in 0..ROWS {
+                sum[i] += a[i];
+                // Within 0..=255: plain conversions vectorize better.
+                b[i] = unsafe { (cov(sum[i]) * 255.0 + 0.5).to_int_unchecked::<i32>() } as u8;
+            }
+        }
+        for (i, row) in out.chunks_mut(w).enumerate() {
+            for (o, b) in row[x..x + n].iter_mut().zip(&block) {
+                *o = b[i];
+            }
+        }
+    }
+}
+
+/// exp(-x) for x >= 0, to about 2e-6.
+#[inline(always)]
+fn exp_neg(x: f32) -> f32 {
+    let v = (x * -std::f32::consts::LOG2_E).max(-120.0);
+    let n = v.round_ties_even();
+    let f = v - n;
+    let p = 1.0 + f * (0.693_147_2 + f * (0.240_226_5 + f * (0.055_504_11 + f * (0.009_618_13 + f * 0.001_333_36))));
+    p * f32::from_bits(((unsafe { n.to_int_unchecked::<i32>() } + 127) << 23) as u32)
 }
 
 /// True when `path` is a single convex subpath (control points included),
@@ -575,4 +597,148 @@ pub fn is_single_convex(path: &UPath) -> bool {
         turn += cr.atan2(dot);
     }
     (turn.abs() - std::f64::consts::TAU).abs() < 1e-3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Accumulate one line into band rows [by0, by0 + rows) of `acc` (width w+2).
+    fn draw_line(acc: &mut [f32], w: usize, by0: usize, rows: usize, l: Line) {
+        let (mut p0, mut p1) = ((l.x0, l.y0), (l.x1, l.y1));
+        if (p0.1 - p1.1).abs() < 1e-9 {
+            return;
+        }
+        let dir = if p0.1 < p1.1 {
+            1.0f32
+        } else {
+            std::mem::swap(&mut p0, &mut p1);
+            -1.0f32
+        };
+        let top = by0 as f32;
+        let bot = (by0 + rows) as f32;
+        if p1.1 <= top || p0.1 >= bot {
+            return;
+        }
+        // Split at x = 0 and x = w: outside parts become vertical lines on the border.
+        let wf = w as f32;
+        let dxdy = (p1.0 - p0.0) / (p1.1 - p0.1);
+        let mut pieces: [(f32, f32, f32, f32); 3] = [(0.0, 0.0, 0.0, 0.0); 3];
+        let mut np = 0;
+        {
+            // Parametrize by y; find y where x crosses 0 and w.
+            let mut cuts = [p0.1, p1.1, p1.1, p1.1];
+            let mut nc = 1;
+            for xb in [0.0f32, wf] {
+                if (p0.0 - xb) * (p1.0 - xb) < 0.0 {
+                    let y = p0.1 + (xb - p0.0) / dxdy;
+                    cuts[nc] = y;
+                    nc += 1;
+                }
+            }
+            cuts[nc] = p1.1;
+            nc += 1;
+            let c = &mut cuts[..nc];
+            c.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            for k in 0..nc - 1 {
+                let (ya, yb) = (c[k], c[k + 1]);
+                if yb - ya <= 0.0 {
+                    continue;
+                }
+                let xa = (p0.0 + (ya - p0.1) * dxdy).clamp(0.0, wf);
+                let xb = (p0.0 + (yb - p0.1) * dxdy).clamp(0.0, wf);
+                pieces[np] = (xa, ya, xb, yb);
+                np += 1;
+            }
+        }
+        let stride = w + 2;
+        for &(x0, y0, x1, y1) in &pieces[..np] {
+            let y0c = y0.max(top);
+            let y1c = y1.min(bot);
+            if y1c <= y0c {
+                continue;
+            }
+            let dxdy = if y1 > y0 { (x1 - x0) / (y1 - y0) } else { 0.0 };
+            let mut x = x0 + (y0c - y0) * dxdy;
+            let ys = y0c.floor() as usize;
+            let ye = (y1c.ceil() as usize).min(by0 + rows);
+            for y in ys..ye {
+                let row = (y - by0) * stride;
+                let dy = ((y + 1) as f32).min(y1c) - (y as f32).max(y0c);
+                let xnext = (x + dxdy * dy).clamp(x0.min(x1), x0.max(x1));
+                let d = dy * dir;
+                let (xa, xb) = if x < xnext { (x, xnext) } else { (xnext, x) };
+                let xaf = xa.floor();
+                let xai = xaf as usize;
+                let xbc = xb.ceil();
+                let xbi = xbc as usize;
+                if xbi <= xai + 1 {
+                    let xmf = 0.5 * (x + xnext) - xaf;
+                    acc[row + xai] += d - d * xmf;
+                    acc[row + xai + 1] += d * xmf;
+                } else {
+                    let s = 1.0 / (xb - xa);
+                    let x0f = xa - xaf;
+                    let a0 = 0.5 * s * (1.0 - x0f) * (1.0 - x0f);
+                    let x1f = xb - xbc + 1.0;
+                    let am = 0.5 * s * x1f * x1f;
+                    acc[row + xai] += d * a0;
+                    if xbi == xai + 2 {
+                        acc[row + xai + 1] += d * (1.0 - a0 - am);
+                    } else {
+                        let a1 = s * (1.5 - x0f);
+                        acc[row + xai + 1] += d * (a1 - a0);
+                        for xi in xai + 2..xbi - 1 {
+                            acc[row + xi] += d * s;
+                        }
+                        let a2 = a1 + (xbi - xai - 3) as f32 * s;
+                        acc[row + xbi - 1] += d * (1.0 - a2 - am);
+                    }
+                    acc[row + xbi] += d * am;
+                }
+                x = xnext;
+            }
+        }
+    }
+
+    #[test]
+    fn sixteen_rows_at_once_give_the_same_as_one_by_one() {
+        let mut seed = 9u64;
+        let mut rnd = |a: f32, b: f32| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            a + (b - a) * (seed >> 33) as f32 / (1u64 << 31) as f32
+        };
+        let (w, rows) = (70, 32);
+        for case in 0..4000 {
+            let l = match case % 5 {
+                0 => Line { x0: rnd(0.0, 70.0), y0: rnd(0.0, 48.0), x1: rnd(0.0, 70.0), y1: rnd(0.0, 48.0) },
+                1 => Line { x0: rnd(-90.0, 160.0), y0: rnd(-40.0, 90.0), x1: rnd(-90.0, 160.0), y1: rnd(-40.0, 90.0) },
+                2 => {
+                    let x = rnd(0.0, 70.0).floor() + [0.0, 0.5][case / 5 % 2];
+                    Line { x0: x, y0: rnd(0.0, 48.0), x1: x, y1: rnd(0.0, 48.0) }
+                }
+                3 => {
+                    let (x, y) = (rnd(0.0, 69.0), rnd(0.0, 47.0));
+                    Line { x0: x, y0: y, x1: x + rnd(0.0, 1.0), y1: y + rnd(0.0, 1.0) }
+                }
+                _ => Line { x0: -5.0, y0: rnd(0.0, 48.0), x1: 75.0, y1: rnd(0.0, 48.0) },
+            };
+            let mut new = vec![[0f32; ROWS]; (w + 2) * 2];
+            deposit(&mut new, w, 8.0, &l);
+            let mut one = vec![0f32; (w + 2) * rows + 2];
+            draw_line(&mut one, w, 8, rows, l);
+            for r in 0..rows {
+                let (mut a, mut b) = (0.0, 0.0);
+                for c in 0..w {
+                    a += new[r / ROWS * (w + 2) + c][r % ROWS];
+                    b += one[r * (w + 2) + c];
+                    assert!((a - b).abs() < 2e-3, "case {case} row {r} column {c}: {a} {b} of {:?}", (l.x0, l.y0, l.x1, l.y1));
+                }
+            }
+        }
+        for i in 0..1000 {
+            let x = i as f32 * 0.02;
+            assert!((exp_neg(x) - (-x).exp()).abs() < 4e-6, "{x}");
+        }
+    }
 }
