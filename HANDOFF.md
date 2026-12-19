@@ -346,8 +346,13 @@ They showed what neither the arena nor the pdf.js corpus did; see
 - Everything goes through the queue in `render/surface.rs`: colors, pictures,
   images (`sample.rs`, read when drawn) and groups, in all blend modes
   (`blends.rs`). Clips (`clip.rs`, a tree) and soft masks are applied to what
-  is drawn, never to whole pages. Left out: elements of knockout groups, and
-  blend modes in groups that are not isolated (`Canvas::element`).
+  is drawn, never to whole pages. Left out: elements of knockout
+  groups that are not opaque (`Canvas::element`). Groups that are not isolated
+  blend with a copy of what is under them, taken by the batch before
+  (`Surface::copy`).
+- Up to three batches wait in line (`Surface::send`). Their lines are made at
+  once, whoever's turn it is to be drawn.
+- `alloc.rs`: blocks from 1 MB on in pages of 2 MB; both programs use it.
 - `render/later.rs`: images, groups, impostors and soft masks are worked out
   on other cores while the page is read on. Tasks never wait for each other:
   rayon may give a waiting thread the work it waits for. What needs several is

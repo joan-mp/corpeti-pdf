@@ -45,53 +45,53 @@ than a 7.9th, but for what the second thread of each core adds.
 
 | Case | One core | All | A 7.9th | Ratio |
 |---|---|---|---|---|
-| gigapixel | 17.43 | 1.973 | 2.207 | 0.9 |
-| enigma | 8.07 | 1.239 | 1.022 | 1.2 |
-| firmamento | 0.58 | 0.100 | 0.073 | 1.4 |
-| ovillo | 0.88 | 0.162 | 0.111 | 1.5 |
-| plan_mislata | 0.52 | 0.106 | 0.066 | 1.6 |
-| topo_scan_1984 | 0.53 | 0.113 | 0.067 | 1.7 |
-| cebolla | 7.16 | 1.596 | 0.906 | 1.8 |
-| malla | 0.81 | 0.180 | 0.102 | 1.8 |
-| park_north_manitou | 0.27 | 0.062 | 0.034 | 1.8 |
-| oraculo | 0.16 | 0.037 | 0.020 | 1.8 |
-| topo_canyon | 0.30 | 0.070 | 0.038 | 1.9 |
-| geology_deathvalley | 1.44 | 0.354 | 0.182 | 1.9 |
-| geology_arkansas | 1.85 | 0.459 | 0.234 | 2.0 |
-| topo_rockies | 0.26 | 0.068 | 0.032 | 2.1 |
-| abismo | 2.40 | 0.660 | 0.304 | 2.2 |
-| topo_manhattan | 0.36 | 0.099 | 0.046 | 2.2 |
-| infinito | 0.15 | 0.050 | 0.019 | 2.7 |
-| topo_wetlands | 0.11 | 0.038 | 0.014 | 2.7 |
-| geology_fraser | 1.81 | 0.653 | 0.229 | 2.9 |
-| vaccination_sites | 0.76 | 0.322 | 0.096 | 3.4 |
-| fractal | 0.08 | 0.037 | 0.010 | 3.8 |
-| icemap | 0.06 | 0.033 | 0.007 | 4.5 |
-| park_valley_forge | 0.59 | 0.413 | 0.075 | 5.5 |
-| geology_michie | 0.22 | 0.161 | 0.028 | 5.7 |
-| scan_ankara_1924 | 0.32 | 0.260 | 0.040 | 6.5 |
-| babel:2 | 0.06 | 0.080 | 0.008 | 10.5 |
+| gigapixel | 17.34 | 1.994 | 2.195 | 0.9 |
+| enigma | 8.05 | 1.232 | 1.019 | 1.2 |
+| firmamento | 0.57 | 0.095 | 0.073 | 1.3 |
+| ovillo | 0.88 | 0.170 | 0.111 | 1.5 |
+| geology_arkansas | 1.83 | 0.377 | 0.232 | 1.6 |
+| oraculo | 0.17 | 0.037 | 0.022 | 1.7 |
+| topo_scan_1984 | 0.52 | 0.113 | 0.066 | 1.7 |
+| plan_mislata | 0.52 | 0.114 | 0.066 | 1.7 |
+| malla | 0.80 | 0.175 | 0.101 | 1.7 |
+| park_north_manitou | 0.27 | 0.060 | 0.034 | 1.8 |
+| cebolla | 7.19 | 1.605 | 0.910 | 1.8 |
+| geology_deathvalley | 1.41 | 0.324 | 0.178 | 1.8 |
+| topo_rockies | 0.26 | 0.064 | 0.033 | 2.0 |
+| topo_manhattan | 0.38 | 0.098 | 0.048 | 2.1 |
+| topo_canyon | 0.30 | 0.080 | 0.038 | 2.1 |
+| abismo | 2.37 | 0.638 | 0.300 | 2.1 |
+| infinito | 0.14 | 0.042 | 0.018 | 2.3 |
+| topo_wetlands | 0.12 | 0.037 | 0.015 | 2.5 |
+| park_valley_forge | 0.50 | 0.163 | 0.063 | 2.6 |
+| geology_fraser | 1.79 | 0.666 | 0.227 | 2.9 |
+| vaccination_sites | 0.76 | 0.307 | 0.096 | 3.2 |
+| fractal | 0.08 | 0.035 | 0.010 | 3.6 |
+| geology_michie | 0.21 | 0.127 | 0.026 | 4.9 |
+| scan_ankara_1924 | 0.29 | 0.231 | 0.036 | 6.4 |
+| babel:2 | 0.06 | 0.063 | 0.007 | 8.4 |
 
-Within 1.5x: gigapixel, enigma, firmamento, ovillo. Too short to tell (guiones, babel): most of
+Within 1.5x: gigapixel, enigma, firmamento. Too short to tell (guiones, babel, icemap): most of
 it is starting the program.
 
 ## Known not to be at the limit
 
 - **One thread reads the page** and the others wait for it: fraser,
-  abismo, michie. Much of it is allocating memory.
-- **A batch waits for the one before it**, also to make its lines, which only
-  its drawing has to (`Surface::send`). One huge stroke or path is still
-  worked out by one core: vaccination, the topo maps.
-- **park_valley_forge**: groups that are not isolated, with opacity or a blend
-  mode, still stop the queue (`Canvas::make_backdrop`, `element`).
+  vaccination, abismo, michie. Forms that are about to be drawn could be
+  decoded and read ahead on other cores, and fonts loaded there.
+- **New memory.** The system hands out pages one at a time, under one lock:
+  on babel p2, 20 threads spent 1.06 s on what takes one of them 0.04 s.
+  Blocks from 1 MB on now come in pages of 2 MB (`alloc.rs`); smaller ones
+  still don't. Look at `sys` in `time` before anything else.
 - **scan_ankara_1924**: one JPEG without a way to read it in parts, as far as
   our decoder goes. Reading Huffman codes speculatively could get past that.
-- **babel p2**: patterns are put together before anything else goes on.
-- **cebolla** (1.6 s, 16 CPU-s): every ring is worked out in every band, though
+- **babel p2**: patterns are put together for all they cover, not for what
+  shows.
+- **cebolla** (1.6 s, 17 CPU-s): every ring is worked out in every band, though
   only a few of 240 per pixel show.
-- **Work on one core, all maps together** (10.4 s): decompression about 20%,
+- **Work on one core, all maps together** (10 s): decompression about 20%,
   reading operators 10%, colors of images 8%, JPEG 8%; the rest is spread thin.
-- **Memory on maps**: 75-625 MB, where Poppler takes 30-160 MB.
+- **Memory on maps**: 70-700 MB, where Poppler takes 30-160 MB.
 
 ## Tried, without gain
 
@@ -99,6 +99,8 @@ it is starting the program.
   memory. Only for blocks up to 4 KB: fraser 1.25x, vaccination 1.13x, the
   rest the same or slower, 10-20% more memory.
 - Keeping large buffers and short clip paths out of the allocator: nothing.
+- Smaller buffers for small forms, and lists of operators used again: nothing
+  to measure, kept for being less work.
 
 ## Real maps, 2000 pixels, against Poppler
 
@@ -106,21 +108,21 @@ it is starting the program.
 
 ```
                       ours s   CPU s     MB   poppler s   MB   mean difference
-geology_arkansas        0.48    4.26    358        5.76   55   2.84
-geology_deathvalley     0.37    3.38    598        3.25   53   3.13
-geology_fraser          0.65    5.44    401        5.94   41   2.08
-geology_michie          0.17    0.42    168        2.38   60   66.13
-icemap                  0.03    0.14     74        0.17   35   4.32
-park_north_manitou      0.08    0.97    236        0.56   30   1.77
-park_valley_forge       0.42    1.08    572        0.89   67   1.71
-plan_mislata            0.13    1.53    129        1.31   31   1.36
-scan_ankara_1924        0.27    0.45    242        0.77   39   5.62
-topo_canyon             0.08    0.75    125        0.82   37   3.38
-topo_manhattan          0.11    0.86    140        0.89   48   1.95
-topo_rockies            0.08    0.58    115        0.71   37   2.27
-topo_scan_1984          0.13    1.83    250        1.00   31   2.87
-topo_wetlands           0.05    0.23     83        0.40   35   0.73
-vaccination_sites       0.33    1.88    340       87.51  157   1.31
+geology_arkansas        0.38    3.99    422        5.76   55   2.84
+geology_deathvalley     0.34    3.18    661        3.25   53   3.13
+geology_fraser          0.66    5.42    413        5.94   41   2.08
+geology_michie          0.14    0.39    150        2.38   60   66.13
+icemap                  0.03    0.13     72        0.17   35   4.32
+park_north_manitou      0.07    0.92    204        0.56   30   1.77
+park_valley_forge       0.18    1.06    704        0.89   67   1.66
+plan_mislata            0.11    1.38    127        1.31   31   1.36
+scan_ankara_1924        0.24    0.39    242        0.77   39   5.62
+topo_canyon             0.08    0.69    125        0.82   37   3.38
+topo_manhattan          0.11    0.86    146        0.89   48   1.95
+topo_rockies            0.07    0.58    125        0.71   37   2.27
+topo_scan_1984          0.12    1.76    257        1.00   31   2.87
+topo_wetlands           0.05    0.23     86        0.40   35   0.73
+vaccination_sites       0.32    1.86    362       87.51  157   1.31
 ```
 
 geology_michie differs because Poppler shows a photo whose parent layer is
