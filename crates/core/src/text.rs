@@ -32,6 +32,14 @@ pub(crate) struct Collector {
     last: Option<Last>,
     /// What has been drawn where, to notice text drawn twice.
     seen: HashSet<(u64, i32, i32)>,
+    /// Smallest text worth keeping, on the canvas.
+    pub(crate) least: f64,
+    scale: f64,
+    /// Grows with each text shown, or that could have been: a form that
+    /// leaves it as it was has none.
+    pub(crate) words: u64,
+    /// Whether a form was left out for being nested too deep.
+    pub(crate) cut: bool,
 }
 
 struct Last {
@@ -42,13 +50,29 @@ struct Last {
     size: f64,
 }
 
-const MOST: usize = 1 << 21;
+/// Characters kept of a page.
+const MOST: usize = 1 << 19;
 
 impl Collector {
-    /// `m` takes ems to the canvas; `cell` is the character's box in ems.
-    pub(crate) fn push(&mut self, doc: &Document, font: &Arc<Font>, ch: &Char, m: &Matrix, cell: Rect, clip: &Rect) {
+    /// For a canvas of `scale` pixels per point.
+    pub(crate) fn new(scale: f64) -> Collector {
+        // Nobody selects text smaller than a third of a point.
+        Collector { scale, least: 0.3 * scale, ..Default::default() }
+    }
+
+    pub(crate) fn full(&self) -> bool {
+        self.out.chars.len() >= MOST
+    }
+
+    /// `m` takes ems to the canvas; `cell` is the character's box in ems;
+    /// `down` is for lines written downwards.
+    pub(crate) fn push(&mut self, doc: &Document, font: &Arc<Font>, ch: &Char, m: &Matrix, cell: Rect, down: bool, clip: &Rect) {
         let r = m.transform_rect(&cell);
-        if !(r.x0.is_finite() && r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite()) || !r.intersects(clip) || self.out.chars.len() >= MOST {
+        if !(r.x0.is_finite() && r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite()) || !r.intersects(clip) || self.full() {
+            return;
+        }
+        let size = if down { m.a.hypot(m.b) } else { m.c.hypot(m.d) * cell.height() }.max(1e-6);
+        if size < self.least {
             return;
         }
         let at = self.out.text.len();
@@ -56,8 +80,6 @@ impl Collector {
         if self.out.text.len() == at {
             return;
         }
-        let down = cell.y0 == 0.0; // written downwards
-        let size = if down { m.a.hypot(m.b) } else { m.c.hypot(m.d) }.max(1e-6);
         let (dx, dy) = if down { (-m.c, -m.d) } else { (m.a, m.b) };
         let n = dx.hypot(dy).max(1e-9);
         let dir = (dx / n, dy / n);
@@ -65,7 +87,7 @@ impl Collector {
         let blank = self.out.text[at..].chars().all(char::is_whitespace);
         if !blank {
             use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
-            let h = BuildHasherDefault::<DefaultHasher>::default().hash_one(&self.out.text[at..]);
+            let h = BuildHasherDefault::<DefaultHasher>::default().hash_one((&self.out.text[at..], (size as f32).to_bits()));
             let q = size * 0.12;
             let (x, y) = ((start.0 / q).round() as i32, (start.1 / q).round() as i32);
             let twice = (-1..=1).any(|i| (-1..=1).any(|j| self.seen.contains(&(h, x + i, y + j))));
@@ -121,8 +143,8 @@ impl Collector {
         self.last = Some(Last { end, dir, size });
     }
 
-    pub(crate) fn finish(mut self, scale: f64) -> PageText {
-        let k = (1.0 / scale) as f32;
+    pub(crate) fn finish(mut self) -> PageText {
+        let k = (1.0 / self.scale) as f32;
         for c in &mut self.out.chars {
             c.rect = c.rect.map(|v| v * k);
         }

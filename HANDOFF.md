@@ -72,7 +72,7 @@ The workspace `Cargo.toml` has three crates. `.cargo/config.toml` sets
 | `inflate.rs` | own deflate decoder plus **parallel inflate** (block-boundary finder, u16 marker windows, in-order validation, sequential fallback). Reader mode is `ParallelInflate` (implements `Read`). Sink mode is `inflate_parallel_each(data, chunk, sink, release, stop)` |
 | `crypt.rs` | RC4 / AES-128 / AES-256 (R6), with passwords (`Document::open_with`) |
 | `nav.rs` | outline, links and where they lead |
-| `text.rs`, `font/text.rs` | text of a page with the place of each character (`Renderer::text`): the interpreter runs the page with `Interp.text` set and draws nothing. `PageText` has words, lines, carets and `find` (ignores case, accents and line breaks) |
+| `text.rs`, `font/text.rs` | text of a page with the place of each character (`Renderer::text`): the interpreter runs the page with `Interp.text` set and draws nothing. `PageText` has words, lines, carets and `find` (ignores case, accents and line breaks). Hovering a page reads its text, so it must stay fast: forms found to have none are remembered (`ResourceCache::wordless`), text under 0.3 pt is left out |
 | `content.rs` | content-stream lexer; `OpStream` trait; `produce` / `PipedOps` lex on a producer thread for contents ≥ 256 KB |
 | `image.rs` | `decode_image` and `decode_image_cancellable`; `RowConv`; box-filter downsampling while decoding; `convert_parallel` (sink-mode parallel inflate plus parallel downsample for big Flate images); JPEG, JPX and JBIG2 |
 | `color.rs`, `function.rs` | colour spaces, PDF functions (types 0, 2, 3, 4) |
@@ -309,7 +309,7 @@ python3 bench/corpus.py ~/projects/corpeti-bench/corpus/pdfjs/test/pdfs \
 
 `python3 bench/arbiter.py DIR WORK` asks Ghostscript about the files where we
 differ from poppler. `python3 bench/text.py DIR` compares words with pdftotext
-(101 of 1131 pages share under 80%; many are poppler's fault, or text outside
+(98 of 1131 pages share under 80%; many are poppler's fault, or text outside
 the page, which we leave out).
 
 "CRASH" in the report includes the CLI's own exit on a missing password or
@@ -364,10 +364,16 @@ anything. Only page 1 is checked.
      IndexedCS_negative_and_high, bug1650302_reduced, rc_annotation,
      resetform_parent, issue13316_reduced, issue19695, ThuluthFeatures,
      bug1844583, perf_transparency_groups;
+   - reading the text of the 30k-font page takes 1.6 s: names are looked up one
+     by one in dictionaries of 30,000 entries (`Dict::get`), also to draw it;
+   - select all and copy in a huge document goes through every page, and only
+     another copy stops it;
    - slow: a clip mask covers the whole page even for a small clip
      (`bug1978317`, about 1 s), `issue16263` decodes one image 40 times.
 2. **Memory use** remains an issue on large images, dense paths and
-   the 30k-font stress case, and zooming far into abismo (1.5 GB). Use the latest measurements in
+   the 30k-font stress case, and abismo
+   in a full-screen window (1.5 GB and 5 s at 2560x1600: nested group layers, each
+   the size of what is drawn). Use the latest measurements in
    [the Arena comparison](bench/ARENA.md) for the first two.
 3. **Patterns and shadings still go through tiny-skia.** The tile is sampled
    over the whole bounding box and then sampled again through the path (63% of

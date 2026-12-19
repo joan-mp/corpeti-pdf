@@ -28,6 +28,9 @@ pub struct ResourceCache {
     pub(crate) fonts: Mutex<HashMap<ObjRef, Option<Arc<Font>>>>,
     pub(crate) images: Mutex<ImageCache>,
     pub(crate) impostors: Mutex<ImpostorCache>,
+    /// Forms that are known to have no text, when drawn at this depth of
+    /// nesting or deeper.
+    pub(crate) wordless: Mutex<HashMap<ObjRef, u32>>,
     pub(crate) glyphs: Mutex<GlyphCache>,
     pub(crate) shadings: Mutex<ShadingCache>,
     pub(crate) tiles: Mutex<TileCache>,
@@ -319,14 +322,15 @@ impl Renderer {
         let scale = (1000.0 / w.max(h)).min(1.0);
         let (m, w, h) = page_matrix(page, scale);
         let mut canvas = canvas::Canvas::new(w, h, None)?;
+        canvas.boxes = true;
         let start = std::time::Instant::now();
         let check = || cancel.is_set() || start.elapsed().as_secs() >= 3;
         let mut it = interp::Interp::new(&self.doc, &self.cache, &mut canvas, m, &check);
-        it.text = Some(Default::default());
+        it.text = Some(crate::text::Collector::new(scale));
         it.run_page(page);
         it.draw_annotations(page);
         let text = it.text.take()?;
-        (!cancel.is_set()).then(|| text.finish(scale))
+        (!cancel.is_set()).then(|| text.finish())
     }
 }
 
@@ -425,6 +429,60 @@ endstream endobj", content.len()).into_bytes()).unwrap();
 endstream endobj
 5 0 obj << /Subtype /Square /Rect [4 0 8 4] /IC [1 0 0] /BS << /W 0 >> >> endobj");
         assert_eq!(px[7 * 8 + 7], RED);
+    }
+
+    #[test]
+    fn forms_without_text_are_gone_through_once() {
+        // More levels than are followed, each drawing the next one twice, and
+        // text beside them.
+        let mut pdf = String::from("%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj
+3 0 obj << /Type /Page /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /XObject << /X 10 0 R /W 6 0 R >> >> >> endobj
+4 0 obj << /Length 36 >> stream
+/X Do /W Do 1 0 0 1 0 40 cm /W Do   
+endstream endobj
+5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Courier >> endobj
+6 0 obj << /Subtype /Form /BBox [0 0 100 100] /Resources << /Font << /F 5 0 R >> >> /Length 38 >> stream
+BT /F 10 Tf 10 10 Td (word) Tj ET     
+endstream endobj
+");
+        pdf += "7 0 obj << /Subtype /Form /BBox [0 0 9 9] /Resources << >> /Length 0 >> stream\n\nendstream endobj\n";
+        for i in 10..100 {
+            let next = if i < 99 { i + 1 } else { 7 };
+            pdf += &format!("{i} 0 obj << /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /X {next} 0 R >> >> /Length 11 >> stream\n/X Do /X Do\nendstream endobj\n");
+        }
+        let doc = Document::from_bytes(pdf.into_bytes()).unwrap();
+        let page = doc.pages.page(&doc, 0).unwrap();
+        let r = Renderer::new(doc);
+        let t = std::time::Instant::now();
+        for _ in 0..2 {
+            assert_eq!(r.text(&page, &Cancel::default()).unwrap().text, "word\nword");
+        }
+        assert!(t.elapsed().as_secs() < 2);
+    }
+
+    #[test]
+    fn text_of_bitmap_fonts_has_the_size_it_is_seen_at() {
+        // Glyphs in pixels of a quarter of a point; the second font has no box.
+        for (bbox, top) in [("0 -10 40 40", 10.0), ("0 0 0 0", 9.4)] {
+            let doc = Document::from_bytes(format!("%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj
+3 0 obj << /Type /Page /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >> endobj
+4 0 obj << /Length 70 >> stream
+BT /F 0.25 Tf 10 50 Td (Aa) Tj 20.5 0 Td (A) Tj 14 0 Td (a) Tj ET     
+endstream endobj
+5 0 obj << /Type /Font /Subtype /Type3 /FontMatrix [1 0 0 1 0 0] /FontBBox [{bbox}] /FirstChar 65 /Widths [40] /CharProcs << /A 6 0 R /a 6 0 R >>
+ /Encoding << /Differences [65 /A 97 /a] >> /LastChar 65 >> endobj
+6 0 obj << /Length 22 >> stream
+40 0 d0 0 0 30 30 re f
+endstream endobj").replace("/Widths [40]", &format!("/Widths [{}]", "40 ".repeat(33))).into_bytes()).unwrap();
+            let page = doc.pages.page(&doc, 0).unwrap();
+            let t = Renderer::new(doc).text(&page, &Cancel::default()).unwrap();
+            assert_eq!(t.text, "AaA a");
+            assert!((t.chars[0].rect[1] - (50.0 - top)).abs() < 0.1, "{:?}", t.chars[0]);
+        }
     }
 
     #[test]

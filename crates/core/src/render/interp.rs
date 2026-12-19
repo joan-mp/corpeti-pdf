@@ -1006,6 +1006,10 @@ impl<'a> Interp<'a> {
     }
 
     fn show_text(&mut self, s: &[u8]) {
+        if let Some(t) = &mut self.text {
+            t.words += 1;
+            self.cancelled |= t.full();
+        }
         let Some(font) = self.gs.font.clone() else { return };
         let fs = self.gs.font_size;
         let hs = self.gs.hscale;
@@ -1032,11 +1036,15 @@ impl<'a> Interp<'a> {
             }
             if let Some(t) = &mut self.text {
                 // The box of the character, in ems.
-                let (w, d) = if down.is_some() { (1.0, 0.0) } else { (ch.width / font.squeeze(ch.code).max(1e-6), 0.22) };
+                let cell = if down.is_some() {
+                    Rect::new(0.0, 0.0, 1.0, 1.0)
+                } else {
+                    Rect::new(0.0, font.extent.0, ch.width / font.squeeze(ch.code).max(1e-6), font.extent.1)
+                };
                 let c = self.canvas.clip_rect();
                 if self.hidden == 0 && !c.is_empty() {
                     let clip = Rect::new(c.x as f64, c.y as f64, (c.x + c.w) as f64, (c.y + c.h) as f64);
-                    t.push(self.doc, &font, &ch, &trm, Rect::new(0.0, -d, w, 1.0 - d), &clip);
+                    t.push(self.doc, &font, &ch, &trm, cell, down.is_some(), &clip);
                 }
             } else if mode != 3 {
                 self.draw_glyph(&font, ch.glyph, ch.code, &trm, mode);
@@ -1205,6 +1213,9 @@ impl<'a> Interp<'a> {
 
     fn do_xobject(&mut self, x: &Object) {
         if self.hidden > 0 {
+            if let Some(t) = &mut self.text {
+                t.words += 1;
+            }
             return;
         }
         let xr = x.as_ref();
@@ -1221,12 +1232,37 @@ impl<'a> Interp<'a> {
     }
 
     pub(super) fn draw_form(&mut self, s: &Arc<Stream>, id: Option<ObjRef>) {
-        if self.depth >= MAX_DEPTH {
+        let Some(before) = self.text.as_ref().map(|t| t.words) else {
+            self.run_form(s, id);
             return;
+        };
+        let depth = self.depth as u32;
+        if id.is_some_and(|r| self.cache.wordless.lock().get(&r).is_some_and(|&d| depth >= d)) {
+            return;
+        }
+        let cut = self.text.as_mut().is_some_and(|t| std::mem::take(&mut t.cut));
+        let whole = self.run_form(s, id) && !self.check_cancel();
+        let Some(t) = &mut self.text else { return };
+        if !whole {
+            t.words += 1; // it could have some
+        } else if let (true, Some(r), Some(_)) = (t.words == before, id, s.dict.get("Resources")) {
+            let from = if t.cut { depth } else { 0 };
+            self.cache.wordless.lock().entry(r).and_modify(|d| *d = from.min(*d)).or_insert(from);
+        }
+        t.cut |= cut;
+    }
+
+    /// Draw a form; false if there was a reason not to go through it.
+    fn run_form(&mut self, s: &Arc<Stream>, id: Option<ObjRef>) -> bool {
+        if self.depth >= MAX_DEPTH {
+            if let Some(t) = &mut self.text {
+                t.cut = true;
+            }
+            return true; // there is never anything this deep
         }
         if let Some(r) = id {
             if self.forms.contains(&r) {
-                return; // recursion
+                return false; // recursion
             }
         }
         let d = &s.dict;
@@ -1238,8 +1274,8 @@ impl<'a> Interp<'a> {
             let db = ctm.transform_rect(&bb);
             let clip = self.canvas.clip_rect();
             let cr = Rect::new(clip.x as f64, clip.y as f64, (clip.x + clip.w) as f64, (clip.y + clip.h) as f64);
-            if !db.intersects(&cr) {
-                return;
+            if !db.intersects(&cr) || self.text.as_ref().is_some_and(|t| db.width().max(db.height()) < t.least) {
+                return false;
             }
         }
         let group = d.get("Group").map(|g| self.doc.resolve(g));
@@ -1255,7 +1291,7 @@ impl<'a> Interp<'a> {
             && group.as_ref().and_then(|g| g.as_dict()).and_then(|g| g.get("I")).and_then(|o| self.doc.resolve(o).as_bool()).unwrap_or(false);
         if let (true, Some(bb), Some(fid)) = (isolated && self.text.is_none() && !self.canvas.special() && self.gs.transfer.is_none(), bbox, id) {
             if self.gs.fill.pattern.is_none() && self.gs.stroke.pattern.is_none() && self.draw_impostor(s, fid, bb, &ctm, resources.clone()) {
-                return;
+                return true;
             }
         }
 
@@ -1316,6 +1352,7 @@ impl<'a> Interp<'a> {
             self.canvas.restore_to(d);
         }
         self.canvas.restore();
+        true
     }
 
     /// Whether anything in the form may blend other than normally.

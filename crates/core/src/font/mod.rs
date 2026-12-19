@@ -72,6 +72,9 @@ pub struct Font {
     /// Per code: horizontal scale that fits a substitute to its width.
     squeeze: Vec<f32>,
     pub type3: Option<Type3>,
+    /// How far its letters go below and above the line, in text space. That
+    /// is in ems, but the em of a Type 3 font can be anything.
+    pub extent: (f64, f64),
     cache: Mutex<HashMap<u32, Option<Arc<Path>>>>,
     cff_cid_to_gid: Option<HashMap<u16, u16>>,
     /// Parsed CFF charstrings (bare CFF or the CFF table of an OpenType font).
@@ -178,6 +181,7 @@ impl Font {
             cff: None,
             fallback: None,
             dict: Dict::new(),
+            extent: (-0.22, 0.78),
             text: Default::default(),
         }
     }
@@ -427,6 +431,15 @@ impl Font {
                 }
             }
         }
+        let wide = f.widths.iter().fold(0.0f64, |a, w| a.max(w.abs()));
+        let bbox = r("FontBBox").and_then(|o| o.f64_array()).and_then(|v| crate::Rect::from_slice(&v)).map(|b| m.transform_rect(&b));
+        f.extent = match bbox {
+            // Often left empty, or wrong.
+            Some(b) if b.height() > 0.3 * wide && b.height() < 6.0 * wide => (b.y0, b.y1),
+            _ if wide > 0.0 && m.d < 0.0 => (-0.94 * wide, 0.26 * wide),
+            _ if wide > 0.0 => (-0.26 * wide, 0.94 * wide),
+            _ => f.extent,
+        };
         f.type3 = Some(Type3 { matrix: m, procs, resources, names: names.clone() });
         f.code_name = names;
         Some(f)

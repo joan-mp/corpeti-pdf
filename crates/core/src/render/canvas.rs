@@ -91,6 +91,8 @@ pub struct Canvas {
     next_id: u64,
     /// Cached combined mask: (layer index, clip id, smask id) -> mask.
     combo: Option<((usize, u64, u64), Arc<Mask>)>,
+    /// Keep clips as their bounding boxes: enough where nothing is drawn.
+    pub(super) boxes: bool,
 }
 
 impl Canvas {
@@ -104,6 +106,7 @@ impl Canvas {
             layers: vec![Layer { pix: Surface::new(pix), rect, kind: LayerKind::Page, clips: vec![ClipState { rect, mask: None, id: 0 }], parent_clip_depth: 0, knockout: false, backdrop: None, shape: None }],
             next_id: 1,
             combo: None,
+            boxes: false,
         })
     }
 
@@ -170,6 +173,10 @@ impl Canvas {
         let cur = l.clips.last().unwrap().clone();
         let rect = cur.rect.intersect(&bounds);
         if rect.is_empty() {
+            *l.clips.last_mut().unwrap() = ClipState { rect, mask: None, id };
+            return;
+        }
+        if self.boxes {
             *l.clips.last_mut().unwrap() = ClipState { rect, mask: None, id };
             return;
         }
