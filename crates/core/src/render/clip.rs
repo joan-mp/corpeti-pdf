@@ -178,7 +178,7 @@ impl Walk {
         (self.top, self.w, self.rows) = (top, w, rows);
         self.spare.extend(self.stack.drain(..).map(|s| s.1));
         let n = w * rows;
-        self.fine.begin(n);
+        self.fine.begin(w, rows);
         if self.new.len() < n {
             self.new.resize(n, 0);
             self.new_samples.resize(n, 0);
@@ -480,14 +480,22 @@ fn meet(cov: &mut [u8], samples: &mut [u16], with: &[u8], with_samples: &[u16]) 
 /// Pixels on the edge of a clip, in samples: what is painted there goes to
 /// those inside. Painting a pixel over and over through half of it then
 /// leaves the other half alone, and what meets at an edge leaves no seam.
+///
+/// Long opaque runs are not written at once: what comes next may cover them
+/// again, as it does where things are piled up or nested.
 #[derive(Default)]
 pub struct Fine {
+    w: usize,
+    /// Of each row, a run that is not written yet, and its color.
+    late: Vec<(u32, u32, u32)>,
     /// Where the samples of each pixel of the band are, plus one.
     place: Vec<u32>,
     /// Pixels that are in samples now, a bit for each.
     live: Vec<u64>,
     any: bool,
     pixels: Vec<Pixel>,
+    /// Places in `pixels` to use again.
+    free: Vec<u32>,
 }
 
 #[repr(align(64))]
@@ -499,19 +507,22 @@ struct Pixel {
     inside: u16,
 }
 
+/// Runs shorter than this are written at once.
+const SHORT: usize = 32;
+
 impl Fine {
-    pub fn begin(&mut self, n: usize) {
+    pub fn begin(&mut self, w: usize, rows: usize) {
         for p in self.pixels.drain(..) {
             self.place[p.at as usize] = 0;
         }
+        self.free.clear();
         if self.any {
             self.live.fill(0);
             self.any = false;
         }
-        if self.place.len() < n {
-            self.place.resize(n, 0);
-            self.live.resize(n.div_ceil(64), 0);
-        }
+        self.w = w;
+        self.late.clear();
+        self.late.resize(rows, (0, 0, 0));
     }
 
     fn each(&mut self, from: usize, n: usize, mut f: impl FnMut(&Pixel)) {
@@ -531,41 +542,87 @@ impl Fine {
             while m != 0 {
                 let i = w * 64 + m.trailing_zeros() as usize;
                 m &= m - 1;
-                f(&self.pixels[self.place[i] as usize - 1]);
+                let at = std::mem::take(&mut self.place[i]) - 1;
+                f(&self.pixels[at as usize]);
+                self.free.push(at);
             }
         }
     }
 
-    /// Put pixels together again.
-    pub fn settle(&mut self, px: &mut [u8], from: usize, n: usize) {
+    /// Put all pixels together.
+    pub fn settle(&mut self, px: &mut [u8]) {
+        for row in 0..self.late.len() {
+            let (a, b, c) = std::mem::take(&mut self.late[row]);
+            self.write(px, row, a as usize, b as usize, c);
+        }
         if self.any {
             let px = px.as_chunks_mut::<4>().0;
-            self.each(from, n, |p| px[p.at as usize] = p.resolve().to_le_bytes());
+            self.each(0, px.len(), |p| px[p.at as usize] = p.resolve().to_le_bytes());
         }
     }
 
-    /// Paint over them.
-    fn forget(&mut self, from: usize, n: usize) {
-        self.each(from, n, |_| {});
+    #[inline]
+    fn write(&self, px: &mut [u8], row: usize, a: usize, b: usize, color: u32) {
+        if a < b {
+            px.as_chunks_mut::<4>().0[row * self.w + a..row * self.w + b].fill(color.to_le_bytes());
+        }
     }
 
-    /// Paint pixels `from..` of the band.
+    /// Something else is to happen to x..x + n: write what is late there.
     #[inline]
-    pub fn paint(&mut self, b: &impl Ink, px: &mut [u8], from: usize, n: usize, cov: Cov, mask: Option<&[u8]>) {
-        if self.any {
-            if b.opaque() && mask.is_none() && matches!(cov, Cov::Run(_, 255)) {
-                self.forget(from, n);
-            } else {
-                self.settle(px, from, n);
+    fn make_way(&mut self, px: &mut [u8], row: usize, x: usize, n: usize) {
+        let (a, b, c) = self.late[row];
+        let (a, b, end) = (a as usize, b as usize, x + n);
+        if end <= a || x >= b {
+            return;
+        }
+        // The longer rest can wait.
+        if b.saturating_sub(end) >= x.saturating_sub(a) {
+            self.write(px, row, a, end.min(b), c);
+            self.late[row] = (end.min(b) as u32, b as u32, c);
+        } else {
+            self.write(px, row, x, b, c);
+            self.late[row] = (a as u32, x as u32, c);
+        }
+    }
+
+    /// Paint `n` pixels of a row of the band from `x` on.
+    #[inline]
+    pub fn paint(&mut self, b: &impl Ink, px: &mut [u8], row: usize, x: usize, n: usize, cov: Cov) {
+        let from = row * self.w + x;
+        if b.opaque() && matches!(cov, Cov::Run(_, 255)) {
+            if self.any {
+                self.each(from, n, |_| {});
+            }
+            if n >= SHORT {
+                let (la, lb, c) = self.late[row];
+                let (la, lb) = (la as usize, lb as usize);
+                self.write(px, row, la, lb.min(x), c);
+                self.write(px, row, la.max(x + n), lb, c);
+                self.late[row] = (x as u32, (x + n) as u32, b.at(0));
+                return;
+            }
+            self.make_way(px, row, x, n);
+        } else {
+            self.make_way(px, row, x, n);
+            if self.any {
+                let px = px.as_chunks_mut::<4>().0;
+                self.each(from, n, |p| px[p.at as usize] = p.resolve().to_le_bytes());
             }
         }
-        b.blend(&mut px[from * 4..(from + n) * 4], cov, mask);
+        b.blend(&mut px[from * 4..(from + n) * 4], cov, None);
     }
 
     /// The same through the edge of a clip.
-    pub fn paint_edge(&mut self, b: &impl Ink, px: &mut [u8], from: usize, n: usize, cov: Cov, (clip, inside): (&[u8], &[u16])) {
-        self.any = true;
+    pub fn paint_edge(&mut self, b: &impl Ink, px: &mut [u8], row: usize, x: usize, n: usize, cov: Cov, (clip, inside): (&[u8], &[u16])) {
+        self.make_way(px, row, x, n);
+        let from = row * self.w + x;
         let px = px.as_chunks_mut::<4>().0;
+        if self.place.len() < px.len() {
+            self.place.resize(px.len(), 0);
+            self.live.resize(px.len().div_ceil(64), 0);
+        }
+        self.any = true;
         for i in 0..n {
             let k = match cov {
                 Cov::Run(_, k) => k,
@@ -575,22 +632,35 @@ impl Fine {
             if c == 0 || k == 0 {
                 continue;
             }
-            let bit = 1u64 << (at % 64);
-            let live = self.live[at / 64] & bit != 0;
+            let place = self.place[at];
             if c == 255 && k == 255 && b.opaque() {
-                self.live[at / 64] &= !bit;
+                if place != 0 {
+                    self.live[at / 64] &= !(1u64 << (at % 64));
+                    self.place[at] = 0;
+                    self.free.push(place - 1);
+                }
                 px[at] = b.at(i).to_le_bytes();
                 continue;
             }
-            if self.place[at] == 0 {
-                self.pixels.push(Pixel { c: [0; 16], at: at as u32, cov: 0, inside: 0 });
-                self.place[at] = self.pixels.len() as u32;
-            }
-            let p = &mut self.pixels[self.place[at] as usize - 1];
-            if !live {
-                p.c = [u32::from_le_bytes(px[at]); 16];
-                self.live[at / 64] |= bit;
-            }
+            let p = if place != 0 {
+                &mut self.pixels[place as usize - 1]
+            } else {
+                let old = u32::from_le_bytes(px[at]);
+                let new = Pixel { c: [old; 16], at: at as u32, cov: 0, inside: 0 };
+                let to = match self.free.pop() {
+                    Some(to) => {
+                        self.pixels[to as usize] = new;
+                        to
+                    }
+                    None => {
+                        self.pixels.push(new);
+                        self.pixels.len() as u32 - 1
+                    }
+                };
+                self.place[at] = to + 1;
+                self.live[at / 64] |= 1 << (at % 64);
+                &mut self.pixels[to as usize]
+            };
             if c == 255 {
                 p.paint(b.at(i), k, !0);
             } else {
@@ -610,6 +680,13 @@ impl Fine {
 impl Pixel {
     #[inline(always)]
     fn paint(&mut self, c: u32, k: u8, m: u16) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+        if k == 255 && c >> 24 == 255 {
+            use std::arch::x86_64::*;
+            // SAFETY: the feature is there at compile time, and the 16 values
+            // are in place.
+            return unsafe { _mm512_mask_storeu_epi32(self.c.as_mut_ptr().cast(), m, _mm512_set1_epi32(c as i32)) };
+        }
         let s = scale(c, k as u32);
         let keep = 255 - (s >> 24);
         for i in 0..16 {

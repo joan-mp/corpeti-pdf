@@ -334,7 +334,7 @@ impl Waiting {
                 for it in items {
                     it.draw(s, k, &all, px, 0, h);
                 }
-                k.fine.settle(px, 0, w * h);
+                k.fine.settle(px);
             }));
         } else {
             let mut bands: Vec<Vec<u32>> = vec![Vec::new(); h.div_ceil(BAND)];
@@ -358,7 +358,7 @@ impl Waiting {
                             items[i as usize].draw(s, k, &all, px, top, top + px.len() / (w * 4));
                         }
                     }
-                    k.fine.settle(px, 0, px.len() / 4);
+                    k.fine.settle(px);
                 });
             };
             let px = px.par_chunks_mut(w * 4 * BAND).zip(&bands);
@@ -493,7 +493,7 @@ fn draw_visible(q: &Queue, list: &[u32], s: &mut Scratch, k: &mut Walk, px: &mut
                 Ok(k) => Cov::Run(n, k),
                 Err(at) => Cov::Cells(&cells[at as usize..at as usize + n]),
             };
-            k.fine.paint(it.solid().unwrap(), px, o, n, cov, None);
+            k.fine.paint(it.solid().unwrap(), px, o / w, o % w, n, cov);
         }
     }
 }
@@ -531,7 +531,7 @@ impl Item {
     /// `ink` is for `n` pixels from x, y on.
     #[allow(clippy::too_many_arguments)]
     fn draw_in<I: Ink>(&self, ink: impl Fn(usize, usize, usize) -> I, s: &mut Scratch, k: &mut Walk, q: &Queue, px: &mut [u8], top: usize, bottom: usize) {
-        let (r, w) = (self.r, q.w);
+        let r = self.r;
         let (ya, yb) = ((r.y as usize).max(top), ((r.y + r.h) as usize).min(bottom));
         if ya >= yb {
             return;
@@ -547,7 +547,6 @@ impl Item {
         let mut seen: Vec<u8> = Vec::new();
         // Coverage of some pixels of a row, given their place in the layer.
         let mut put = |x: usize, y: usize, n: usize, cov: Cov| {
-            let o = (y - top) * w;
             let ink = ink(x, y, n);
             let cov = match mask {
                 None => cov,
@@ -562,7 +561,7 @@ impl Item {
                 }
             };
             if !clip {
-                return fine.paint(&ink, px, o + x, n, cov, None);
+                return fine.paint(&ink, px, y - top, x, n, cov);
             }
             k.inside(x, y, n, |a, b, m| {
                 let cov = match cov {
@@ -570,8 +569,8 @@ impl Item {
                     Cov::Cells(c) => Cov::Cells(&c[a - x..b - x]),
                 };
                 match m {
-                    None => fine.paint(&ink.from(a - x), px, o + a, b - a, cov, None),
-                    Some(m) => fine.paint_edge(&ink.from(a - x), px, o + a, b - a, cov, m),
+                    None => fine.paint(&ink.from(a - x), px, y - top, a, b - a, cov),
+                    Some(m) => fine.paint_edge(&ink.from(a - x), px, y - top, a, b - a, cov, m),
                 }
             });
         };

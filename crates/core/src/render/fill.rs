@@ -35,6 +35,17 @@ const BAND: usize = 64;
 const BAND16: usize = 16;
 
 /// Sample positions (1/16 pixel, plus a half step): every row and column once.
+/// How far into its pixel each sample is.
+#[allow(dead_code)]
+const SX: [f32; 16] = {
+    let mut t = [0.0; 16];
+    let mut k = 0;
+    while k < 16 {
+        t[k] = (k as f32 + 0.5) / 16.0;
+        k += 1;
+    }
+    t
+};
 const SY: [f32; 16] = {
     let rev = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
     let mut s = [0.0; 16];
@@ -332,6 +343,84 @@ struct Grid<'a> {
     touched: &'a mut [u64],
 }
 
+/// Add `dir` to the samples of a row at the first pixel right of a line, from
+/// (x0, y0) down to y1. Gives the first and last such pixel.
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx512bw", target_feature = "avx512vl")))]
+#[inline(always)]
+fn cross(cells: &mut [[i8; 16]], row: f32, dir: i8, line: (f32, f32, f32, f32), ends: (f32, f32)) -> (usize, usize) {
+    cross_slow(cells, row, dir, line, ends)
+}
+
+#[allow(dead_code)]
+fn cross_slow(cells: &mut [[i8; 16]], row: f32, dir: i8, (x0, y0, y1, s): (f32, f32, f32, f32), (lo, hi): (f32, f32)) -> (usize, usize) {
+    let (mut a, mut z) = (usize::MAX, 0);
+    for k in 0..16 {
+        let y = row + SY[k];
+        if y < y0 || y >= y1 {
+            continue;
+        }
+        let x = ((y - y0).mul_add(s, x0)).max(lo).min(hi);
+        // First pixel whose sample k is at or right of x.
+        let c = (x - (k as f32 + 0.5) / 16.0).ceil().max(0.0) as usize;
+        cells[c][k] = cells[c][k].wrapping_add(dir);
+        a = a.min(c);
+        z = z.max(c);
+    }
+    (a, z)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512bw", target_feature = "avx512vl"))]
+#[inline(always)]
+fn cross(cells: &mut [[i8; 16]], row: f32, dir: i8, (x0, y0, y1, s): (f32, f32, f32, f32), (lo, hi): (f32, f32)) -> (usize, usize) {
+    use std::arch::x86_64::*;
+    // SAFETY: the features are there at compile time; cells are indexed with
+    // bounds checks.
+    unsafe {
+        let y = _mm512_add_ps(_mm512_set1_ps(row), _mm512_loadu_ps(SY.as_ptr()));
+        let (from, to) = (_mm512_set1_ps(y0), _mm512_set1_ps(y1));
+        let mut left = _mm512_cmp_ps_mask::<_CMP_GE_OQ>(y, from) & _mm512_cmp_ps_mask::<_CMP_LT_OQ>(y, to);
+        if left == 0 {
+            return (usize::MAX, 0);
+        }
+        let x = _mm512_fmadd_ps(_mm512_sub_ps(y, from), _mm512_set1_ps(s), _mm512_set1_ps(x0));
+        let x = _mm512_min_ps(_mm512_max_ps(x, _mm512_set1_ps(lo)), _mm512_set1_ps(hi));
+        let x = _mm512_roundscale_ps::<{ _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC }>(_mm512_sub_ps(x, _mm512_loadu_ps(SX.as_ptr())));
+        let c = _mm512_cvttps_epi32(_mm512_max_ps(x, _mm512_setzero_ps()));
+        let mut at = [0i32; 16];
+        _mm512_storeu_si512(at.as_mut_ptr().cast(), c);
+        let add = _mm_set1_epi8(dir);
+        let (mut a, mut z) = (usize::MAX, 0);
+        while left != 0 {
+            // All samples in the same pixel at once.
+            let p = at[left.trailing_zeros() as usize];
+            let same = _mm512_mask_cmpeq_epi32_mask(left, c, _mm512_set1_epi32(p));
+            left &= !same;
+            let p = p as usize;
+            let cell = &mut cells[p];
+            let old = _mm_loadu_si128(cell.as_ptr().cast());
+            _mm_storeu_si128(cell.as_mut_ptr().cast(), _mm_mask_add_epi8(old, same, old, add));
+            a = a.min(p);
+            z = z.max(p);
+        }
+        (a, z)
+    }
+}
+
+/// Samples of a pixel whose winding number is inside.
+#[inline(always)]
+fn inside(sum: &[i8; 16], rule: i8) -> u16 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw", target_feature = "avx512vl"))]
+    // SAFETY: the features are there at compile time.
+    unsafe {
+        use std::arch::x86_64::*;
+        _mm_test_epi8_mask(_mm_loadu_si128(sum.as_ptr().cast()), _mm_set1_epi8(rule))
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512bw", target_feature = "avx512vl")))]
+    {
+        (0..16).fold(0, |m, k| m | ((sum[k] & rule != 0) as u16) << k)
+    }
+}
+
 impl Grid<'_> {
     /// Mark cells a..=b of a row.
     #[inline(always)]
@@ -419,20 +508,8 @@ impl Grid<'_> {
         let rb = (y1.min(b).ceil() as usize).min(self.top + self.rows);
         for r in ra..rb {
             let row = r - self.top;
-            let (mut a, mut z) = (usize::MAX, 0);
-            for k in 0..16 {
-                let y = r as f32 + SY[k];
-                if y < y0 || y >= y1 {
-                    continue;
-                }
-                let x = (x0 + (y - y0) * s).max(lo).min(hi);
-                // First pixel whose sample k is at or right of x.
-                let c = (x - (k as f32 + 0.5) / 16.0).ceil().max(0.0) as usize;
-                let w = &mut self.win[row * self.stride + c][k];
-                *w = w.wrapping_add(dir);
-                a = a.min(c);
-                z = z.max(c);
-            }
+            let cells = &mut self.win[row * self.stride..(row + 1) * self.stride];
+            let (a, z) = cross(cells, r as f32, dir, (x0, y0, y1, s), (lo, hi));
             if a <= z {
                 self.mark(row, a, z);
             }
@@ -517,8 +594,8 @@ impl Grid<'_> {
                 for (a, o) in self.win[r * self.stride + x..][..GROUP].iter_mut().zip(&mut out) {
                     for k in 0..16 {
                         sum[k] = sum[k].wrapping_add(a[k]);
-                        *o |= ((sum[k] & rule != 0) as u16) << k;
                     }
+                    *o = inside(&sum, rule);
                     *a = [0; 16];
                 }
                 level = out[GROUP - 1];
@@ -542,13 +619,12 @@ impl Grid<'_> {
             |g, i, cells| {
                 let mut c = 0;
                 for a in &mut g.win[i..i + GROUP] {
-                    let mut n = 0u8;
                     for k in 0..16 {
                         sum[k] = sum[k].wrapping_add(a[k]);
-                        n += (sum[k] & rule != 0) as u8;
                     }
+                    let n = inside(&sum, rule).count_ones();
                     *a = [0; 16];
-                    c = ((n as u32 * 255 + 8) / 16) as u8;
+                    c = ((n * 255 + 8) / 16) as u8;
                     cells.push(c);
                 }
                 c
@@ -913,6 +989,25 @@ mod tests {
                 Cov::Cells(c) => sum += c.iter().map(|&k| k as f64 / 255.0).sum::<f64>(),
             });
             assert!((sum - 5000.0).abs() < 1.0, "{sum}");
+        }
+    }
+
+    #[test]
+    fn sixteen_samples_at_once_or_not() {
+        let mut seed = 3u64;
+        let mut rnd = |b: f32| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            b * (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        for i in 0..20_000 {
+            let (x0, y0, y1) = (rnd(60.0), rnd(2.0), 2.0 + rnd(3.0));
+            let x1 = if i % 2 == 0 { rnd(60.0) } else { (x0 + rnd(2.0) - 1.0).max(0.0) };
+            let line = (x0, y0, y1, (x1 - x0) / (y1 - y0));
+            let ends = (x0.min(x1), x0.max(x1));
+            let (mut a, mut b) = ([[0i8; 16]; 64], [[0i8; 16]; 64]);
+            let row = (i % 5) as f32;
+            assert_eq!(cross(&mut a, row, 1, line, ends), cross_slow(&mut b, row, 1, line, ends));
+            assert!(a == b);
         }
     }
 }
