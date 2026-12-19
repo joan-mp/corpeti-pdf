@@ -345,6 +345,7 @@ fn snapshot(args: &[String]) {
         app.open(Path::new(f), "");
     }
     settle(&mut app, &mut px);
+    let mut longest = Duration::ZERO;
     for a in args.iter().skip(3) {
         let (what, v) = a.split_once('=').unwrap_or((a, ""));
         let pair = || v.split_once(',').and_then(|(x, y)| Some((x.parse::<f64>().ok()? * k, y.parse::<f64>().ok()? * k)));
@@ -358,7 +359,10 @@ fn snapshot(args: &[String]) {
             }
             "hold" => app.press(true, false),
             "scroll" => app.wheel(0.0, -v.parse::<f64>().unwrap_or(0.0) * k, true, false),
-            "ctrl" => app.ctrl = v == "1",
+            "ctrl" => {
+                app.ctrl = v == "1";
+                continue;
+            }
             "type" => v.chars().for_each(|c| app.key(&Key::Character(c.to_string().into()), Some(&c.to_string()))),
             "enter" => app.key(&Key::Named(NamedKey::Enter), None),
             "drag" => {
@@ -382,6 +386,27 @@ fn snapshot(args: &[String]) {
             "f9" => app.key(&Key::Named(NamedKey::F9), None),
             "end" => app.key(&Key::Named(NamedKey::End), None),
             "wait" => std::thread::sleep(Duration::from_millis(v.parse().unwrap_or(0))),
+            "go" => {
+                // So long, no matter what is missing.
+                let until = Instant::now() + Duration::from_millis(v.parse().unwrap_or(0));
+                while Instant::now() < until {
+                    let t = Instant::now();
+                    app.draw(&mut px);
+                    longest = longest.max(t.elapsed());
+                    while let Ok(e) = rx.recv_timeout(Duration::from_millis(16)) {
+                        app.event(e);
+                    }
+                }
+                continue;
+            }
+            "roll" => {
+                app.wheel(0.0, -v.parse::<f64>().unwrap_or(0.0) * k, true, false);
+                continue;
+            }
+            "press" => {
+                v.chars().for_each(|c| app.key(&Key::Character(c.to_string().into()), Some(&c.to_string())));
+                continue;
+            }
             "now" => {
                 app.draw(&mut px);
                 continue;
@@ -389,6 +414,9 @@ fn snapshot(args: &[String]) {
             _ => eprintln!("unknown action {a}"),
         }
         settle(&mut app, &mut px);
+    }
+    if !longest.is_zero() {
+        println!("longest frame {:.1} ms", longest.as_secs_f64() * 1e3);
     }
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
     out.extend(px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));

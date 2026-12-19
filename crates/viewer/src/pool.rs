@@ -8,7 +8,8 @@ use corpeti_core::{Document, Matrix};
 use parking_lot::{Condvar, Mutex};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 /// A part of a page at a scale.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -28,15 +29,37 @@ pub struct Shot {
     pub px: Vec<u32>,
 }
 
+/// What is known of the time a page takes, from the largest picture of it.
+struct Cost {
+    pixels: f64,
+    secs: f64,
+    /// Whether it grows with the pixels, as with a heavy shading, or is about
+    /// the same for any size, as with many lines. None: not known yet.
+    by_pixels: Option<bool>,
+}
+
 #[derive(Default)]
 struct State {
     wants: Vec<(Key, (i32, i32))>,
-    running: Vec<(Key, Cancel)>,
+    /// How many of them are in sight; the others may be soon.
+    seen: usize,
+    running: Vec<Job>,
     /// Most recently used last.
     shots: Vec<Arc<Shot>>,
+    costs: HashMap<usize, Cost>,
     texts: HashMap<usize, Arc<PageText>>,
     text_wants: Vec<usize>,
     closed: bool,
+}
+
+#[derive(Clone)]
+struct Job {
+    key: Key,
+    full: (i32, i32),
+    /// Only to have something to show until the real one is there.
+    rough: bool,
+    since: Instant,
+    cancel: Cancel,
 }
 
 struct Shared {
@@ -44,6 +67,8 @@ struct Shared {
     work: Condvar,
     renderer: Renderer,
     wake: Box<dyn Fn() + Send + Sync>,
+    /// Threads for rough pictures, if there ever is one.
+    aside: OnceLock<Option<rayon::ThreadPool>>,
     /// Copies begun: to the clipboard and to the middle button.
     copies: [AtomicUsize; 2],
 }
@@ -53,16 +78,24 @@ pub type Boxes = Vec<[f32; 4]>;
 
 pub struct Pool(Arc<Shared>);
 
-const WORKERS: usize = 2;
+/// One of them only for rough pictures.
+const WORKERS: usize = 3;
 const SEARCHERS: usize = 4;
 /// Pages whose text is kept.
 const TEXTS: usize = 64;
 /// Pages kept after they go out of sight.
 const SPARE: usize = 64 << 20;
+/// What takes longer is slow: a rough picture comes first, only what is in
+/// sight is drawn, and nothing ahead of time.
+const SLOW: Duration = Duration::from_millis(1000);
+/// Pixels of the real picture for one of the rough one.
+const ROUGH: f64 = 16.0;
+/// How much larger one picture must be than another to learn from their times.
+const LARGER: f64 = 4.0;
 
 impl Pool {
     pub fn new(doc: Arc<Document>, wake: Box<dyn Fn() + Send + Sync>) -> Pool {
-        let s = Arc::new(Shared { state: Default::default(), work: Condvar::new(), renderer: Renderer::new(doc), wake, copies: Default::default() });
+        let s = Arc::new(Shared { state: Default::default(), work: Condvar::new(), renderer: Renderer::new(doc), wake, aside: OnceLock::new(), copies: Default::default() });
         for _ in 0..WORKERS {
             let s = s.clone();
             // Deeply nested forms need the stack; it costs nothing unused.
@@ -162,17 +195,18 @@ impl Pool {
     }
 
     /// Set what is wanted, with each page's size in pixels.
-    pub fn want(&self, wants: Vec<(Key, (i32, i32))>) {
+    pub fn want(&self, wants: Vec<(Key, (i32, i32))>, seen: usize) {
         let mut s = self.0.state.lock();
-        if s.wants == wants {
+        if s.wants == wants && s.seen == seen {
             return;
         }
-        for (k, c) in &s.running {
-            if !wants.iter().any(|w| w.0 == *k) {
-                c.set();
+        for r in &s.running {
+            let still = if r.rough { wants[..seen].iter().any(|w| w.0.page == r.key.page) } else { wants.iter().any(|w| w.0 == r.key) };
+            if !still {
+                r.cancel.set();
             }
         }
-        s.wants = wants;
+        (s.wants, s.seen) = (wants, seen);
         s.trim();
         drop(s);
         self.0.work.notify_all();
@@ -195,10 +229,31 @@ impl Pool {
         Some(shot)
     }
 
+    /// Whether a page is known to be slow to draw at this size.
+    pub fn slow(&self, page: usize, pixels: i64) -> bool {
+        self.0.state.lock().slow(page, pixels)
+    }
+
+    /// Whether to draw it in tiles: it is slow, and they take no longer all
+    /// together. None if it is slow, but a small sample has to tell.
+    pub fn tiled(&self, page: usize, pixels: i64, sample: i64) -> Option<bool> {
+        self.0.state.lock().tiled(page, pixels, sample)
+    }
+
+    pub fn has(&self, key: &Key) -> bool {
+        self.0.state.lock().has(key)
+    }
+
+    /// All there is of a page at this scale.
+    pub fn exact(&self, page: usize, scale: f64) -> Vec<Arc<Shot>> {
+        let s = self.0.state.lock();
+        s.shots.iter().filter(|t| t.key.page == page && t.key.scale == scale && !t.px.is_empty()).cloned().collect()
+    }
+
     /// Whether everything wanted is there.
     pub fn idle(&self) -> bool {
         let s = self.0.state.lock();
-        s.wants.iter().all(|w| s.shots.iter().any(|t| t.key == w.0))
+        s.running.is_empty() && s.next(Instant::now()).is_ok_and(|j| j.is_none())
     }
 }
 
@@ -206,13 +261,90 @@ impl Drop for Pool {
     fn drop(&mut self) {
         let mut s = self.0.state.lock();
         s.closed = true;
-        s.running.iter().for_each(|r| r.1.set());
+        s.running.iter().for_each(|r| r.cancel.set());
         drop(s);
         self.0.work.notify_all();
     }
 }
 
 impl State {
+    fn has(&self, key: &Key) -> bool {
+        self.shots.iter().any(|t| t.key == *key)
+    }
+
+    fn slow(&self, page: usize, pixels: i64) -> bool {
+        self.costs.get(&page).is_some_and(|c| {
+            let more = if c.by_pixels == Some(false) { 1.0 } else { (pixels as f64 / c.pixels).min(ROUGH) };
+            c.secs * more > SLOW.as_secs_f64()
+        })
+    }
+
+    fn tiled(&self, page: usize, pixels: i64, sample: i64) -> Option<bool> {
+        let Some(c) = self.costs.get(&page).filter(|_| self.slow(page, pixels)) else { return Some(false) };
+        c.by_pixels.or((c.pixels < sample as f64 * LARGER).then_some(false))
+    }
+
+    /// A picture of a page is done. Rough ones compete with the real one, so
+    /// their time tells nothing.
+    fn add(&mut self, shot: Shot, took: Option<Duration>) {
+        if let Some(took) = took {
+            self.learn(&shot, took);
+        }
+        self.shots.push(Arc::new(shot));
+        self.trim();
+    }
+
+    fn learn(&mut self, shot: &Shot, took: Duration) {
+        let (pixels, secs) = ((shot.px.len() as f64).max(1.0), took.as_secs_f64());
+        let c = self.costs.entry(shot.key.page).or_insert(Cost { pixels, secs, by_pixels: None });
+        let (more, longer) = if pixels > c.pixels { (pixels / c.pixels, secs / c.secs) } else { (c.pixels / pixels, c.secs / secs) };
+        if more >= LARGER && c.by_pixels.is_none() {
+            // The first time there was more to load, so it is never exact.
+            c.by_pixels = Some(longer > more.sqrt());
+        }
+        if pixels >= c.pixels {
+            (c.pixels, c.secs) = (pixels, secs);
+        }
+    }
+
+    /// What to draw next. If there is nothing yet, when to look again.
+    fn next(&self, now: Instant) -> Result<Option<Job>, Instant> {
+        let job = |key, full, rough| Ok(Some(Job { key, full, rough, since: now, cancel: Cancel::default() }));
+        let running = |k: &Key| self.running.iter().find(|r| r.key == *k && !r.cancel.is_set());
+        let mut later: Option<Instant> = None;
+        let free = self.running.iter().filter(|r| !r.rough && !r.cancel.is_set()).count() < WORKERS - 1;
+        let (seen, ahead) = self.wants.split_at(self.seen.min(self.wants.len()));
+        for (key, full) in seen.iter().filter(|w| !self.has(&w.0)) {
+            let [_, _, w, h] = key.part;
+            let (w, h) = (w as f64 * h as f64, full.0 as f64 * full.1 as f64);
+            let z = (w / h / ROUGH).sqrt();
+            let size = (((full.0 as f64 * z) as i32).max(1), ((full.1 as f64 * z) as i32).max(1));
+            let rough = Key { page: key.page, scale: key.scale * z, part: [0, 0, size.0, size.1] };
+            // Any picture of the whole page that is not much worse will do.
+            let shown = self.shots.iter().any(|t| t.key.page == key.page && t.key.part == [0, 0, t.full.0, t.full.1] && t.key.scale > rough.scale * 0.7);
+            let begun = self.running.iter().any(|r| r.rough && r.key.page == key.page && !r.cancel.is_set());
+            if !shown && !begun {
+                let known = self.slow(key.page, w as i64);
+                match running(key) {
+                    _ if known => return job(rough, size, true),
+                    Some(r) if now >= r.since + SLOW => return job(rough, size, true),
+                    Some(r) => later = Some(later.map_or(r.since + SLOW, |l| l.min(r.since + SLOW))),
+                    None => {}
+                }
+            }
+            if free && running(key).is_none() {
+                return job(*key, *full, false);
+            }
+        }
+        let slow = || seen.iter().any(|w| self.slow(w.0.page, w.1 .0 as i64 * w.1 .1 as i64));
+        if free && seen.iter().all(|w| self.has(&w.0)) && !slow() {
+            if let Some((key, full)) = ahead.iter().find(|w| !self.has(&w.0) && running(&w.0).is_none()) {
+                return job(*key, *full, false);
+            }
+        }
+        later.map_or(Ok(None), Err)
+    }
+
     fn trim(&mut self) {
         let mut spare = 0;
         for i in (0..self.shots.len()).rev() {
@@ -266,26 +398,36 @@ impl Shared {
     fn work(&self) {
         loop {
             let mut s = self.state.lock();
-            let (key, full, cancel) = loop {
+            let job = loop {
                 if s.closed {
                     return;
                 }
-                let next = s.wants.iter().find(|w| !s.shots.iter().any(|t| t.key == w.0) && !s.running.iter().any(|r| r.0 == w.0 && !r.1.is_set()));
-                if let Some(&(key, full)) = next {
-                    let cancel = Cancel::default();
-                    s.running.push((key, cancel.clone()));
-                    break (key, full, cancel);
+                match s.next(Instant::now()) {
+                    Ok(Some(job)) => break job,
+                    Ok(None) => self.work.wait(&mut s),
+                    Err(then) => drop(self.work.wait_until(&mut s, then)),
                 }
-                self.work.wait(&mut s);
             };
+            s.running.push(job.clone());
             drop(s);
-            let px = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.draw(&key, &cancel))).ok().flatten();
+            // Another one may have to look at how long this takes.
+            self.work.notify_all();
+            let Job { key, full, rough, since, cancel } = job;
+            let draw = || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.draw(&key, &cancel))).ok().flatten();
+            // Threads busy with the real one would only get to it afterwards.
+            let px = match rough.then(|| self.aside.get_or_init(|| rayon::ThreadPoolBuilder::new().build().ok())) {
+                Some(Some(p)) => p.install(draw),
+                _ => draw(),
+            };
             let mut s = self.state.lock();
-            s.running.retain(|r| !Arc::ptr_eq(&r.1 .0, &cancel.0));
+            s.running.retain(|r| !Arc::ptr_eq(&r.cancel.0, &cancel.0));
             if !cancel.is_set() {
-                s.shots.push(Arc::new(Shot { key, full, px: px.unwrap_or_default() }));
-                s.trim();
+                // A rough one that fails says nothing about the real one.
+                if px.is_some() || !rough {
+                    s.add(Shot { key, full, px: px.unwrap_or_default() }, (!rough).then(|| since.elapsed()));
+                }
                 drop(s);
+                self.work.notify_all();
                 (self.wake)();
             }
         }
@@ -298,5 +440,85 @@ impl Shared {
         let m = page_matrix(&page, key.scale).0.then(&Matrix::translate(-x as f64, -y as f64));
         let img = self.renderer.render_with(&page, m, w as u32, h as u32, cancel)?;
         Some(img.pixmap.data().as_chunks::<4>().0.iter().map(|p| u32::from_be_bytes(*p) >> 8).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(page: usize, scale: f64) -> (Key, (i32, i32)) {
+        let side = (1000.0 * scale) as i32;
+        (Key { page, scale, part: [0, 0, side, side] }, (side, side))
+    }
+
+    fn add(s: &mut State, (key, full): (Key, (i32, i32)), took: u64) {
+        s.add(Shot { key, full, px: vec![0; key.part[2] as usize * key.part[3] as usize] }, Some(Duration::from_millis(took)));
+    }
+
+    fn start(s: &mut State, now: Instant) -> Job {
+        let j = s.next(now).unwrap().unwrap();
+        s.running.push(j.clone());
+        j
+    }
+
+    #[test]
+    fn pages_in_sight_come_before_the_next_ones() {
+        let t = Instant::now();
+        let mut s = State { wants: vec![page(3, 1.0), page(4, 1.0)], seen: 1, ..Default::default() };
+        assert_eq!(start(&mut s, t).key.page, 3);
+        assert_eq!(s.next(t).err(), Some(t + SLOW));
+        s.running.clear();
+        add(&mut s, page(3, 1.0), 20);
+        assert_eq!(start(&mut s, t).key.page, 4);
+        assert!(s.next(t).unwrap().is_none());
+    }
+
+    #[test]
+    fn slow_pages_get_a_rough_picture_once() {
+        let t = Instant::now();
+        let mut s = State { wants: vec![page(0, 2.0), page(1, 2.0)], seen: 1, ..Default::default() };
+        let real = start(&mut s, t);
+        let rough = start(&mut s, t + SLOW);
+        assert!(!real.rough && rough.rough);
+        assert_eq!(rough.key.part, [0, 0, 500, 500]);
+        assert!(s.next(t + SLOW * 2).unwrap().is_none());
+        // There it is. The real one goes on, and nothing else begins.
+        s.running.pop();
+        add(&mut s, (rough.key, rough.full), 500);
+        assert!(s.next(t + SLOW * 3).unwrap().is_none());
+        // Not for the next page either once it is done, as that may be slow too.
+        s.running.clear();
+        add(&mut s, page(0, 2.0), 8000);
+        assert!(s.next(t).unwrap().is_none());
+        // Zooming in a little shows what there is, and far in asks again.
+        s.wants = vec![page(0, 2.5)];
+        assert!(!s.next(t).unwrap().unwrap().rough);
+        s.wants = vec![page(0, 16.0)];
+        assert!(s.next(t).unwrap().unwrap().rough);
+    }
+
+    #[test]
+    fn a_thread_is_left_for_rough_ones() {
+        let t = Instant::now();
+        let mut s = State { wants: vec![page(0, 1.0), page(1, 1.0), page(2, 1.0)], seen: 3, ..Default::default() };
+        start(&mut s, t);
+        start(&mut s, t);
+        assert_eq!(s.next(t).err(), Some(t + SLOW));
+        assert!(start(&mut s, t + SLOW).rough);
+    }
+
+    #[test]
+    fn tells_pages_slow_by_pixels_from_others() {
+        let mut s = State { wants: vec![page(0, 1.0), page(1, 1.0)], seen: 2, ..Default::default() };
+        add(&mut s, page(0, 1.0), 400);
+        add(&mut s, page(1, 1.0), 400);
+        assert!(!s.slow(0, 1_000_000) && s.slow(0, 4_000_000));
+        assert_eq!((s.tiled(0, 1_000_000, 80_000), s.tiled(0, 4_000_000, 80_000), s.tiled(0, 4_000_000, 900_000)), (Some(false), None, Some(false)));
+        add(&mut s, page(0, 2.0), 1600);
+        add(&mut s, page(1, 2.0), 500);
+        assert_eq!((s.costs[&0].by_pixels, s.costs[&1].by_pixels), (Some(true), Some(false)));
+        assert!(s.slow(0, 4_000_000) && !s.slow(1, 16_000_000));
+        assert_eq!((s.tiled(0, 4_000_000, 80_000), s.tiled(1, 4_000_000, 80_000)), (Some(true), Some(false)));
     }
 }

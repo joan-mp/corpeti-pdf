@@ -11,7 +11,7 @@ use corpeti_core::{Document, Error};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, ResizeDirection};
@@ -207,6 +207,10 @@ const EDGE_GRAB: f32 = 6.0;
 const BAR_GRAB: f32 = 14.0;
 /// Pages up to this many pixels are drawn whole.
 const WHOLE: i64 = 12 << 20;
+/// Size of the tiles of pages that are slow to draw.
+const TILE: [i32; 2] = [640, 512];
+/// Size of the sample that tells if tiles are any good.
+const SAMPLE: [i32; 2] = [320, 256];
 
 impl App {
     pub fn new(tell: Tell) -> App {
@@ -1207,23 +1211,50 @@ impl App {
         let mut order = seen.clone();
         order.sort_by_key(|p| (p.y.max(middle) - (p.y + p.h).min(middle)).max(0));
         for p in &order {
-            let part = if p.w as i64 * p.h as i64 <= WHOLE {
-                [0, 0, p.w, p.h]
-            } else {
-                let (vw, vh) = (v.w as i32, v.h as i32);
-                let grow = |mx: i32, my: i32| {
-                    let (x0, y0) = ((-p.x - mx).max(0), (-p.y - my).max(0));
-                    let (x1, y1) = ((-p.x + vw + mx).min(p.w), (-p.y + vh + my).min(p.h));
-                    [x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)]
-                };
-                let near = grow(vw / 16, vh / 8);
-                let old = b.parts.get(&p.page).filter(|o| o.scale == v.scale).map(|o| o.part);
-                old.filter(|o| o[0] <= near[0] && o[1] <= near[1] && o[0] + o[2] >= near[0] + near[2] && o[1] + o[3] >= near[1] + near[3]).unwrap_or_else(|| grow(vw / 8, vh / 3))
+            let (vw, vh) = (v.w as i32, v.h as i32);
+            let grow = |mx: i32, my: i32| {
+                let (x0, y0) = ((-p.x - mx).max(0), (-p.y - my).max(0));
+                let (x1, y1) = ((-p.x + vw + mx).min(p.w), (-p.y + vh + my).min(p.h));
+                [x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)]
             };
-            let key = Part { page: p.page, scale: v.scale, part };
+            let (near, all) = (grow(vw / 16, vh / 8), p.w as i64 * p.h as i64);
+            // What was asked for is kept as long as it will do.
+            let old = b.parts.get(&p.page).filter(|o| o.scale == v.scale).map(|o| o.part);
+            let old = old.filter(|o| o[0] <= near[0] && o[1] <= near[1] && o[0] + o[2] >= near[0] + near[2] && o[1] + o[3] >= near[1] + near[3]);
+            let [x, y, w, h] = grow(0, 0);
+            let tile = |i: i32, j: i32, [tw, th]: [i32; 2]| [i * tw, j * th, tw.min(p.w - i * tw), th.min(p.h - j * th)];
+            let key = |part| Part { page: p.page, scale: v.scale, part };
+            match b.pool.tiled(p.page, all, SAMPLE[0] as i64 * SAMPLE[1] as i64) {
+                _ if old.is_some_and(|o| b.pool.has(&key(o))) => {}
+                Some(false) => {}
+                Some(true) => {
+                    // They stay as they are while the page moves.
+                    let mut tiles = Vec::new();
+                    for j in y / TILE[1]..=(y + h - 1) / TILE[1] {
+                        for i in x / TILE[0]..=(x + w - 1) / TILE[0] {
+                            let off = ((i * 2 + 1) * TILE[0] / 2 - x - w / 2, (j * 2 + 1) * TILE[1] / 2 - y - h / 2);
+                            tiles.push((off.0.abs() + off.1.abs(), tile(i, j, TILE)));
+                        }
+                    }
+                    tiles.sort_by_key(|t| t.0);
+                    wants.extend(tiles.into_iter().map(|(_, part)| (key(part), (p.w, p.h))));
+                    continue;
+                }
+                None => {
+                    // By itself, or its time says nothing.
+                    wants.push((key(tile((x + w / 2) / SAMPLE[0], (y + h / 2) / SAMPLE[1], SAMPLE)), (p.w, p.h)));
+                    continue;
+                }
+            }
+            let part = old.unwrap_or_else(|| match all <= WHOLE && !b.pool.slow(p.page, all) {
+                true => [0, 0, p.w, p.h],
+                false => grow(vw / 8, vh / 3),
+            });
+            let key = key(part);
             parts.insert(p.page, key);
             wants.push((key, (p.w, p.h)));
         }
+        let in_sight = wants.len();
         if let (Some(first), Some(last)) = (seen.first(), seen.last()) {
             for page in [last.page + 1, first.page.wrapping_sub(1)] {
                 if page < v.count {
@@ -1235,7 +1266,7 @@ impl App {
             }
         }
         b.parts = parts;
-        b.pool.want(wants);
+        b.pool.want(wants, in_sight);
     }
 
     /// Whether the pages on screen are there at their best.
@@ -1305,7 +1336,15 @@ impl App {
                     f.fill(on, 0xffffff);
                     broken = Some(on);
                 }
-                Some(s) => picture(f, &s, &at, on, b.view.scale),
+                Some(s) => {
+                    picture(f, &s, &at, on, b.view.scale);
+                    // Tiles that are there.
+                    for t in b.pool.exact(p.page, b.view.scale) {
+                        if !Arc::ptr_eq(&t, &s) {
+                            copy(f, &t, &at, on);
+                        }
+                    }
+                }
                 None => {
                     f.fill(on, 0xffffff);
                     missing = missing.or(Some(on));
@@ -1721,6 +1760,23 @@ fn browse(uri: &str) {
     }
 }
 
+/// Put what there is of a picture where it goes, as it is.
+fn copy(f: &mut Frame, s: &Shot, at: &Placed, on: [i32; 4]) {
+    let [px, py, pw, ph] = s.key.part;
+    let have = [at.x + px, at.y + py];
+    let (x0, y0) = (on[0].max(have[0]), on[1].max(have[1]));
+    let (x1, y1) = ((on[0] + on[2]).min(have[0] + pw), (on[1] + on[3]).min(have[1] + ph));
+    if x0 >= x1 {
+        return;
+    }
+    let n = (x1 - x0) as usize;
+    for y in y0..y1 {
+        let a = ((y - have[1]) * pw + x0 - have[0]) as usize;
+        let d = y as usize * f.w + x0 as usize;
+        f.px[d..d + n].copy_from_slice(&s.px[a..a + n]);
+    }
+}
+
 /// Put the picture of a page where it goes, stretched if it is of another size.
 fn picture(f: &mut Frame, s: &Shot, at: &Placed, on: [i32; 4], scale: f64) {
     let [px, py, pw, ph] = s.key.part;
@@ -1731,16 +1787,7 @@ fn picture(f: &mut Frame, s: &Shot, at: &Placed, on: [i32; 4], scale: f64) {
         if [x0, y0, x1 - x0, y1 - y0] != on {
             f.fill(on, 0xffffff);
         }
-        if x0 >= x1 {
-            return;
-        }
-        let n = (x1 - x0) as usize;
-        for y in y0..y1 {
-            let a = ((y - have[1]) * pw + x0 - have[0]) as usize;
-            let d = y as usize * f.w + x0 as usize;
-            f.px[d..d + n].copy_from_slice(&s.px[a..a + n]);
-        }
-        return;
+        return copy(f, s, at, on);
     }
     let (kx, ky) = (s.full.0 as f64 / at.w as f64, s.full.1 as f64 / at.h as f64);
     // Source column and weight for each column on screen.
@@ -1759,7 +1806,7 @@ fn picture(f: &mut Frame, s: &Shot, at: &Placed, on: [i32; 4], scale: f64) {
         rb | g
     };
     let (w, rows) = (f.w, on[1] as usize..(on[1] + on[3]) as usize);
-    f.px[rows.start * w..rows.end * w].par_chunks_exact_mut(w).enumerate().with_min_len(32).for_each(|(i, row)| {
+    let line = |(i, row): (usize, &mut [u32])| {
         let row = &mut row[on[0] as usize..(on[0] + on[2]) as usize];
         let Some((y, ty)) = place(((on[1] - at.y + i as i32) as f64 + 0.5) * ky - 0.5, py, ph) else { return row.fill(0xffffff) };
         let a = &s.px[y as usize * pw as usize..][..pw as usize];
@@ -1773,5 +1820,51 @@ fn picture(f: &mut Frame, s: &Shot, at: &Placed, on: [i32; 4], scale: f64) {
                 }
             };
         }
-    });
+    };
+    let px = &mut f.px[rows.start * w..rows.end * w];
+    // Never on the threads that draw pages: they may be busy for seconds, and
+    // the window would stand still.
+    static WINDOW: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    match WINDOW.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(4).thread_name(|_| "window".into()).build().ok()) {
+        Some(p) => p.install(|| px.par_chunks_exact_mut(w).enumerate().with_min_len(32).for_each(line)),
+        None => px.chunks_exact_mut(w).enumerate().for_each(line),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Zooming and scrolling go on however much there is to draw.
+    #[test]
+    fn the_window_does_not_wait_for_pages() {
+        let (free, shown) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        for _ in 0..rayon::current_num_threads() {
+            let free = free.clone();
+            rayon::spawn(move || {
+                while !free.load(Ordering::Relaxed) {
+                    std::thread::yield_now();
+                }
+            });
+        }
+        let done = shown.clone();
+        let window = std::thread::spawn(move || {
+            let key = Part { page: 0, scale: 1.0, part: [0, 0, 100, 100] };
+            let shot = Shot { key, full: (100, 100), px: vec![0x123456; 10_000] };
+            let mut px = vec![0; 400 * 400];
+            let at = Placed { page: 0, x: 0, y: 0, w: 400, h: 400 };
+            picture(&mut Frame { px: &mut px, w: 400, h: 400 }, &shot, &at, [0, 0, 400, 400], 4.0);
+            done.store(true, Ordering::Relaxed);
+            assert!(px.iter().all(|&p| p == 0x123456));
+        });
+        let start = Instant::now();
+        while !shown.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let in_time = shown.load(Ordering::Relaxed);
+        free.store(true, Ordering::Relaxed);
+        window.join().unwrap();
+        assert!(in_time, "it waited for the pages");
+    }
 }
