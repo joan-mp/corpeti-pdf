@@ -211,11 +211,12 @@ impl Function {
                 }
             }
             Function::Sampled { domain, range, size, encode, decode, samples } => {
-                let m = domain.len();
+                // More than 8 inputs: the rest stay at their first sample.
+                let m = domain.len().min(8);
                 let n = range.len();
                 // Encoded, clamped sample coordinates.
                 let mut e = [0f64; 8];
-                for i in 0..m.min(8) {
+                for i in 0..m {
                     let x = input.get(i).copied().unwrap_or(0.0).clamp(domain[i].0, domain[i].1);
                     let v = interp(x, domain[i].0, domain[i].1, encode[i].0, encode[i].1);
                     e[i] = v.clamp(0.0, (size[i] - 1) as f64);
@@ -223,7 +224,7 @@ impl Function {
                 for (j, o) in out.iter_mut().enumerate().take(n) {
                     // Multilinear interpolation over the 2^m corners.
                     let mut acc = 0.0;
-                    let corners = 1usize << m.min(8);
+                    let corners = 1usize << m;
                     for c in 0..corners {
                         let mut w = 1.0;
                         let mut idx = 0usize;

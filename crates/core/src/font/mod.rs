@@ -4,6 +4,7 @@ pub mod cff;
 pub mod cmap;
 pub mod encodings;
 pub mod glyphlist;
+mod fallback;
 pub mod std14;
 pub mod type1;
 
@@ -68,6 +69,8 @@ pub struct Font {
     cff_cid_to_gid: Option<HashMap<u16, u16>>,
     /// Parsed CFF charstrings (bare CFF or the CFF table of an OpenType font).
     cff: Option<Arc<cff::Cff>>,
+    /// Set when a composite font is not embedded.
+    fallback: Option<fallback::Fallback>,
 }
 
 /// One decoded character.
@@ -157,23 +160,27 @@ impl Font {
             cache: Mutex::new(HashMap::new()),
             cff_cid_to_gid: None,
             cff: None,
+            fallback: None,
         }
     }
 
     /// Load the embedded program (or a substitute) from a font descriptor.
     fn load_program(doc: &Document, desc: Option<&Dict>, base: &str) -> (Program, Option<std14::Family>) {
         if let Some(fd) = desc {
-            if let Some(d) = stream_bytes(doc, fd.get("FontFile2")) {
+            let usable = |d: &[u8]| ttf_parser::Face::parse(d, 0).is_ok();
+            if let Some(d) = stream_bytes(doc, fd.get("FontFile2")).filter(|d| usable(d)) {
                 return (Program::Sfnt(Arc::from(d)), None);
             }
             if let Some(o) = fd.get("FontFile3") {
                 let so = doc.resolve(o);
                 let sub = so.as_dict().and_then(|d| d.name("Subtype")).map(|n| n.to_vec());
                 if let Some(d) = stream_bytes(doc, Some(o)) {
-                    if sub.as_deref() == Some(b"OpenType") || is_sfnt(&d) {
+                    if (sub.as_deref() == Some(b"OpenType") || is_sfnt(&d)) && usable(&d) {
                         return (Program::Sfnt(Arc::from(d)), None);
                     }
-                    return (Program::Cff(Arc::from(d)), None);
+                    if ttf_parser::cff::Table::parse(&d).is_some() {
+                        return (Program::Cff(Arc::from(d)), None);
+                    }
                 }
             }
             if let Some(d) = stream_bytes(doc, fd.get("FontFile")) {
@@ -419,7 +426,10 @@ impl Font {
         let cid_font = doc.resolve(desc_fonts.as_array()?.first()?);
         let cd = cid_font.as_dict()?;
         let fd = r(cd, "FontDescriptor");
-        let (program, _) = Self::load_program(doc, fd.as_ref().and_then(|o| o.as_dict()), &base);
+        let (program, subst) = Self::load_program(doc, fd.as_ref().and_then(|o| o.as_dict()), &base);
+        if let (Program::Sfnt(d), Some(_)) = (&program, subst) {
+            f.fallback = Some(fallback::Fallback::new(doc, dict, cd, d.clone()));
+        }
         f.program = program;
         f.cff = parse_cff(&f.program);
         match &f.program {
@@ -513,7 +523,10 @@ impl Font {
             let one_byte = cm.codespace.iter().all(|c| c.0 == 1);
             let (code, cid) = cm.decode(s, pos);
             let width = self.cid_width(cid);
-            let glyph = self.cid_glyph(cid);
+            let glyph = match &self.fallback {
+                Some(b) => b.glyph(code, cid),
+                None => self.cid_glyph(cid),
+            };
             return Char { code, glyph, width, is_space: one_byte && code == 32 };
         }
         let code = s[*pos] as u32;
@@ -608,6 +621,14 @@ impl Font {
     }
 
     fn build_outline(&self, glyph: GlyphId) -> Option<Path> {
+        if let Some(i) = (glyph >> fallback::FACE_SHIFT).checked_sub(1).filter(|_| self.fallback.is_some()) {
+            let face = ttf_parser::Face::parse(fallback::face(i as usize)?, 0).ok()?;
+            let mut sink = OutlineSink(PathBuilder::new());
+            face.outline_glyph(ttf_parser::GlyphId(glyph as u16), &mut sink)?;
+            // Into the units of the main program.
+            let k = 1.0 / (face.units_per_em().max(1) as f64 * self.matrix.a);
+            return sink.0.finish()?.transform(tiny_skia::Transform::from_scale(k as f32, k as f32));
+        }
         if let Some(c) = &self.cff {
             let mut pb = PathBuilder::new();
             let seac = |code: u8| encodings::STANDARD[code as usize].and_then(|n| self.cff_gid_by_name(n));

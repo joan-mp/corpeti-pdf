@@ -42,7 +42,7 @@ pub fn substitute(base: &str, flags: u32) -> Option<Substitute> {
     let bold = lower.contains("bold") || lower.contains("black") || lower.contains("heavy") || lower.contains("semibold")
         || flags & (1 << 18) != 0;
     let italic = lower.contains("italic") || lower.contains("oblique") || flags & (1 << 6) != 0;
-    let family = if lower.contains("symbol") {
+    let family = if lower.starts_with("symbol") {
         Family::Symbol
     } else if lower.contains("dingbat") {
         Family::Dingbats

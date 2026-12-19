@@ -121,7 +121,7 @@ impl GState {
 }
 
 pub struct Interp<'a> {
-    doc: &'a Document,
+    pub(super) doc: &'a Document,
     cache: &'a ResourceCache,
     canvas: &'a mut Canvas,
     cancel: &'a (dyn Fn() -> bool + Sync),
@@ -143,6 +143,10 @@ pub struct Interp<'a> {
     cancelled: bool,
     /// Drawing a tile at several times the resolution it is seen at.
     fine: bool,
+    /// Open marked-content sections: whether each one hides its content.
+    marked: Vec<bool>,
+    /// How many of them do.
+    hidden: u32,
     device_rect: Rect,
 }
 
@@ -206,6 +210,8 @@ impl<'a> Interp<'a> {
             ops: 0,
             cancelled: false,
             fine: false,
+            marked: Vec::new(),
+            hidden: 0,
             device_rect: Rect::new(pr.x as f64, pr.y as f64, (pr.x + pr.w) as f64, (pr.y + pr.h) as f64),
         }
     }
@@ -243,6 +249,51 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// Back to the initial state, for drawing on top of the page.
+    pub(super) fn reset(&mut self) {
+        self.stack.clear();
+        self.canvas.restore_to(1);
+        self.gs = GState::new(self.base_ctm);
+        self.path.clear();
+        self.pending_clip = None;
+        self.text_clip = None;
+        self.marked.clear();
+        self.hidden = 0;
+    }
+
+    pub(super) fn concat(&mut self, m: &Matrix) {
+        self.gs.ctm = m.then(&self.gs.ctm);
+    }
+
+    /// Whether content in an optional group is to be drawn.
+    pub(super) fn shows(&self, oc: &Object) -> bool {
+        self.cache.layers.get_or_init(|| super::layers::Layers::new(self.doc)).visible(self.doc, oc)
+    }
+
+    pub(super) fn font_in(&mut self, res: Option<&Arc<Dict>>, name: &[u8]) -> Option<Arc<Font>> {
+        self.res.extend(res.cloned());
+        let f = self.load_font(name);
+        if res.is_some() {
+            self.res.pop();
+        }
+        f
+    }
+
+    /// Run operators written by us, over the page as it is.
+    pub(super) fn run_made_up(&mut self, ops: Vec<u8>, res: Option<Arc<Dict>>, alpha: f32, multiply: bool) {
+        self.gs.fill_alpha = alpha.clamp(0.0, 1.0);
+        self.gs.stroke_alpha = self.gs.fill_alpha;
+        if multiply {
+            self.gs.blend = BlendMode::Multiply;
+        }
+        let pushed = res.is_some();
+        self.res.extend(res);
+        self.run(&mut ContentLexer::from_bytes(ops));
+        if pushed {
+            self.res.pop();
+        }
+    }
+
     fn lookup(&self, cat: &str, name: &[u8]) -> Option<Object> {
         let key = std::str::from_utf8(name).ok()?;
         for r in self.res.iter().rev() {
@@ -256,7 +307,7 @@ impl<'a> Interp<'a> {
         None
     }
 
-    fn check_cancel(&mut self) -> bool {
+    pub(super) fn check_cancel(&mut self) -> bool {
         if !self.cancelled && self.ops % 4096 == 0 && (self.cancel)() {
             self.cancelled = true;
         }
@@ -532,6 +583,22 @@ impl<'a> Interp<'a> {
                 }
             }
             b"d0" | b"d1" => {}
+            // ---------------------------------------------------------- marked content
+            b"BMC" => self.marked.push(false),
+            b"BDC" => {
+                let oc = match a {
+                    [tag, Object::Name(n), ..] if tag.as_name() == Some(b"OC") => self.lookup("Properties", n.as_bytes()),
+                    _ => None,
+                };
+                let hide = oc.is_some_and(|oc| !self.shows(&oc));
+                self.marked.push(hide);
+                self.hidden += hide as u32;
+            }
+            b"EMC" => {
+                if self.marked.pop() == Some(true) {
+                    self.hidden -= 1;
+                }
+            }
             // ---------------------------------------------------------- objects
             b"Do" => {
                 if let Some(n) = a.first().and_then(|o| o.as_name()) {
@@ -541,7 +608,7 @@ impl<'a> Interp<'a> {
                 }
             }
             b"sh" => {
-                if let Some(n) = a.first().and_then(|o| o.as_name()) {
+                if let Some(n) = a.first().and_then(|o| o.as_name()).filter(|_| self.hidden == 0) {
                     if let Some(s) = self.lookup("Shading", n) {
                         self.paint_shading_op(&s);
                     }
@@ -596,7 +663,7 @@ impl<'a> Interp<'a> {
             self.path.close();
         }
         let path = std::mem::take(&mut self.path);
-        if !path.is_empty() && !self.canvas.clip_is_empty() {
+        if !path.is_empty() && self.hidden == 0 && !self.canvas.clip_is_empty() {
             if fill {
                 self.fill_path(&path, rule);
             }
@@ -892,6 +959,9 @@ impl<'a> Interp<'a> {
     }
 
     fn draw_glyph(&mut self, font: &Arc<Font>, glyph: u32, code: u32, trm: &Matrix, mode: u8) {
+        if self.hidden > 0 {
+            return;
+        }
         if font.kind == FontKind::Type3 {
             self.draw_type3_glyph(font, code, trm);
             return;
@@ -992,9 +1062,15 @@ impl<'a> Interp<'a> {
     // ------------------------------------------------------------------ xobjects
 
     fn do_xobject(&mut self, x: &Object) {
+        if self.hidden > 0 {
+            return;
+        }
         let xr = x.as_ref();
         let o = self.doc.resolve(x);
         let Some(s) = o.as_stream().cloned() else { return };
+        if s.dict.get("OC").is_some_and(|oc| !self.shows(oc)) {
+            return;
+        }
         match s.dict.name("Subtype") {
             Some(b"Image") => self.draw_image_stream(&s, xr),
             Some(b"Form") => self.draw_form(&s, xr),
@@ -1002,7 +1078,7 @@ impl<'a> Interp<'a> {
         }
     }
 
-    fn draw_form(&mut self, s: &Arc<Stream>, id: Option<ObjRef>) {
+    pub(super) fn draw_form(&mut self, s: &Arc<Stream>, id: Option<ObjRef>) {
         if self.depth >= MAX_DEPTH {
             return;
         }
@@ -1077,7 +1153,11 @@ impl<'a> Interp<'a> {
         self.depth += 1;
         let (reader, _) = self.doc.stream_reader(s);
         let mut lex = ContentLexer::new(reader);
+        let marked = std::mem::take(&mut self.marked);
         self.run(&mut lex);
+        // Sections cannot outlive the form.
+        self.marked = marked;
+        self.hidden = 0;
         self.depth -= 1;
         if id.is_some() {
             self.forms.pop();
@@ -1248,6 +1328,9 @@ impl<'a> Interp<'a> {
     }
 
     fn draw_inline_image(&mut self, d: &Dict, data: &[u8]) {
+        if self.hidden > 0 {
+            return;
+        }
         let (tw, th) = self.image_target();
         let res = self.res.last().cloned();
         if let Some(img) = decode_image(self.doc, ImageSource::Inline(d, data), res.as_deref(), Some((tw, th))) {
@@ -1350,13 +1433,20 @@ impl<'a> Interp<'a> {
             return;
         }
         let ptype = pd.get("PatternType").and_then(|o| o.as_i64()).unwrap_or(1);
+        if pid.is_some_and(|id| self.forms.contains(&id)) {
+            return; // recursion
+        }
+        let open = self.forms.len();
         let buf = if ptype == 2 {
             let Some(sho) = pd.get("Shading") else { return };
             let res = self.res.last().cloned();
             let Some(sh) = Shading::parse(self.doc, sho, res.as_deref()) else { return };
             self.render_shading(&sh, sho.as_ref(), &m, area, true)
         } else {
-            match self.render_tiling(&po, pid, &m, area) {
+            self.forms.extend(pid);
+            let b = self.render_tiling(&po, pid, &m, area);
+            self.forms.truncate(open);
+            match b {
                 Some(b) => b,
                 None => return,
             }
@@ -1497,6 +1587,7 @@ impl<'a> Interp<'a> {
             let mut sub = Interp::new(self.doc, self.cache, canvas, ctm, cancel);
             sub.depth = self.depth + 1;
             sub.fine = self.fine;
+            sub.forms = self.forms.clone();
             if paint_type == 2 {
                 sub.gs.fill = self.gs.fill.clone();
                 sub.gs.fill.pattern = None;

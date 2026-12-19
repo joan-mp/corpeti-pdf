@@ -141,7 +141,8 @@ pub struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     pub fn new(data: &'a [u8], pos: usize) -> Self {
-        Parser { data, pos }
+        // Offsets come from the file: they may point anywhere.
+        Parser { data, pos: pos.min(data.len()) }
     }
 
     #[inline]

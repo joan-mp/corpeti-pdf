@@ -3,7 +3,9 @@
 pub mod canvas;
 mod interp;
 pub mod path;
+mod annots;
 mod fill;
+mod layers;
 mod surface;
 pub mod raster;
 
@@ -29,6 +31,7 @@ pub struct ResourceCache {
     pub(crate) tiles: Mutex<TileCache>,
     /// Mean color of each colored tiling pattern.
     pub(crate) averages: Mutex<HashMap<ObjRef, [u8; 4]>>,
+    layers: std::sync::OnceLock<layers::Layers>,
 }
 
 /// Rendered cells of colored tiling patterns.
@@ -284,6 +287,7 @@ impl Renderer {
             let check = || cancel.is_set();
             let mut it = interp::Interp::new(&self.doc, &self.cache, &mut canvas, m, &check);
             it.run_page(page);
+            it.draw_annotations(page);
         }
         if cancel.is_set() {
             return None;
