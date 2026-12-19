@@ -3,8 +3,11 @@
 //! wants.
 
 use corpeti_core::render::{page_matrix, Cancel, Renderer};
+use corpeti_core::text::PageText;
 use corpeti_core::{Document, Matrix};
 use parking_lot::{Condvar, Mutex};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// A part of a page at a scale.
@@ -31,6 +34,8 @@ struct State {
     running: Vec<(Key, Cancel)>,
     /// Most recently used last.
     shots: Vec<Arc<Shot>>,
+    texts: HashMap<usize, Arc<PageText>>,
+    text_wants: Vec<usize>,
     closed: bool,
 }
 
@@ -39,23 +44,121 @@ struct Shared {
     work: Condvar,
     renderer: Renderer,
     wake: Box<dyn Fn() + Send + Sync>,
+    /// Copies begun: to the clipboard and to the middle button.
+    copies: [AtomicUsize; 2],
 }
+
+/// Boxes around something found, in points from the top left of its page.
+pub type Boxes = Vec<[f32; 4]>;
 
 pub struct Pool(Arc<Shared>);
 
 const WORKERS: usize = 2;
+const SEARCHERS: usize = 4;
+/// Pages whose text is kept.
+const TEXTS: usize = 64;
 /// Pages kept after they go out of sight.
 const SPARE: usize = 64 << 20;
 
 impl Pool {
     pub fn new(doc: Arc<Document>, wake: Box<dyn Fn() + Send + Sync>) -> Pool {
-        let s = Arc::new(Shared { state: Default::default(), work: Condvar::new(), renderer: Renderer::new(doc), wake });
+        let s = Arc::new(Shared { state: Default::default(), work: Condvar::new(), renderer: Renderer::new(doc), wake, copies: Default::default() });
         for _ in 0..WORKERS {
             let s = s.clone();
             // Deeply nested forms need the stack; it costs nothing unused.
             let _ = std::thread::Builder::new().name("page".into()).stack_size(64 << 20).spawn(move || s.work());
         }
+        let t = s.clone();
+        let _ = std::thread::Builder::new().name("text".into()).stack_size(64 << 20).spawn(move || t.read());
         Pool(s)
+    }
+
+    /// The text of a page, once it has been read.
+    pub fn text(&self, page: usize) -> Option<Arc<PageText>> {
+        let mut s = self.0.state.lock();
+        if let Some(t) = s.texts.get(&page) {
+            return Some(t.clone());
+        }
+        if !s.text_wants.contains(&page) {
+            s.text_wants.push(page);
+            if s.text_wants.len() > 8 {
+                s.text_wants.remove(0);
+            }
+            self.0.work.notify_all();
+        }
+        None
+    }
+
+    /// Give the text between two places, each a page and a character of it.
+    pub fn copy(&self, from: (usize, usize), to: (usize, usize), primary: bool, done: impl FnOnce(String) + Send + 'static) {
+        let s = self.0.clone();
+        let turn = s.copies[primary as usize].fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = std::thread::Builder::new().name("copy".into()).stack_size(64 << 20).spawn(move || {
+            let mut out = String::new();
+            for page in from.0..=to.0 {
+                if s.copies[primary as usize].load(Ordering::Relaxed) != turn {
+                    return; // something else was copied since
+                }
+                let Some(t) = s.text_of(page, &Cancel::default()) else { continue };
+                let a = if page == from.0 { from.1 } else { 0 };
+                let b = if page == to.0 { to.1 } else { usize::MAX };
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out += t.slice(a..b.min(t.chars.len()));
+                if out.len() > 256 << 20 {
+                    break;
+                }
+            }
+            done(out);
+        });
+    }
+
+    /// Look for text in every page, starting at `from` and going round.
+    /// `tell` gets what is found in that order, and how many pages are done.
+    pub fn search(&self, what: String, from: usize, count: usize, tell: impl Fn(Vec<(usize, Vec<Boxes>)>, usize) + Send + 'static) -> Cancel {
+        let cancel = Cancel::default();
+        let (s, stop) = (self.0.clone(), cancel.clone());
+        let _ = std::thread::Builder::new().name("search".into()).spawn(move || {
+            let (tx, rx) = std::sync::mpsc::sync_channel(64);
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|sc| {
+                for _ in 0..SEARCHERS {
+                    let (s, stop, next, what, tx) = (&s, &stop, &next, &what, tx.clone());
+                    let _ = std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(sc, move || loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= count || stop.is_set() {
+                            return;
+                        }
+                        let t = s.text_of((from + i) % count, stop).unwrap_or_default();
+                        let hits: Vec<Boxes> = t.find(what).into_iter().map(|r| t.boxes(r)).collect();
+                        if tx.send((i, hits)).is_err() {
+                            return;
+                        }
+                    });
+                }
+                drop(tx);
+                // Back in order, a batch at a time.
+                let (mut early, mut done, mut batch, mut told) = (BTreeMap::new(), 0, Vec::new(), std::time::Instant::now());
+                for (i, hits) in rx {
+                    early.insert(i, hits);
+                    while let Some(h) = early.remove(&done) {
+                        if !h.is_empty() {
+                            batch.push(((from + done) % count, h));
+                        }
+                        done += 1;
+                    }
+                    if stop.is_set() {
+                        return;
+                    }
+                    if done == count || told.elapsed().as_millis() >= 30 {
+                        tell(std::mem::take(&mut batch), done);
+                        told = std::time::Instant::now();
+                    }
+                }
+            });
+        });
+        cancel
     }
 
     /// Set what is wanted, with each page's size in pixels.
@@ -124,6 +227,42 @@ impl State {
 }
 
 impl Shared {
+    fn text_of(&self, page: usize, cancel: &Cancel) -> Option<Arc<PageText>> {
+        if let Some(t) = self.state.lock().texts.get(&page) {
+            return Some(t.clone());
+        }
+        let doc = &self.renderer.doc;
+        let get = || self.renderer.text(&doc.pages.page(doc, page).ok()?, cancel);
+        let t = std::panic::catch_unwind(std::panic::AssertUnwindSafe(get)).ok().flatten();
+        (!cancel.is_set()).then(|| Arc::new(t.unwrap_or_default()))
+    }
+
+    /// Read the text of pages as it is wanted, the last one first.
+    fn read(&self) {
+        loop {
+            let mut s = self.state.lock();
+            let page = loop {
+                if s.closed {
+                    return;
+                }
+                match s.text_wants.pop() {
+                    Some(p) if !s.texts.contains_key(&p) => break p,
+                    Some(_) => {}
+                    None => self.work.wait(&mut s),
+                }
+            };
+            drop(s);
+            let t = self.text_of(page, &Cancel::default()).unwrap_or_default();
+            let mut s = self.state.lock();
+            if s.texts.len() >= TEXTS {
+                s.texts.clear();
+            }
+            s.texts.insert(page, t);
+            drop(s);
+            (self.wake)();
+        }
+    }
+
     fn work(&self) {
         loop {
             let mut s = self.state.lock();

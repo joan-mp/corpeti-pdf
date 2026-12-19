@@ -147,7 +147,7 @@ impl View {
     }
 
     /// The page nearest to a point, and where in it (from 0 to 1 inside).
-    fn nearest(&self, x: f64, y: f64) -> Option<(usize, f64, f64)> {
+    pub fn nearest(&self, x: f64, y: f64) -> Option<(usize, f64, f64)> {
         let dist = |p: &Placed| (p.y as f64 - y).max(y - (p.y + p.h) as f64).max(0.0);
         let p = self.visible().into_iter().min_by(|a, b| dist(a).total_cmp(&dist(b)))?;
         Some((p.page, (x - p.x as f64) / p.w as f64, (y - p.y as f64) / p.h as f64))
@@ -269,6 +269,24 @@ impl View {
         self.page = page.min(self.count.saturating_sub(1));
         self.y = if self.page == 0 { -self.margin() } else { -self.gap() };
         self.settle();
+    }
+
+    /// Bring a box on a page, in points from its top left, into sight.
+    pub fn reveal(&mut self, page: usize, b: [f32; 4]) {
+        let b = b.map(|v| v as f64 * self.scale);
+        let seen = |p: &Placed| p.page == page && p.y as f64 + b[1] >= self.margin() && p.y as f64 + b[3] <= self.h - self.margin();
+        if !self.visible().iter().any(seen) {
+            self.page = page.min(self.count.saturating_sub(1));
+            self.y = b[1] - self.h * 0.35;
+            self.settle();
+        }
+        if let Some(p) = self.visible().into_iter().find(|p| p.page == page) {
+            let (l, r) = (p.x as f64 + b[0] - self.margin(), p.x as f64 + b[2] + self.margin());
+            if l < 0.0 || r > self.w {
+                self.x += if l < 0.0 || r - l > self.w { l } else { r - self.w };
+                self.settle();
+            }
+        }
     }
 
     /// How far into the document the screen is, from 0 to 1. None if all of

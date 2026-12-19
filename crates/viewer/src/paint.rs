@@ -139,6 +139,8 @@ pub enum Icon {
     Close,
     Right,
     Down,
+    Up,
+    Find,
 }
 
 /// A piece of interface, placed in logical pixels on the window.
@@ -252,6 +254,12 @@ impl<'a> Painter<'a> {
                 poly(&[(4.2, -4.2), (-4.2, 4.2)], false);
             }
             Icon::Right => poly(&[(-1.8, -3.6), (1.8, 0.0), (-1.8, 3.6)], false),
+            Icon::Up => poly(&[(-3.6, 1.8), (0.0, -1.8), (3.6, 1.8)], false),
+            Icon::Find => {
+                let ring: Vec<_> = (0..24).map(|i| (i as f32 * std::f32::consts::TAU / 24.0).sin_cos()).map(|(s, c)| (c * 4.6 - 1.2, s * 4.6 - 1.2)).collect();
+                poly(&ring, true);
+                poly(&[(2.3, 2.3), (6.0, 6.0)], false);
+            }
             Icon::Down => poly(&[(-3.6, -1.8), (0.0, 1.8), (3.6, -1.8)], false),
         }
         let Some(p) = p.finish() else { return };
@@ -284,6 +292,22 @@ impl Frame<'_> {
         let Some([x0, y0, x1, y1]) = self.clip(r) else { return };
         for row in self.px.chunks_exact_mut(self.w).take(y1).skip(y0) {
             row[x0..x1].fill(c);
+        }
+    }
+
+    /// Color a rectangle the way a marker does: what is dark stays dark, if
+    /// not quite, so that it also shows on black.
+    pub fn mark(&mut self, r: [i32; 4], c: Rgb) {
+        let Some([x0, y0, x1, y1]) = self.clip(r) else { return };
+        let c = c.map(|v| v as u32);
+        for row in self.px.chunks_exact_mut(self.w).take(y1).skip(y0) {
+            for d in &mut row[x0..x1] {
+                let mix = |shift: u32, c: u32| {
+                    let v = *d >> shift & 255;
+                    ((v * c * 4 + (255 - v) * c) / 1020) << shift
+                };
+                *d = mix(16, c[0]) | mix(8, c[1]) | mix(0, c[2]);
+            }
         }
     }
 

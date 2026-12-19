@@ -23,6 +23,4 @@ memmap2 = "0.9"
 wayland-client = { version = "0.31", features = ["system"] }
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
-
-
-
+smithay-clipboard = "0.7"

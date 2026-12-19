@@ -42,6 +42,8 @@ struct Shell {
     title: String,
     cursor: winit::window::CursorIcon,
     trace: bool,
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    clipboard: Option<smithay_clipboard::Clipboard>,
     /// Scroll by itself and report the time frames take.
     exercise: Option<Exercise>,
 }
@@ -77,6 +79,9 @@ impl Shell {
         if moving || self.exercise.is_some() {
             window.request_redraw();
         }
+        if self.app.settled() {
+            self.open_clipboard();
+        }
     }
 
     /// After anything happened: do what the reader asked for.
@@ -96,6 +101,9 @@ impl Shell {
                 Ask::Resize(d) => drop(window.drag_resize_window(d)),
             }
         }
+        if let Some((text, primary)) = self.app.copied.take() {
+            self.keep(text, primary);
+        }
         let title = self.app.title();
         if title != self.title {
             window.set_title(&title);
@@ -111,6 +119,33 @@ impl Shell {
         }
         el.set_control_flow(self.app.wake_at.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    /// Connect to the clipboard. It takes only what comes with the mark of a
+    /// key or click that the connection has seen: it has to be there before.
+    fn open_clipboard(&mut self) {
+        use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+        if self.clipboard.is_none() {
+            if let Ok(RawDisplayHandle::Wayland(h)) = self.display.display_handle().map(|h| h.as_raw()) {
+                // SAFETY: the display lives until the program ends.
+                self.clipboard = Some(unsafe { smithay_clipboard::Clipboard::new(h.display.as_ptr().cast()) });
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    fn keep(&mut self, text: String, primary: bool) {
+        self.open_clipboard();
+        if let Some(c) = &self.clipboard {
+            if primary { c.store_primary(text) } else { c.store(text) }
+        }
+    }
+
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "android"))))]
+    fn keep(&mut self, _: String, _: bool) {}
+
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "android"))))]
+    fn open_clipboard(&mut self) {}
 
     fn measure(&mut self) {
         let Some(window) = &self.window else { return };
@@ -241,7 +276,7 @@ fn main() {
     let mut args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     match args.first().map(|s| s.as_str()) {
         Some("--help" | "-h") => {
-            println!("usage: corpeti-pdf [FILE]\n\nKeys: arrows, Space, Page Up/Down, Home, End; Ctrl +/-/0/1/2 zoom; digits or Ctrl+G go to page;\nF9 contents, F11 full screen, Alt+Left back, Ctrl+O open, Ctrl+Q quit");
+            println!("usage: corpeti-pdf [FILE]\n\nKeys: arrows, Space, Page Up/Down, Home, End; Ctrl +/-/0/1/2 zoom; digits or Ctrl+G go to page;\nCtrl+F find, Enter/Shift+Enter next and previous; Ctrl+C copy, Ctrl+A select all;\nF9 contents, F11 full screen, Alt+Left back, Ctrl+O open, Ctrl+Q quit");
             return;
         }
         Some("--version") => return println!("corpeti-pdf {}", env!("CARGO_PKG_VERSION")),
@@ -273,7 +308,7 @@ fn main() {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     pinch::listen(&el.owned_display_handle(), Box::new(move |p| tell(Event::Pinch(p))));
     let display = el.owned_display_handle();
-    let mut shell = Shell { app, start, window: None, surface: None, display, title: String::new(), cursor: Default::default(), trace: std::env::var_os("CORPETI_TRACE").is_some(), exercise };
+    let mut shell = Shell { app, start, window: None, surface: None, display, title: String::new(), cursor: Default::default(), trace: std::env::var_os("CORPETI_TRACE").is_some(), #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))] clipboard: None, exercise };
     if let Err(e) = el.run_app(&mut shell) {
         eprintln!("corpeti-pdf: {e}");
     }
@@ -326,6 +361,24 @@ fn snapshot(args: &[String]) {
             "ctrl" => app.ctrl = v == "1",
             "type" => v.chars().for_each(|c| app.key(&Key::Character(c.to_string().into()), Some(&c.to_string()))),
             "enter" => app.key(&Key::Named(NamedKey::Enter), None),
+            "drag" => {
+                app.press(true, false);
+                app.point(pair());
+                app.press(false, false);
+            }
+            "copy" => {
+                app.ctrl = true;
+                app.key(&Key::Character("c".into()), None);
+                app.ctrl = false;
+                settle(&mut app, &mut px);
+                println!("{:?}", app.copied.take().map(|c| c.0));
+            }
+            "find" => {
+                app.ctrl = true;
+                app.key(&Key::Character("f".into()), None);
+                app.ctrl = false;
+                v.chars().for_each(|c| app.key(&Key::Character(c.to_string().into()), Some(&c.to_string())));
+            }
             "f9" => app.key(&Key::Named(NamedKey::F9), None),
             "end" => app.key(&Key::Named(NamedKey::End), None),
             "wait" => std::thread::sleep(Duration::from_millis(v.parse().unwrap_or(0))),

@@ -2,14 +2,14 @@
 
 use crate::paint::*;
 use crate::pinch::Pinch;
-use crate::pool::{Key as Part, Pool, Shot};
+use crate::pool::{Boxes, Key as Part, Pool, Shot};
 use crate::recent::{Recent, Seen};
 use crate::view::{Fit, Placed, Spot, View};
 use corpeti_core::nav::{self, Link, OutlineItem, Target};
-use corpeti_core::render::page_matrix;
+use corpeti_core::render::{page_matrix, Cancel};
 use corpeti_core::{Document, Error};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,6 +24,10 @@ pub enum Event {
     /// A file picked in the dialog.
     Chosen(PathBuf),
     Pinch(Pinch),
+    /// Found in these pages, and how many have been looked through.
+    Found { seq: u64, hits: Vec<(usize, Vec<Boxes>)>, done: usize },
+    /// Selected text, for the clipboard or the middle button.
+    Copied { text: String, primary: bool },
 }
 
 pub enum Opened {
@@ -51,6 +55,7 @@ enum Button {
     Outline,
     Open,
     PageField,
+    Find,
     Fit,
     ZoomOut,
     Percent,
@@ -65,6 +70,8 @@ enum Mode {
     Read,
     /// Typing a page number.
     Page(String),
+    /// Typing what to find.
+    Find,
     Password { path: PathBuf, text: String, wrong: bool },
     Message { title: String, text: String },
 }
@@ -76,6 +83,25 @@ enum Drag {
     Pan { x: f32, y: f32, from: (f32, f32), moved: bool },
     /// Scroll bar, held this far below the top of its thumb.
     Bar(f32),
+    /// Selecting text.
+    Select,
+}
+
+/// A place in the text: a page and how many of its characters come before.
+type Caret = (usize, usize);
+
+struct Find {
+    text: String,
+    seq: u64,
+    cancel: Cancel,
+    /// Page it started from.
+    from: usize,
+    hits: BTreeMap<usize, Vec<Boxes>>,
+    total: usize,
+    /// Pages looked through.
+    done: usize,
+    /// The one shown: its page and its place in it.
+    at: Option<(usize, usize)>,
 }
 
 struct Book {
@@ -91,6 +117,9 @@ struct Book {
     ahead: Vec<Spot>,
     /// What was last asked for of each page in sight.
     parts: HashMap<usize, Part>,
+    /// Where the selection began and where it goes to.
+    select: Option<(Caret, Caret)>,
+    find: Option<Find>,
 }
 
 #[derive(Default)]
@@ -150,7 +179,11 @@ pub struct App {
     opening: Option<(PathBuf, Instant)>,
     motion: Motion,
     drag: Drag,
-    last_press: Option<(Instant, f32, f32)>,
+    /// When and where the last click was, and how many in a row.
+    last_press: Option<(Instant, f32, f32, u32)>,
+    find_seq: u64,
+    /// Text for the window to put in the clipboard.
+    pub copied: Option<(String, bool)>,
     bar_until: Option<Instant>,
     zoomed: Option<Instant>,
     /// Since when the pointer rests on a button.
@@ -200,6 +233,8 @@ impl App {
             motion: Motion::default(),
             drag: Drag::None,
             last_press: None,
+            find_seq: 0,
+            copied: None,
             bar_until: None,
             zoomed: None,
             rest: None,
@@ -262,6 +297,19 @@ impl App {
                     b.outline = items;
                 }
             }
+            Event::Copied { text, primary } => self.copied = Some((text, primary)).filter(|t| !t.0.is_empty()),
+            Event::Found { seq, hits, done } => {
+                let Some(f) = self.book.as_mut().and_then(|b| b.find.as_mut()).filter(|f| f.seq == seq) else { return };
+                f.done = done;
+                for (page, h) in hits {
+                    if f.at.is_none() {
+                        f.at = Some((page, 0)); // they come in order
+                    }
+                    f.total += h.len();
+                    f.hits.insert(page, h);
+                }
+                self.show_hit();
+            }
             Event::Pinch(p) => match p {
                 Pinch::Begin => self.halt(),
                 Pinch::Move { zoom, dx, dy } => {
@@ -291,7 +339,7 @@ impl App {
             view.fit = s.fit;
         }
         let pool = Pool::new(doc.clone(), Box::new(move || tell(Event::Wake)));
-        self.book = Some(Book { path, doc, pool, view, outline: Vec::new(), open: HashSet::new(), links: HashMap::new(), back: Vec::new(), ahead: Vec::new(), parts: HashMap::new() });
+        self.book = Some(Book { path, doc, pool, view, outline: Vec::new(), open: HashSet::new(), links: HashMap::new(), back: Vec::new(), ahead: Vec::new(), parts: HashMap::new(), select: None, find: None });
         self.side_scroll = 0.0;
         self.layout();
         if let (Some(s), Some(b)) = (seen, &mut self.book) {
@@ -397,11 +445,12 @@ impl App {
         right(Button::Close, 36.0, 2.0);
         right(Button::Maximize, 36.0, 2.0);
         right(Button::Minimize, 36.0, 14.0);
-        if self.book.is_some() && w > 420.0 {
+        if self.book.is_some() && w > 470.0 {
             right(Button::ZoomIn, 32.0, 0.0);
             right(Button::Percent, 54.0, 0.0);
             right(Button::ZoomOut, 32.0, 6.0);
-            right(Button::Fit, 36.0, 0.0);
+            right(Button::Fit, 36.0, 2.0);
+            right(Button::Find, 36.0, 0.0);
         }
         out
     }
@@ -556,6 +605,119 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------ selection
+
+    /// Place in the text nearest to a point, and its distance in points.
+    fn caret(&self, x: f32, y: f32) -> Option<(Caret, usize, f32)> {
+        let a = self.area();
+        let b = self.book.as_ref()?;
+        let (page, u, v) = b.view.nearest((x * self.k) as f64 - a[0] as f64, (y * self.k) as f64 - a[1] as f64)?;
+        let t = b.pool.text(page)?;
+        let (w, h) = b.view.page_size(page);
+        let (px, py) = ((u * w as f64 / b.view.scale) as f32, (v * h as f64 / b.view.scale) as f32);
+        let (i, far) = t.nearest(px, py)?;
+        let after = t.past_middle(i, px, py);
+        Some(((page, i + after as usize), i, far))
+    }
+
+    /// Whether the text of the page at a point has been read; asks for it if not.
+    fn text_ready(&self, x: f32, y: f32) -> bool {
+        let a = self.area();
+        let Some(b) = &self.book else { return true };
+        let at = b.view.nearest((x * self.k) as f64 - a[0] as f64, (y * self.k) as f64 - a[1] as f64);
+        at.is_none_or(|(page, ..)| b.pool.text(page).is_some())
+    }
+
+    fn on_text(&self, x: f32, y: f32) -> bool {
+        self.caret(x, y).is_some_and(|c| c.2 < 3.0)
+    }
+
+    /// Both ends of what is selected, in order; None if nothing is.
+    fn selected(&self) -> Option<(Caret, Caret)> {
+        self.book.as_ref()?.select.map(|(a, b)| (a.min(b), a.max(b))).filter(|(a, b)| a != b)
+    }
+
+    fn copy(&self, primary: bool) {
+        if let (Some((from, to)), Some(b)) = (self.selected(), &self.book) {
+            let tell = self.tell.clone();
+            b.pool.copy(from, to, primary, move |text| tell(Event::Copied { text, primary }));
+        }
+    }
+
+    // ---------------------------------------------------------------- search
+
+    fn look_for(&mut self, text: String) {
+        self.find_seq += 1;
+        let (seq, tell) = (self.find_seq, self.tell.clone());
+        let Some(b) = &mut self.book else { return };
+        let from = b.find.as_ref().map_or(b.view.current(), |f| f.from);
+        if let Some(f) = &b.find {
+            f.cancel.set();
+        }
+        let cancel = if text.trim().is_empty() {
+            Cancel::default()
+        } else {
+            b.pool.search(text.clone(), from, b.view.count, move |hits, done| tell(Event::Found { seq, hits, done }))
+        };
+        b.find = Some(Find { text, seq, cancel, from, hits: BTreeMap::new(), total: 0, done: 0, at: None });
+    }
+
+    fn open_find(&mut self) {
+        if let Some(b) = &self.book {
+            if b.find.is_none() {
+                self.look_for(String::new());
+            }
+            self.mode = Mode::Find;
+        }
+    }
+
+    fn close_find(&mut self) {
+        if let Some(f) = self.book.as_mut().and_then(|b| b.find.take()) {
+            f.cancel.set();
+        }
+        if self.mode == Mode::Find {
+            self.mode = Mode::Read;
+        }
+    }
+
+    /// Go to the next thing found, or the one before.
+    fn step(&mut self, on: bool) {
+        let Some(f) = self.book.as_mut().and_then(|b| b.find.as_mut()) else { return };
+        let Some((page, i)) = f.at else { return };
+        f.at = if on {
+            if i + 1 < f.hits[&page].len() {
+                Some((page, i + 1))
+            } else {
+                f.hits.range(page + 1..).next().or(f.hits.iter().next()).map(|(p, _)| (*p, 0))
+            }
+        } else if i > 0 {
+            Some((page, i - 1))
+        } else {
+            f.hits.range(..page).next_back().or(f.hits.iter().next_back()).map(|(p, h)| (*p, h.len() - 1))
+        };
+        self.show_hit();
+    }
+
+    fn show_hit(&mut self) {
+        self.motion = Motion::default();
+        if let Some(b) = &mut self.book {
+            let at = b.find.as_ref().and_then(|f| f.at.map(|(p, i)| (p, f.hits[&p][i][0])));
+            if let Some((page, r)) = at {
+                b.view.reveal(page, r);
+            }
+        }
+    }
+
+    /// The search box, and in it the buttons for previous, next and close.
+    fn find_areas(&self) -> Option<[Area; 4]> {
+        self.book.as_ref()?.find.as_ref()?;
+        let w = self.logical().0;
+        let cw = (w - self.side() - 24.0).clamp(200.0, 400.0);
+        let a = Area::new(w - cw - 14.0, if self.header_shown() { HEADER } else { 0.0 } + 8.0, cw, 44.0);
+        let at = |i: f32| Area::new(a.x + a.w - 6.0 - 32.0 * i, a.y + 6.0, 32.0, 32.0);
+        Some([a, at(3.0), at(2.0), at(1.0)])
+    }
+
     fn jump(&mut self, to: impl FnOnce(&mut View)) {
         self.halt();
         self.show_bar();
@@ -647,6 +809,7 @@ impl App {
         match self.drag {
             Drag::Pan { moved: true, .. } => return CursorIcon::Grabbing,
             Drag::Bar(_) => return CursorIcon::Default,
+            Drag::Select => return CursorIcon::Text,
             _ => {}
         }
         if let Some(d) = self.edge_at(x, y) {
@@ -658,7 +821,19 @@ impl App {
         if self.header_shown() && y < HEADER || x < self.side() || self.modal() {
             return CursorIcon::Default;
         }
-        if self.link_at(x, y).is_some() { CursorIcon::Pointer } else { CursorIcon::Default }
+        if let Some(a) = self.find_areas().filter(|a| a[0].has(x, y)) {
+            return if x < a[1].x { CursorIcon::Text } else { CursorIcon::Default };
+        }
+        if x > self.logical().0 - BAR_GRAB && self.thumb().is_some() {
+            return CursorIcon::Default;
+        }
+        if self.link_at(x, y).is_some() {
+            CursorIcon::Pointer
+        } else if self.on_text(x, y) {
+            CursorIcon::Text
+        } else {
+            CursorIcon::Default
+        }
     }
 
     fn modal(&self) -> bool {
@@ -694,6 +869,7 @@ impl App {
                     }
                 }
             }
+            Drag::Select => self.extend(),
             Drag::Bar(grab) => {
                 let grab = *grab;
                 if let Some(t) = self.thumb() {
@@ -708,11 +884,25 @@ impl App {
         }
     }
 
+    /// Take the selection to where the pointer is.
+    fn extend(&mut self) {
+        let Some((x, y)) = self.pointer else { return };
+        if let (Some((c, _, _)), Some(b)) = (self.caret(x, y), &mut self.book) {
+            if let Some(s) = &mut b.select {
+                s.1 = c;
+            }
+        }
+    }
+
     pub fn press(&mut self, down: bool, middle: bool) {
         self.dirty = true;
         let Some((x, y)) = self.pointer else { return };
         if !down {
-            if let Drag::Pan { moved: false, .. } = std::mem::replace(&mut self.drag, Drag::None) {
+            let drag = std::mem::replace(&mut self.drag, Drag::None);
+            if drag == Drag::Select {
+                self.copy(true);
+            }
+            if matches!(drag, Drag::Pan { moved: false, .. }) || drag == Drag::Select && self.selected().is_none() {
                 if let Some(t) = self.link_at(x, y).filter(|_| !middle).and_then(|l| l.target(&self.book.as_ref()?.doc)) {
                     self.follow(t);
                 }
@@ -725,17 +915,27 @@ impl App {
             return self.asks.push(Ask::Resize(d));
         }
         let button = self.button_at(x, y);
-        if matches!(self.mode, Mode::Page(_)) && button != Some(Button::PageField) {
+        if matches!(self.mode, Mode::Page(_) | Mode::Find) && button != Some(Button::PageField) {
             self.mode = Mode::Read;
         }
         if let Some(b) = button {
             return self.click(b);
         }
+        let now = Instant::now();
+        let again = self.last_press.filter(|p| now - p.0 < Duration::from_millis(400) && (p.1 - x).abs() + (p.2 - y).abs() < 8.0);
+        let times = again.map_or(1, |p| p.3 % 3 + 1);
+        self.last_press = Some((now, x, y, times));
         if self.header_shown() && y < HEADER {
-            let now = Instant::now();
-            let twice = self.last_press.is_some_and(|p| now - p.0 < Duration::from_millis(400) && (p.1 - x).abs() + (p.2 - y).abs() < 8.0);
-            self.last_press = (!twice).then_some((now, x, y));
-            return self.asks.push(if twice { Ask::Maximize } else { Ask::Move });
+            return self.asks.push(if times == 2 { Ask::Maximize } else { Ask::Move });
+        }
+        if let Some([all, before, next, close]) = self.find_areas() {
+            if close.has(x, y) {
+                return self.close_find();
+            } else if before.has(x, y) || next.has(x, y) {
+                return self.step(next.has(x, y));
+            } else if all.has(x, y) {
+                return self.open_find();
+            }
         }
         if matches!(self.mode, Mode::Message { .. }) && self.book.is_some() {
             self.mode = Mode::Read;
@@ -778,6 +978,28 @@ impl App {
                 return self.point(Some(((x * self.k) as f64, (y * self.k) as f64)));
             }
         }
+        // The text may not have been read yet: that takes about a millisecond,
+        // and pages that need much longer are dragged instead.
+        let wait = Instant::now();
+        while !middle && !self.text_ready(x, y) && wait.elapsed() < Duration::from_millis(40) {
+            std::thread::sleep(Duration::from_micros(500));
+        }
+        if let Some(((page, at), i, _)) = self.caret(x, y).filter(|c| !middle && c.2 < 3.0) {
+            let Some(b) = &mut self.book else { return };
+            let Some(t) = b.pool.text(page) else { return };
+            let r = match times {
+                2 => t.word(i),
+                3 => t.line(i),
+                _ => at..at,
+            };
+            let from = b.select.map(|s| s.0).filter(|_| self.shift);
+            b.select = Some((from.unwrap_or((page, r.start)), (page, r.end)));
+            self.drag = Drag::Select;
+            return;
+        }
+        if let Some(b) = self.book.as_mut().filter(|_| !middle) {
+            b.select = None;
+        }
         self.drag = Drag::Pan { x, y, from: (x, y), moved: false };
     }
 
@@ -789,6 +1011,13 @@ impl App {
             }
             Button::Open => self.choose(),
             Button::PageField => self.mode = Mode::Page(String::new()),
+            Button::Find => {
+                if self.book.as_ref().is_some_and(|b| b.find.is_some()) {
+                    self.close_find();
+                } else {
+                    self.open_find();
+                }
+            }
             Button::Fit => {
                 let wide = self.book.as_ref().is_some_and(|b| b.view.fit == Fit::Width);
                 self.fit(if wide { Fit::Page } else { Fit::Width });
@@ -823,6 +1052,22 @@ impl App {
                 _ if !typed.is_empty() => return,
                 _ => {}
             },
+            Mode::Find => {
+                let mut t = self.book.as_ref().and_then(|b| b.find.as_ref()).map_or(String::new(), |f| f.text.clone());
+                match named {
+                    Some(NamedKey::Escape) => return self.close_find(),
+                    Some(NamedKey::Enter) => return self.step(!self.shift),
+                    Some(NamedKey::Backspace) => {
+                        if self.ctrl {
+                            t.clear();
+                        }
+                        t.pop();
+                        return self.look_for(t);
+                    }
+                    _ if !typed.is_empty() && !typed.chars().any(|c| c.is_control()) => return self.look_for(t + typed),
+                    _ => {}
+                }
+            }
             Mode::Password { path, text: t, .. } => match named {
                 Some(NamedKey::Escape) => return self.mode = Mode::Read,
                 Some(NamedKey::Backspace) => return drop(t.pop()),
@@ -845,12 +1090,22 @@ impl App {
             match ch.as_str() {
                 "o" => return self.choose(),
                 "q" | "w" => return self.asks.push(Ask::Quit),
+                "f" => return self.open_find(),
+                "c" => return self.copy(false),
+                "a" if self.book.is_some() => {
+                    let b = self.book.as_mut().unwrap();
+                    b.select = Some(((0, 0), (b.view.count - 1, usize::MAX)));
+                    return;
+                }
                 "g" | "l" if self.book.is_some() => return self.mode = Mode::Page(String::new()),
                 _ => {}
             }
         }
         match named {
             Some(NamedKey::F11) => return self.asks.push(Ask::Fullscreen),
+            Some(NamedKey::Escape) if self.book.as_ref().is_some_and(|b| b.find.is_some()) => return self.close_find(),
+            Some(NamedKey::Escape) if self.selected().is_some() => return self.book.as_mut().unwrap().select = None,
+            Some(NamedKey::F3) => return self.step(!self.shift),
             Some(NamedKey::Escape) if self.fullscreen => return self.asks.push(Ask::Fullscreen),
             _ => {}
         }
@@ -891,6 +1146,7 @@ impl App {
                 "j" => self.glide(line),
                 "k" => self.glide(-line),
                 "f" => self.asks.push(Ask::Fullscreen),
+                "/" => self.open_find(),
                 c if !self.ctrl && c.len() == 1 && c.as_bytes()[0].is_ascii_digit() => self.mode = Mode::Page(c.to_string()),
                 _ => {}
             },
@@ -992,16 +1248,30 @@ impl App {
         let now = Instant::now();
         self.dirty = false;
         self.wake_at = None;
-        let moving = self.tick(now);
+        let mut moving = self.tick(now);
+        if let (Drag::Select, Some((_, y))) = (self.drag, self.pointer) {
+            // Past the edges, the page goes along.
+            let (top, bottom) = (self.header() + 12.0, self.logical().1 - 12.0);
+            let past = (y - bottom).max(0.0) + (y - top).min(0.0);
+            if past != 0.0 {
+                if let Some(b) = &mut self.book {
+                    b.view.scroll(0.0, (past.clamp(-80.0, 80.0) * 0.25 * self.k) as f64);
+                }
+                self.extend();
+                moving = true;
+            }
+        }
         self.want(now);
         let mut f = Frame { px, w: self.w, h: self.h };
         let a = self.area();
         f.fill([a[0], a[1], a[2], a[3]], pack(CANVAS));
         self.draw_pages(&mut f, now);
+        self.draw_marks(&mut f);
         self.draw_bar(&mut f, now);
         if self.side() > 0.0 {
             self.draw_side(&mut f);
         }
+        self.draw_find(&mut f);
         self.draw_panels(&mut f, now);
         if self.header_shown() {
             self.draw_header(&mut f);
@@ -1065,6 +1335,77 @@ impl App {
                 }
             }
         }
+    }
+
+    /// What is selected and what has been found.
+    fn draw_marks(&self, f: &mut Frame) {
+        let a = self.area();
+        let Some(b) = &self.book else { return };
+        let select = self.selected();
+        for p in b.view.visible() {
+            let k = b.view.scale as f32;
+            let mut mark = |r: &[f32; 4], c: Rgb, grow: f32| {
+                let (x0, y0) = ((r[0] * k - grow).floor() as i32 + p.x + a[0], (r[1] * k - grow).floor() as i32 + p.y + a[1]);
+                let (x1, y1) = ((r[2] * k + grow).ceil() as i32 + p.x + a[0], (r[3] * k + grow).ceil() as i32 + p.y + a[1]);
+                let (x0, y0) = (x0.max(a[0]), y0.max(a[1]));
+                f.mark([x0, y0, x1.min(a[0] + a[2]) - x0, y1.min(a[1] + a[3]) - y0], c);
+            };
+            if let Some(find) = &b.find {
+                for (i, h) in find.hits.get(&p.page).into_iter().flatten().enumerate() {
+                    let on = find.at == Some((p.page, i));
+                    for r in h {
+                        mark(r, if on { [0xff, 0xa8, 0x4d] } else { [0xff, 0xe8, 0x80] }, self.k);
+                    }
+                }
+            }
+            if let Some((from, to)) = select.filter(|s| (s.0 .0..=s.1 .0).contains(&p.page)) {
+                let Some(t) = b.pool.text(p.page) else { continue };
+                let from = if from.0 == p.page { from.1 } else { 0 };
+                let to = if to.0 == p.page { to.1.min(t.chars.len()) } else { t.chars.len() };
+                for r in t.boxes(from..to.max(from)) {
+                    mark(&r, [0xa9, 0xcd, 0xff], 0.0);
+                }
+            }
+        }
+    }
+
+    fn draw_find(&mut self, f: &mut Frame) {
+        let Some([all, before, next, close]) = self.find_areas() else { return };
+        let Some((b, find)) = self.book.as_ref().and_then(|b| Some((b, b.find.as_ref()?))) else { return };
+        let typing = self.mode == Mode::Find;
+        let searching = !find.text.trim().is_empty() && find.done < b.view.count;
+        let count = match find.at {
+            Some((p, i)) => format!("{} of {}{}", find.hits.range(..p).map(|h| h.1.len()).sum::<usize>() + i + 1, find.total, if searching { "+" } else { "" }),
+            None if find.text.trim().is_empty() => String::new(),
+            None if searching => format!("Searching… {}%", find.done * 100 / b.view.count),
+            None => "Not found".into(),
+        };
+        self.card(f, all, |p, a| {
+            let r = Area::new(a.x + 6.0, a.y + 6.0, before.x - a.x - 10.0, a.h - 12.0);
+            p.rect(r, 6.0, if typing { ACCENT } else { EDGE }, 1.0);
+            p.rect(Area::new(r.x + 1.5, r.y + 1.5, r.w - 3.0, r.h - 3.0), 4.5, CANVAS, 1.0);
+            let y = r.y + r.h / 2.0 + 4.8;
+            let cw = p.fonts.width(&count, 12.0);
+            p.text(&count, r.x + r.w - cw - 10.0, y, 12.0, if count == "Not found" { ALERT } else { DIM });
+            // The end of the text is what matters while typing.
+            let room = r.w - cw - 34.0;
+            let mut t = find.text.as_str();
+            while p.fonts.width(t, 13.5) > room {
+                let mut c = t.chars();
+                c.next();
+                t = c.as_str();
+            }
+            let end = if find.text.is_empty() { p.text("Find in document", r.x + 12.0, y, 13.5, DIM); r.x + 11.0 } else { p.text(t, r.x + 12.0, y, 13.5, TEXT) };
+            if typing {
+                p.rect(Area::new(end + 1.0, r.y + 7.0, 1.5, r.h - 14.0), 0.0, ACCENT, 1.0);
+            }
+            for (i, at) in [(Icon::Up, before), (Icon::Down, next), (Icon::Close, close)] {
+                if self.pointer.is_some_and(|(x, y)| at.has(x, y)) {
+                    p.rect(Area::new(at.x + 1.0, at.y + 1.0, at.w - 2.0, at.h - 2.0), 6.0, BAR, 1.0);
+                }
+                p.icon(i, at, if find.total > 0 || i == Icon::Close { TEXT } else { DIM });
+            }
+        });
     }
 
     fn draw_bar(&mut self, f: &mut Frame, now: Instant) {
@@ -1151,6 +1492,7 @@ impl App {
                     Button::Outline => Icon::Outline,
                     Button::Open => Icon::Folder,
                     Button::Fit => Icon::Fit,
+                    Button::Find => Icon::Find,
                     Button::ZoomOut => Icon::Minus,
                     Button::ZoomIn => Icon::Plus,
                     Button::Minimize => Icon::Minimize,
@@ -1185,6 +1527,7 @@ impl App {
         let text = match b {
             Button::Outline => "Contents  F9",
             Button::Open => "Open  Ctrl+O",
+            Button::Find => "Find  Ctrl+F",
             Button::PageField => "Go to page  Ctrl+G",
             Button::Fit if self.book.as_ref().is_some_and(|b| b.view.fit == Fit::Width) => "Fit page  Ctrl+2",
             Button::Fit => "Fit width  Ctrl+1",

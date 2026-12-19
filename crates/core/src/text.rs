@@ -164,6 +164,19 @@ impl PageText {
         self.chars.iter().enumerate().map(|(i, c)| (i, far(c))).min_by(|a, b| a.1.total_cmp(&b.1))
     }
 
+    /// Whether a point on a character is past its middle, in the direction
+    /// its line is written: to the right, to the left or along a column.
+    pub fn past_middle(&self, i: usize, x: f32, y: f32) -> bool {
+        let Some(c) = self.chars.get(i) else { return false };
+        let mid = |c: &TextChar| ((c.rect[0] + c.rect[2]) / 2.0, (c.rect[1] + c.rect[3]) / 2.0);
+        let r = self.line(i);
+        let (a, b) = (mid(&self.chars[i.max(r.start + 1) - 1]), mid(&self.chars[(i + 1).min(r.end - 1)]));
+        let (dx, dy) = if a == b { (1.0, 0.0) } else { (b.0 - a.0, b.1 - a.1) };
+        let m = mid(c);
+        // Letters of one line differ a little in height: that is no slope.
+        if dy.abs() > dx.abs() { (y - m.1) * dy > 0.0 } else { (x - m.0) * dx > 0.0 }
+    }
+
     /// The word around a character.
     pub fn word(&self, i: usize) -> Range<usize> {
         let part = |i: usize| self.text[self.chars[i].at as usize..].chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '\'' || c == '’');
@@ -301,5 +314,22 @@ mod tests {
         assert_eq!(t.slice(t.line(9)), "three");
         assert_eq!(t.boxes(4..9), [[4.0, 0.0, 7.0, 1.0], [8.0, 1.0, 10.0, 2.0]]);
         assert_eq!(t.nearest(5.5, 0.5), Some((5, 0.0)));
+    }
+
+    #[test]
+    fn carets_follow_the_direction_of_the_line() {
+        let at = |f: &dyn Fn(f32) -> [f32; 4]| {
+            let chars = (0..3).map(|i| TextChar { at: i, line: 0, rect: f(i as f32) }).collect();
+            PageText { text: "abc".into(), chars }
+        };
+        let right = at(&|i| [i, 0.0, i + 1.0, 1.0]);
+        let left = at(&|i| [9.0 - i, 0.0, 10.0 - i, 1.0]);
+        let down = at(&|i| [0.0, i, 1.0, i + 1.0]);
+        for i in 0..3 {
+            let f = i as f32;
+            assert!(right.past_middle(i, f + 0.9, 0.2) && !right.past_middle(i, f + 0.1, 0.9));
+            assert!(left.past_middle(i, 9.1 - f, 0.2) && !left.past_middle(i, 9.9 - f, 0.9));
+            assert!(down.past_middle(i, 0.1, f + 0.9) && !down.past_middle(i, 0.9, f + 0.1));
+        }
     }
 }
