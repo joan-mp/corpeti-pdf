@@ -18,6 +18,8 @@
 
 use crate::ps::{parse_block, Node, OpCode, V};
 mod code;
+#[cfg(target_arch = "x86_64")]
+mod jit;
 
 pub use code::sin_deg;
 use code::{Interp, Lin, Part, Range};
@@ -519,13 +521,27 @@ struct Kernel {
     /// Columns a block needs: inputs or outputs, whatever is more.
     width: usize,
     lanes: usize,
-    code: Interp,
+    code: Code,
+}
+
+enum Code {
+    Any(Interp),
+    #[cfg(target_arch = "x86_64")]
+    Native(jit::Jit),
 }
 
 #[derive(Default)]
 struct Scratch {
     st: Vec<f64>,
+    room: Room,
+}
+
+/// What kernels need while they run.
+#[derive(Default)]
+struct Room {
     regs: Vec<[f64; code::LANES]>,
+    #[cfg(target_arch = "x86_64")]
+    spill: Vec<f64>,
 }
 
 thread_local! {
@@ -533,12 +549,23 @@ thread_local! {
 }
 
 impl Kernel {
-    fn new(l: &Lin) -> Kernel {
-        Kernel { n_out: l.outs.len(), width: l.n_in.max(l.outs.len()).max(1), lanes: code::LANES, code: Interp::new(l) }
+    /// `row`: constants each round takes from a table.
+    fn new(l: &Lin, row: usize, native: bool) -> Kernel {
+        let (n_out, width) = (l.outs.len(), l.n_in.max(l.outs.len()).max(1));
+        #[cfg(target_arch = "x86_64")]
+        if let Some(j) = native.then(|| jit::Jit::new(l, row)).flatten() {
+            return Kernel { n_out, width, lanes: j.lanes(), code: Code::Native(j) };
+        }
+        let _ = (row, native);
+        Kernel { n_out, width, lanes: code::LANES, code: Code::Any(Interp::new(l)) }
     }
     /// `rounds` times over a block, in place.
-    fn run(&self, st: &mut [f64], rounds: usize, table: &[f64], regs: &mut Vec<[f64; code::LANES]>) {
-        self.code.run(st, rounds, table, regs);
+    fn run(&self, st: &mut [f64], rounds: usize, table: &[f64], room: &mut Room) {
+        match &self.code {
+            Code::Any(c) => c.run(st, rounds, table, &mut room.regs),
+            #[cfg(target_arch = "x86_64")]
+            Code::Native(c) => c.run(st, rounds, table, &mut room.spill),
+        }
     }
 }
 
@@ -573,6 +600,11 @@ const MAX_STEPS: usize = 8;
 impl Compiled {
     /// `domain` has the limits of each input.
     pub fn compile(src: &[u8], domain: &[(f64, f64)], n_out: usize) -> Option<Compiled> {
+        static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        Self::compile_for(src, domain, n_out, *NATIVE.get_or_init(|| std::env::var_os("CORPETI_NO_JIT").is_none()))
+    }
+
+    fn compile_for(src: &[u8], domain: &[(f64, f64)], n_out: usize, native: bool) -> Option<Compiled> {
         let n_in = domain.len();
         let mut pos = 0;
         let top = parse_block(src, &mut pos, 0)?;
@@ -629,8 +661,8 @@ impl Compiled {
             let mut parts = Vec::new();
             code::split(Lin::build(&g, from, known, to)?, &mut parts);
             let kernel = |p: &Part| match p {
-                Part::Once(l) => (Kernel::new(l), 1, Vec::new()),
-                Part::Table { body, table, count } => (Kernel::new(body), *count, table.clone()),
+                Part::Once(l) => (Kernel::new(l, 0, native), 1, Vec::new()),
+                Part::Table { body, table, count } => (Kernel::new(body, table.len() / count, native), *count, table.clone()),
             };
             Some(Seg::Straight(parts.iter().map(kernel).collect()))
         };
@@ -644,7 +676,7 @@ impl Compiled {
                 at = vec![Range::ANY; sa.len()];
                 let body = Lin::build(&g, sa, &at, sa1)?;
                 let (core, acc) = classify(&g, sa, sa1);
-                segs.push(Seg::Loop { body: Kernel::new(&body), count: ((b - a) / p) as u64, core, acc });
+                segs.push(Seg::Loop { body: Kernel::new(&body, 0, native), count: ((b - a) / p) as u64, core, acc });
                 prev = &snaps[b];
             }
             segs.push(straight(prev, &at, &outs)?);
@@ -693,29 +725,27 @@ impl Compiled {
 
 fn run_straight(kernels: &[(Kernel, usize, Vec<f64>)], cur: &mut Columns, s: &mut Scratch) {
     let pts = cur.pts;
-    let n_in = cur.v.len() / pts;
-    let n_out = kernels.last().map_or(n_in, |k| k.0.n_out);
-    let mut next = vec![0.0; n_out * pts];
-    let lanes = kernels[0].0.lanes;
-    let width = kernels.iter().map(|k| k.0.width).max().unwrap_or(1);
-    for from in (0..pts).step_by(lanes) {
-        let n = lanes.min(pts - from);
-        s.st.resize((width * lanes).max(s.st.len()), 0.0);
-        for (st, c) in s.st.chunks_exact_mut(lanes).zip(cur.v.chunks_exact(pts)) {
-            st[..n].copy_from_slice(&c[from..from + n]);
-            // The rest of the block repeats a point: whatever there was
-            // before could be slow to calculate with.
-            let x = st[0];
-            st[n..].fill(x);
+    for (k, rounds, table) in kernels {
+        let lanes = k.lanes;
+        let mut next = vec![0.0; k.n_out * pts];
+        s.st.resize((k.width * lanes).max(s.st.len()), 0.0);
+        let st = &mut s.st[..k.width * lanes];
+        for from in (0..pts).step_by(lanes) {
+            let n = lanes.min(pts - from);
+            for (st, c) in st.chunks_exact_mut(lanes).zip(cur.v.chunks_exact(pts)) {
+                st[..n].copy_from_slice(&c[from..from + n]);
+                // The rest of the block repeats a point: whatever there was
+                // before could be slow to calculate with.
+                let x = st[0];
+                st[n..].fill(x);
+            }
+            k.run(st, *rounds, table, &mut s.room);
+            for (st, c) in st.chunks_exact(lanes).zip(next.chunks_exact_mut(pts)) {
+                c[from..from + n].copy_from_slice(&st[..n]);
+            }
         }
-        for (k, rounds, table) in kernels {
-            k.run(&mut s.st[..k.width * lanes], *rounds, table, &mut s.regs);
-        }
-        for (st, c) in s.st.chunks_exact(lanes).zip(next.chunks_exact_mut(pts)) {
-            c[from..from + n].copy_from_slice(&st[..n]);
-        }
+        cur.v = next;
     }
-    cur.v = next;
 }
 
 /// Rounds between looks at the state. Cycles whose length divides it are
@@ -787,7 +817,7 @@ fn run_loop(body: &Kernel, count: u64, core: &[usize], acc: &[usize], cur: &mut 
     let words = w.div_ceil(64);
     let (mut a, mut b) = (vec![0u64; words], vec![0u64; words]);
     while active > 0 {
-        body.run(st, LOOK, &[], &mut s.regs);
+        body.run(st, LOOK, &[], &mut s.room);
         now += 1;
         alike(st, &last, core, w, &mut a);
         alike(st, &old, core, w, &mut b);
@@ -868,7 +898,7 @@ fn run_loop(body: &Kernel, count: u64, core: &[usize], acc: &[usize], cur: &mut 
         while n > 0 {
             let step = block[n - 1].rounds - at;
             if step > 0 {
-                body.run(st, step as usize, &[], &mut s.regs);
+                body.run(st, step as usize, &[], &mut s.room);
                 at += step;
             }
             while n > 0 && block[n - 1].rounds == at {
@@ -990,7 +1020,14 @@ mod tests {
     fn check(src: &str, n_in: usize, n_out: usize, inputs: &[Vec<f64>]) {
         let reach = |i: usize| inputs.iter().fold((f64::MAX, f64::MIN), |r, p| (r.0.min(p[i]), r.1.max(p[i])));
         let domain: Vec<_> = (0..n_in).map(reach).collect();
-        let c = Compiled::compile(src.as_bytes(), &domain, n_out).expect("compile");
+        for native in [false, true] {
+            check_for(src, &domain, n_out, inputs, native);
+        }
+    }
+
+    fn check_for(src: &str, domain: &[(f64, f64)], n_out: usize, inputs: &[Vec<f64>], native: bool) {
+        let n_in = domain.len();
+        let c = Compiled::compile_for(src.as_bytes(), domain, n_out, native).expect("compile");
         let p = PsProgram::compile(src.as_bytes(), n_in, n_out).unwrap();
         let flat: Vec<f64> = inputs.iter().flatten().copied().collect();
         let mut out = vec![0.0; inputs.len() * n_out];
@@ -998,7 +1035,7 @@ mod tests {
         for (k, inp) in inputs.iter().enumerate() {
             let mut o = vec![0.0; n_out];
             p.run(inp, &mut o);
-            assert_eq!(&out[k * n_out..k * n_out + n_out], &o[..], "input {inp:?}");
+            assert_eq!(&out[k * n_out..k * n_out + n_out], &o[..], "input {inp:?}, native {native}: {src:.300}");
         }
     }
 
@@ -1123,6 +1160,23 @@ mod tests {
             }
             s += "}";
             check(&s, 3, 3, &spread(70 + case % 3, 3, -90.0, 90.0));
+        }
+    }
+
+    /// More values at once than there are registers.
+    #[test]
+    fn many_values() {
+        for n in [5, 9, 14, 20, 29, 31, 45, 70] {
+            let mut s = String::from("{ ");
+            (0..n).for_each(|i| s += &format!("{} index {} add dup sin mul ", i % 3, i));
+            (0..n).for_each(|i| s += &format!("{} index mul 3 1 roll exch 2 copy lt {{ exch }} if {i} sub 3 1 roll add {n} div ", n / 2 - i / 2));
+            s += "}";
+            check(&s, 3, 3, &spread(100, 3, -5.0, 5.0));
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                let c = Compiled::compile_for(s.as_bytes(), &[(-5.0, 5.0); 3], 3, true).unwrap();
+                assert!(c.segs.iter().all(|s| matches!(s, Seg::Straight(k) if k.iter().all(|k| matches!(k.0.code, Code::Native(_))))));
+            }
         }
     }
 }
