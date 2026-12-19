@@ -141,6 +141,33 @@ impl UPath {
         self.close();
     }
 
+    /// The outline of a path made of one open segment stroked `w` wide.
+    /// None for anything else.
+    pub fn segment_quad(&self, w: f64, square: bool) -> Option<UPath> {
+        if !matches!(self.verbs[..], [Verb::Move, Verb::Line]) {
+            return None;
+        }
+        let (mut p, mut q) = (self.points[0], self.points[1]);
+        let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+        let len = dx.hypot(dy);
+        if !(len > 0.0) {
+            return None;
+        }
+        let k = w * 0.5 / len;
+        let (ux, uy) = (dx * k, dy * k);
+        if square {
+            p = (p.0 - ux, p.1 - uy);
+            q = (q.0 + ux, q.1 + uy);
+        }
+        let mut o = UPath::default();
+        o.move_to(p.0 - uy, p.1 + ux);
+        o.line_to(q.0 - uy, q.1 + ux);
+        o.line_to(q.0 + uy, q.1 - ux);
+        o.line_to(p.0 + uy, p.1 - ux);
+        o.close();
+        Some(o)
+    }
+
     /// Convert a tiny-skia path (e.g. a stroke outline) to an f64 path.
     pub fn from_skia(p: &tiny_skia::Path) -> UPath {
         use tiny_skia::PathSegment as S;

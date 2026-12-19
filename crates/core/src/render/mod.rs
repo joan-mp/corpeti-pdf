@@ -3,6 +3,8 @@
 pub mod canvas;
 mod interp;
 pub mod path;
+mod fill;
+mod surface;
 pub mod raster;
 
 use crate::document::Document;

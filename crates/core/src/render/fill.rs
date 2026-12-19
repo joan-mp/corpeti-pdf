@@ -1,0 +1,726 @@
+//! Path filling. Lines deposit signed area into a small band of rows; a
+//! bitmap of the touched cells lets everything between two edges come out as
+//! one run, so a shape costs its outline plus plain span fills.
+//!
+//! Summed area equals coverage as long as edges of unrelated subpaths do not
+//! share a pixel with opposite windings (or at all, for even-odd). When that
+//! can happen, the winding number is tracked at 16 samples per pixel instead.
+
+use super::canvas::IRect;
+use super::path::{Seg, UPath};
+use crate::geom::{Matrix, Rect};
+
+#[derive(Clone, Copy)]
+pub struct Line {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+/// Coverage of consecutive pixels of one row.
+pub enum Cov<'a> {
+    Run(usize, u8),
+    Cells(&'a [u8]),
+}
+
+struct Sub {
+    bounds: Rect,
+    /// Twice the signed area.
+    area: f64,
+}
+
+const GROUP: usize = 8;
+const BAND: usize = 64;
+const BAND16: usize = 16;
+
+/// Sample positions (1/16 pixel, plus a half step): every row and column once.
+const SY: [f32; 16] = {
+    let rev = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
+    let mut s = [0.0; 16];
+    let mut i = 0;
+    while i < 16 {
+        s[i] = (rev[i] as f32 + 0.5) / 16.0;
+        i += 1;
+    }
+    s
+};
+
+/// Reusable buffers, left zeroed between shapes.
+#[derive(Default)]
+pub struct Scratch {
+    active: Vec<Line>,
+    acc: Vec<f32>,
+    win: Vec<[i8; 16]>,
+    touched: Vec<u64>,
+    cells: Vec<u8>,
+}
+
+/// A flattened path, ready to rasterize any of its rows.
+pub struct Shape {
+    /// Its lines in the shared list, relative to the rectangle it covers.
+    lines: std::ops::Range<usize>,
+    w: usize,
+    /// Rows with anything in them.
+    rows: std::ops::Range<usize>,
+    even_odd: bool,
+    /// Whether summed area is coverage.
+    exact: bool,
+    /// Whether lines are in order of their upper end.
+    sorted: bool,
+}
+
+impl Shape {
+    /// Flatten `path` through `m` over `rect`. None if nothing is covered.
+    pub fn new(path: &UPath, m: &Matrix, rect: IRect, even_odd: bool, lines: &mut Vec<Line>) -> Option<Shape> {
+        if rect.w <= 0 || rect.h <= 0 {
+            return None;
+        }
+        let from = lines.len();
+        let subs = flatten(path, m, rect, lines);
+        let own = &mut lines[from..];
+        if own.is_empty() {
+            return None;
+        }
+        let (mut ymin, mut ymax) = (f32::MAX, 0f32);
+        for l in own.iter() {
+            ymin = ymin.min(l.y0.min(l.y1));
+            ymax = ymax.max(l.y0.max(l.y1));
+        }
+        let rows = ymin as usize..(ymax.ceil() as usize).min(rect.h as usize);
+        // Worth it when a band sees few of them.
+        let sorted = own.len() > 64 && rows.len() > BAND16;
+        if sorted {
+            own.sort_unstable_by(|a, b| a.y0.min(a.y1).total_cmp(&b.y0.min(b.y1)));
+        }
+        Some(Shape { lines: from..lines.len(), w: rect.w as usize, rows, even_odd, exact: area_is_coverage(&subs, even_odd), sorted })
+    }
+
+    /// Rough drawing time in nanoseconds.
+    pub fn cost(&self) -> usize {
+        self.lines.len() * 20 + self.rows.len() * (20 + self.w / 32)
+    }
+
+    /// Rasterize the given rows, calling `emit(x, y, n, coverage)` left to
+    /// right, top to bottom. Uncovered runs are not reported.
+    pub fn draw(&self, s: &mut Scratch, lines: &[Line], rows: std::ops::Range<usize>, emit: &mut impl FnMut(usize, usize, usize, Cov)) {
+        let (w, exact) = (self.w, self.exact);
+        let all = &lines[self.lines.clone()];
+        let (mut top, end) = (rows.start.max(self.rows.start), rows.end.min(self.rows.end));
+        if top >= end {
+            return;
+        }
+        let band = if exact { BAND } else { BAND16 };
+        let stride = (w + 2).next_multiple_of(GROUP);
+        let words = (stride / GROUP).div_ceil(64);
+        let height = band.min(end - top);
+        if exact && s.acc.len() < stride * height {
+            s.acc.resize(stride * height, 0.0);
+        }
+        if !exact && s.win.len() < stride * height {
+            s.win.resize(stride * height, [0; 16]);
+        }
+        if s.touched.len() < words * height {
+            s.touched.resize(words * height, 0);
+        }
+        let mut next = 0;
+        s.active.clear();
+        while top < end {
+            let n = band.min(end - top);
+            let (t, b) = (top as f32, (top + n) as f32);
+            let mut grid = Grid { stride, words, top, rows: n, acc: &mut s.acc, win: &mut s.win, touched: &mut s.touched };
+            if self.sorted {
+                s.active.retain(|l| l.y0.max(l.y1) > t);
+                while next < all.len() && all[next].y0.min(all[next].y1) < b {
+                    if all[next].y0.max(all[next].y1) > t {
+                        s.active.push(all[next]);
+                    }
+                    next += 1;
+                }
+            }
+            for l in if self.sorted { &s.active[..] } else { all } {
+                if exact {
+                    grid.area(l);
+                } else {
+                    grid.samples(l);
+                }
+            }
+            let cells = &mut s.cells;
+            for r in 0..n {
+                let mut put = |x: usize, c: Cov| {
+                    let n = match &c {
+                        Cov::Run(n, _) => *n,
+                        Cov::Cells(c) => c.len(),
+                    };
+                    emit(x, top + r, n, c)
+                };
+                match (exact, self.even_odd) {
+                    (true, false) => grid.row_area(r, w, cells, |s| s.abs().min(1.0), &mut put),
+                    // Triangle wave: distance to the nearest even number.
+                    (true, true) => grid.row_area(r, w, cells, |s| (s - 2.0 * (s * 0.5).round_ties_even()).abs(), &mut put),
+                    (false, eo) => grid.row_samples(r, w, cells, if eo { 1 } else { !0 }, &mut put),
+                }
+            }
+            top += n;
+        }
+    }
+}
+
+/// Transform, flatten and clip to the rectangle. What lies to the left
+/// is kept as vertical lines on the border, as it still winds.
+fn flatten(path: &UPath, m: &Matrix, rect: IRect, lines: &mut Vec<Line>) -> Vec<Sub> {
+    let mut subs = Vec::new();
+    let (w, h) = (rect.w as f64, rect.h as f64);
+    let m = m.then(&Matrix::translate(-rect.x as f64, -rect.y as f64));
+    let mut sub = Sub { bounds: Rect::EMPTY, area: 0.0 };
+    let mut start = (0.0, 0.0);
+    let mut cur = start;
+    let mut line = |sub: &mut Sub, p: (f64, f64), q: (f64, f64)| {
+        sub.area += p.0 * q.1 - q.0 * p.1;
+        sub.bounds.add_point(q.0, q.1);
+        clip_line(lines, p, q, w, h);
+    };
+    let mut finish = |sub: &mut Sub| {
+        let s = std::mem::replace(sub, Sub { bounds: Rect::EMPTY, area: 0.0 });
+        if s.area != 0.0 {
+            subs.push(s);
+        }
+    };
+    for s in path.segments() {
+        match s {
+            Seg::M(x, y) => {
+                line(&mut sub, cur, start);
+                finish(&mut sub);
+                cur = m.apply(x, y);
+                start = cur;
+            }
+            Seg::L(x, y) => {
+                let p = m.apply(x, y);
+                line(&mut sub, cur, p);
+                cur = p;
+            }
+            Seg::C(x1, y1, x2, y2, x3, y3) => {
+                let (p0, p1, p2, p3) = (cur, m.apply(x1, y1), m.apply(x2, y2), m.apply(x3, y3));
+                cur = p3;
+                let (lo, hi) = (p0.1.min(p1.1).min(p2.1).min(p3.1), p0.1.max(p1.1).max(p2.1).max(p3.1));
+                let left = p0.0.min(p1.0).min(p2.0).min(p3.0);
+                if hi <= 0.0 || lo >= h || left >= w {
+                    // Out of sight: only its ends matter.
+                    line(&mut sub, p0, p3);
+                    continue;
+                }
+                // Within a tenth of a pixel of the curve.
+                let d = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| (a.0 - 2.0 * b.0 + c.0).hypot(a.1 - 2.0 * b.1 + c.1);
+                let n = (d(p0, p1, p2).max(d(p1, p2, p3)) * 7.5).sqrt().ceil().clamp(1.0, 500.0) as usize;
+                // Power basis.
+                let c = |a: f64, b: f64, c: f64, d: f64| (d - 3.0 * c + 3.0 * b - a, 3.0 * (c - 2.0 * b + a), 3.0 * (b - a));
+                let (ax, bx, cx) = c(p0.0, p1.0, p2.0, p3.0);
+                let (ay, by, cy) = c(p0.1, p1.1, p2.1, p3.1);
+                let mut p = p0;
+                for i in 1..=n {
+                    let t = i as f64 / n as f64;
+                    let q = if i == n { p3 } else { (((ax * t + bx) * t + cx) * t + p0.0, ((ay * t + by) * t + cy) * t + p0.1) };
+                    line(&mut sub, p, q);
+                    p = q;
+                }
+            }
+            Seg::Z => {
+                line(&mut sub, cur, start);
+                cur = start;
+            }
+        }
+    }
+    line(&mut sub, cur, start);
+    finish(&mut sub);
+    subs
+}
+
+/// Whether summed area gives the coverage in every pixel.
+fn area_is_coverage(s: &[Sub], even_odd: bool) -> bool {
+    if s.len() <= 1 {
+        return true;
+    }
+    let within = |a: &Rect, b: &Rect| a.x0 >= b.x0 && a.x1 <= b.x1 && a.y0 >= b.y0 && a.y1 <= b.y1;
+    if even_odd {
+        // Each pair apart by a pixel, or one inside the other.
+        let apart = |a: &Rect, b: &Rect| a.x1 + 1.0 < b.x0 || b.x1 + 1.0 < a.x0 || a.y1 + 1.0 < b.y0 || b.y1 + 1.0 < a.y0;
+        return s.len() <= 16
+            && s.iter().enumerate().all(|(i, a)| s[..i].iter().all(|b| {
+                apart(&a.bounds, &b.bounds) || within(&a.bounds, &b.bounds) && a.bounds != b.bounds || within(&b.bounds, &a.bounds) && a.bounds != b.bounds
+            }));
+    }
+    let first = s[0].area > 0.0;
+    if s.iter().all(|s| (s.area > 0.0) == first) {
+        return true;
+    }
+    // Mixed windings: fine if the odd ones are holes in the others.
+    let total: f64 = s.iter().map(|s| s.area).sum();
+    let (solid, holes): (Vec<&Sub>, Vec<&Sub>) = s.iter().partition(|s| (s.area > 0.0) == (total > 0.0));
+    solid.len() * holes.len() <= 4096 && holes.iter().all(|h| solid.iter().any(|s| within(&h.bounds, &s.bounds)))
+}
+
+/// Keep the part of p-q inside 0..w x 0..h; parts to the left move onto
+/// x = 0, parts to the right are dropped.
+#[inline]
+fn clip_line(out: &mut Vec<Line>, p: (f64, f64), q: (f64, f64), w: f64, h: f64) {
+    if p.1 == q.1 || (p.1 <= 0.0 && q.1 <= 0.0) || (p.1 >= h && q.1 >= h) || (p.0 >= w && q.0 >= w) {
+        return;
+    }
+    let mut push = |a: (f64, f64), b: (f64, f64)| {
+        out.push(Line { x0: a.0 as f32, y0: a.1 as f32, x1: b.0 as f32, y1: b.1 as f32 });
+    };
+    if p.0 >= 0.0 && q.0 >= 0.0 && p.0 <= w && q.0 <= w && p.1 >= 0.0 && q.1 >= 0.0 && p.1 <= h && q.1 <= h {
+        return push(p, q);
+    }
+    let slope = (q.0 - p.0) / (q.1 - p.1);
+    if !slope.is_finite() {
+        return;
+    }
+    let at = |y: f64| p.0 + (y - p.1) * slope;
+    let clip_y = |v: (f64, f64)| if v.1 < 0.0 { (at(0.0), 0.0) } else if v.1 > h { (at(h), h) } else { v };
+    let (a, b) = (clip_y(p), clip_y(q));
+    // Cut where it crosses the sides.
+    let mut pts = [a, b, b, b];
+    let mut n = 1;
+    let mut cross = |x: f64| {
+        if (a.0 < x) != (b.0 < x) {
+            let y = (p.1 + (x - p.0) / slope).clamp(a.1.min(b.1), a.1.max(b.1));
+            pts[n] = (x, y);
+            n += 1;
+        }
+    };
+    if a.0 < b.0 {
+        cross(0.0);
+        cross(w);
+    } else {
+        cross(w);
+        cross(0.0);
+    }
+    pts[n] = b;
+    for k in 0..n {
+        let (a, b) = (pts[k], pts[k + 1]);
+        let mid = (a.0 + b.0) * 0.5;
+        if mid > w || a.1 == b.1 {
+            continue;
+        }
+        push((a.0.clamp(0.0, w), a.1), (b.0.clamp(0.0, w), b.1));
+    }
+}
+
+struct Grid<'a> {
+    stride: usize,
+    words: usize,
+    top: usize,
+    rows: usize,
+    acc: &'a mut [f32],
+    win: &'a mut [[i8; 16]],
+    touched: &'a mut [u64],
+}
+
+impl Grid<'_> {
+    /// Mark cells a..=b of a row.
+    #[inline(always)]
+    fn mark(&mut self, row: usize, a: usize, b: usize) {
+        let (ga, gb) = (a / GROUP, b / GROUP);
+        let t = &mut self.touched[row * self.words..(row + 1) * self.words];
+        for g in ga..=gb {
+            t[g / 64] |= 1 << (g % 64);
+        }
+    }
+
+    /// Deposit a line's signed area.
+    #[inline]
+    fn area(&mut self, l: &Line) {
+        let (dir, x0, y0, x1, y1) = if l.y0 < l.y1 { (1.0, l.x0, l.y0, l.x1, l.y1) } else { (-1.0, l.x1, l.y1, l.x0, l.y0) };
+        let (t, b) = (self.top as f32, (self.top + self.rows) as f32);
+        if y1 <= t || y0 >= b || y0 == y1 {
+            return;
+        }
+        let (ya, yb) = (y0.max(t), y1.min(b));
+        let ra = ya as usize;
+        let rb = (yb.ceil() as usize).min(self.top + self.rows);
+        if x0 == x1 {
+            let c = x0 as usize;
+            let f = x0 - c as f32;
+            for r in ra..rb {
+                let d = dir * (yb.min((r + 1) as f32) - ya.max(r as f32));
+                let i = (r - self.top) * self.stride + c;
+                self.acc[i] += d * (1.0 - f);
+                self.acc[i + 1] += d * f;
+                self.mark(r - self.top, c, c + 1);
+            }
+            return;
+        }
+        let s = (x1 - x0) / (y1 - y0);
+        let (lo, hi) = if x0 < x1 { (x0, x1) } else { (x1, x0) };
+        let mut x = (x0 + (ya - y0) * s).clamp(lo, hi);
+        for r in ra..rb {
+            let bot = yb.min((r + 1) as f32);
+            let d = bot - ya.max(r as f32);
+            let xn = if bot == y1 { x1 } else { (x0 + (bot - y0) * s).clamp(lo, hi) };
+            let row = r - self.top;
+            let (l, r) = if x < xn { (x, xn) } else { (xn, x) };
+            let d = d * dir;
+            let (li, ri) = (l as usize, r as usize);
+            let acc = &mut self.acc[row * self.stride..(row + 1) * self.stride];
+            if li == ri {
+                let f = (l + r) * 0.5 - li as f32;
+                acc[li] += d * (1.0 - f);
+                acc[li + 1] += d * f;
+            } else {
+                // Height gained per column crossed.
+                let k = d / (r - l);
+                let first = (li + 1) as f32 - l;
+                let mut prev = 0.5 * k * first * first;
+                acc[li] += prev;
+                let mut run = k * first;
+                for c in li + 1..ri {
+                    let cum = run + 0.5 * k;
+                    acc[c] += cum - prev;
+                    prev = cum;
+                    run += k;
+                }
+                let last = r - ri as f32;
+                let cum = run + (d - run) * (1.0 - 0.5 * last);
+                acc[ri] += cum - prev;
+                acc[ri + 1] += d - cum;
+            }
+            self.mark(row, li, ri + 1);
+            x = xn;
+        }
+    }
+
+    /// Note which samples a line passes on their left.
+    #[inline]
+    fn samples(&mut self, l: &Line) {
+        let (dir, x0, y0, x1, y1) = if l.y0 < l.y1 { (1i8, l.x0, l.y0, l.x1, l.y1) } else { (-1, l.x1, l.y1, l.x0, l.y0) };
+        let (t, b) = (self.top as f32, (self.top + self.rows) as f32);
+        if y1 <= t || y0 >= b || y0 == y1 {
+            return;
+        }
+        let s = (x1 - x0) / (y1 - y0);
+        let (lo, hi) = (x0.min(x1), x0.max(x1));
+        let ra = y0.max(t) as usize;
+        let rb = (y1.min(b).ceil() as usize).min(self.top + self.rows);
+        for r in ra..rb {
+            let row = r - self.top;
+            let (mut a, mut z) = (usize::MAX, 0);
+            for k in 0..16 {
+                let y = r as f32 + SY[k];
+                if y < y0 || y >= y1 {
+                    continue;
+                }
+                let x = (x0 + (y - y0) * s).max(lo).min(hi);
+                // First pixel whose sample k is at or right of x.
+                let c = (x - (k as f32 + 0.5) / 16.0).ceil().max(0.0) as usize;
+                let w = &mut self.win[row * self.stride + c][k];
+                *w = w.wrapping_add(dir);
+                a = a.min(c);
+                z = z.max(c);
+            }
+            if a <= z {
+                self.mark(row, a, z);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn row(&mut self, r: usize, w: usize, cells: &mut Vec<u8>, mut step: impl FnMut(&mut Self, usize, &mut Vec<u8>) -> u8, put: &mut impl FnMut(usize, Cov)) {
+        // `level` is the coverage to the right of everything seen so far.
+        let mut level = 0u8;
+        let mut x = 0;
+        cells.clear();
+        for word in 0..self.words {
+            let mut bits = std::mem::take(&mut self.touched[r * self.words + word]);
+            while bits != 0 {
+                let g = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let gx = g * GROUP;
+                let at = x + cells.len();
+                if gx > at {
+                    if !cells.is_empty() {
+                        put(x, Cov::Cells(cells));
+                        cells.clear();
+                    }
+                    if level != 0 {
+                        put(at, Cov::Run(gx - at, level));
+                    }
+                    x = gx;
+                }
+                level = step(self, r * self.stride + gx, cells);
+            }
+        }
+        let n = cells.len().min(w.saturating_sub(x));
+        if n > 0 {
+            put(x, Cov::Cells(&cells[..n]));
+        }
+        let at = x + cells.len();
+        if level != 0 && at < w {
+            put(at, Cov::Run(w - at, level));
+        }
+    }
+
+    fn row_area(&mut self, r: usize, w: usize, cells: &mut Vec<u8>, cov: impl Fn(f32) -> f32, put: &mut impl FnMut(usize, Cov)) {
+        let mut sum = 0f32;
+        self.row(
+            r,
+            w,
+            cells,
+            |g, i, cells| {
+                let a: &mut [f32; GROUP] = (&mut g.acc[i..i + GROUP]).try_into().unwrap();
+                // Prefix sum in three steps of eight lanes.
+                let b = [a[0], a[0] + a[1], a[1] + a[2], a[2] + a[3], a[3] + a[4], a[4] + a[5], a[5] + a[6], a[6] + a[7]];
+                let c = [b[0], b[1], b[2] + b[0], b[3] + b[1], b[4] + b[2], b[5] + b[3], b[6] + b[4], b[7] + b[5]];
+                let d = [c[0], c[1], c[2], c[3], c[4] + c[0], c[5] + c[1], c[6] + c[2], c[7] + c[3]];
+                *a = [0.0; GROUP];
+                let mut out = [0u8; GROUP];
+                for k in 0..GROUP {
+                    // Within 0..=255: plain conversions vectorize better.
+                    out[k] = unsafe { (cov(sum + d[k]) * 255.0 + 0.5).to_int_unchecked::<i32>() } as u8;
+                }
+                sum += d[GROUP - 1];
+                cells.extend_from_slice(&out);
+                out[GROUP - 1]
+            },
+            put,
+        );
+    }
+
+    fn row_samples(&mut self, r: usize, w: usize, cells: &mut Vec<u8>, rule: i8, put: &mut impl FnMut(usize, Cov)) {
+        let mut sum = [0i8; 16];
+        self.row(
+            r,
+            w,
+            cells,
+            |g, i, cells| {
+                let mut c = 0;
+                for a in &mut g.win[i..i + GROUP] {
+                    let mut n = 0u8;
+                    for k in 0..16 {
+                        sum[k] = sum[k].wrapping_add(a[k]);
+                        n += (sum[k] & rule != 0) as u8;
+                    }
+                    *a = [0; 16];
+                    c = ((n as u32 * 255 + 8) / 16) as u8;
+                    cells.push(c);
+                }
+                c
+            },
+            put,
+        );
+    }
+}
+
+/// Source-over of one premultiplied color over a row of pixels.
+#[derive(Clone, Copy)]
+pub struct SolidBlend {
+    c: [u8; 4],
+}
+
+/// Rounded x / 255 for x <= 255 * 255.
+#[inline(always)]
+pub fn div255(x: u16) -> u16 {
+    let x = x + 128;
+    (x + (x >> 8)) >> 8
+}
+
+impl SolidBlend {
+    pub fn new(rgb: [f32; 3], alpha: f32) -> SolidBlend {
+        let a = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let c = rgb.map(|v| (v.clamp(0.0, 1.0) * a as f32 + 0.5) as u8);
+        SolidBlend { c: [c[0], c[1], c[2], a as u8] }
+    }
+
+    /// `dst` is RGBA; `mask` gives one more factor per pixel.
+    #[inline]
+    pub fn blend(&self, dst: &mut [u8], cov: Cov, mask: Option<&[u8]>) {
+        match (cov, mask) {
+            (Cov::Run(_, k), None) => self.run(dst, k),
+            (Cov::Run(n, 255), Some(m)) => self.cells(dst, &m[..n]),
+            (Cov::Cells(c), None) => self.cells(dst, c),
+            (cov, Some(m)) => {
+                for (i, (d, m)) in dst.chunks_mut(256).zip(m.chunks(64)).enumerate() {
+                    let mut k = [0u8; 64];
+                    match cov {
+                        Cov::Run(_, c) => k.iter_mut().zip(m).for_each(|(k, &m)| *k = div255(c as u16 * m as u16) as u8),
+                        Cov::Cells(c) => k.iter_mut().zip(m.iter().zip(&c[i * 64..])).for_each(|(k, (&m, &c))| *k = div255(c as u16 * m as u16) as u8),
+                    }
+                    self.cells(d, &k[..d.len() / 4]);
+                }
+            }
+        }
+    }
+
+    fn run(&self, dst: &mut [u8], k: u8) {
+        let s = self.c.map(|c| div255(c as u16 * k as u16) as u8);
+        if s[3] == 255 {
+            for d in dst.as_chunks_mut::<4>().0 {
+                *d = s;
+            }
+            return;
+        }
+        let inv = 255 - s[3] as u16;
+        for d in dst.as_chunks_mut::<4>().0 {
+            for i in 0..4 {
+                d[i] = s[i] + div255(d[i] as u16 * inv) as u8;
+            }
+        }
+    }
+
+    fn cells(&self, dst: &mut [u8], cov: &[u8]) {
+        let (d8, d) = dst.as_chunks_mut::<32>();
+        let (k8, k) = cov.as_chunks::<8>();
+        for (d, k) in d8.iter_mut().zip(k8) {
+            match u64::from_ne_bytes(*k) {
+                0 => {}
+                u64::MAX if self.c[3] == 255 => d.as_chunks_mut::<4>().0.fill(self.c),
+                _ => self.mix(d, k),
+            }
+        }
+        if !k.is_empty() {
+            let (mut t, mut c) = ([0u8; 32], [0u8; 8]);
+            t[..d.len()].copy_from_slice(d);
+            c[..k.len()].copy_from_slice(k);
+            self.mix(&mut t, &c);
+            d.copy_from_slice(&t[..d.len()]);
+        }
+    }
+
+    /// Eight pixels at once.
+    #[inline(always)]
+    fn mix(&self, d: &mut [u8; 32], k: &[u8; 8]) {
+        let mut s = [0u16; 32];
+        let mut inv = [0u16; 32];
+        for i in 0..32 {
+            let k = k[i / 4] as u16;
+            s[i] = div255(self.c[i % 4] as u16 * k);
+            inv[i] = 255 - div255(self.c[3] as u16 * k);
+        }
+        for i in 0..32 {
+            d[i] = (s[i] + div255(d[i] as u16 * inv[i])) as u8;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raster(p: &UPath, m: &Matrix, r: IRect, eo: bool) -> Vec<u8> {
+        let mut out = vec![0u8; (r.w * r.h) as usize];
+        let mut lines = Vec::new();
+        let Some(shape) = Shape::new(p, m, r, eo, &mut lines) else { return out };
+        shape.draw(&mut Scratch::default(), &lines, 0..r.h as usize, &mut |x, y, _, c| {
+            let o = y * r.w as usize + x;
+            match c {
+                Cov::Run(n, k) => out[o..o + n].fill(k),
+                Cov::Cells(c) => out[o..o + c.len()].copy_from_slice(c),
+            }
+        });
+        out
+    }
+
+    /// Reference: winding numbers on a 16x16 grid per pixel.
+    fn truth(p: &UPath, r: IRect, eo: bool) -> Vec<u8> {
+        let mut lines = Vec::new();
+        let (mut s, mut c) = ((0.0, 0.0), (0.0, 0.0));
+        for g in p.segments() {
+            match g {
+                Seg::M(x, y) => {
+                    lines.push((c, s));
+                    s = (x, y);
+                    c = s;
+                }
+                Seg::L(x, y) => {
+                    lines.push((c, (x, y)));
+                    c = (x, y);
+                }
+                Seg::Z => {
+                    lines.push((c, s));
+                    c = s;
+                }
+                _ => unreachable!(),
+            }
+        }
+        lines.push((c, s));
+        let mut out = Vec::new();
+        for y in 0..r.h {
+            for x in 0..r.w {
+                let mut n = 0;
+                for j in 0..16 {
+                    for i in 0..16 {
+                        let (px, py) = ((r.x + x) as f64 + (i as f64 + 0.5) / 16.0, (r.y + y) as f64 + (j as f64 + 0.5) / 16.0);
+                        let w: i32 = lines
+                            .iter()
+                            .filter(|(a, b)| (a.1 <= py) != (b.1 <= py) && a.0 + (py - a.1) * (b.0 - a.0) / (b.1 - a.1) < px)
+                            .map(|(a, b)| if a.1 < b.1 { 1 } else { -1 })
+                            .sum();
+                        n += if eo { w & 1 } else { (w != 0) as i32 };
+                    }
+                }
+                out.push((n as f64 * 255.0 / 256.0 + 0.5) as u8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn matches_dense_sampling() {
+        let mut seed = 3u64;
+        let mut rnd = |a: f64, b: f64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            a + (b - a) * (seed >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let r = IRect { x: 5, y: -3, w: 41, h: 90 };
+        for case in 0..60 {
+            let mut p = UPath::default();
+            let eo = case % 2 == 1;
+            // Triangles of either winding, inside, crossing and outside.
+            for _ in 0..1 + case % 5 {
+                p.move_to(rnd(-40.0, 90.0), rnd(-40.0, 120.0));
+                p.line_to(rnd(-40.0, 90.0), rnd(-40.0, 120.0));
+                p.line_to(rnd(-40.0, 90.0), rnd(-40.0, 120.0));
+                p.close();
+            }
+            let (a, b) = (raster(&p, &Matrix::IDENTITY, r, eo), truth(&p, r, eo));
+            let worst = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            let mean = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / a.len() as f64;
+            let simple = p.len() == 4;
+            assert!(mean < 1.5 && (!simple || worst < 24), "case {case}: worst {worst} mean {mean}");
+        }
+    }
+
+    #[test]
+    fn opposite_neighbours_leave_no_seam() {
+        let mut p = UPath::default();
+        p.rect(0.0, 0.0, 10.5, 20.0);
+        p.move_to(10.5, 0.0);
+        p.line_to(10.5, 20.0);
+        p.line_to(20.0, 20.0);
+        p.line_to(20.0, 0.0);
+        p.close();
+        let r = IRect { x: 0, y: 0, w: 20, h: 20 };
+        assert!(raster(&p, &Matrix::IDENTITY, r, false).iter().all(|&c| c == 255));
+    }
+
+    #[test]
+    fn far_coordinates_and_reuse() {
+        let mut p = UPath::default();
+        p.move_to(-1e9, -1e9);
+        p.line_to(1e9, -1e9);
+        p.line_to(1e9, 1e9);
+        p.close();
+        let r = IRect { x: 0, y: 0, w: 100, h: 100 };
+        let mut scratch = Scratch::default();
+        let mut lines = Vec::new();
+        for _ in 0..2 {
+            let mut sum = 0.0;
+            let shape = Shape::new(&p, &Matrix::IDENTITY, r, false, &mut lines).unwrap();
+            shape.draw(&mut scratch, &lines, 0..100, &mut |_, _, _, c| match c {
+                Cov::Run(n, k) => sum += n as f64 * k as f64 / 255.0,
+                Cov::Cells(c) => sum += c.iter().map(|&k| k as f64 / 255.0).sum::<f64>(),
+            });
+            assert!((sum - 5000.0).abs() < 1.0, "{sum}");
+        }
+    }
+}

@@ -635,24 +635,6 @@ impl<'a> Interp<'a> {
         if !bounds.intersects(&cr) && !(bounds.width() == 0.0 || bounds.height() == 0.0) {
             return;
         }
-        // Tiny solid fills: exact-area coverage in a small buffer, blended
-        // directly (avoids the general rasterizer's per-call setup).
-        if self.gs.fill.pattern.is_none()
-            && self.gs.blend == BlendMode::SourceOver
-            && self.gs.smask.is_none()
-            && bounds.width() <= 24.0
-            && bounds.height() <= 24.0
-            && path.len() <= 64
-            && super::raster::is_single_convex(path)
-        {
-            let area = IRect::from_rect(&bounds).intersect(&clip);
-            if area.is_empty() {
-                return;
-            }
-            let (cov, _) = super::raster::coverage(path, &self.gs.ctm, area, rule == FillRule::EvenOdd, Some(super::raster::Mode::Area));
-            self.canvas.blend_solid_coverage(area, &cov, self.gs.fill.rgb, self.gs.fill_alpha);
-            return;
-        }
         // Very large paths: area-accumulation rasterizer (parallel, no edge
         // sorting, density mode for sub-pixel overlapping geometry).
         if path.len() > 20_000 && self.gs.fill.pattern.is_none() {
@@ -666,6 +648,11 @@ impl<'a> Interp<'a> {
             let paint = self.solid_paint(self.gs.fill.rgb, self.gs.fill_alpha);
             let sm = self.gs.smask.clone();
             self.canvas.fill_coverage(area, &cov, &paint, sm.as_ref());
+            return;
+        }
+        if self.gs.fill.pattern.is_none() && self.gs.blend == BlendMode::SourceOver {
+            let sm = self.gs.smask.clone();
+            self.canvas.fill_solid(path, &self.gs.ctm, IRect::from_rect(&bounds), rule == FillRule::EvenOdd, self.gs.fill.rgb, self.gs.fill_alpha, sm.as_ref());
             return;
         }
         let Some(dp) = path.to_device(&self.gs.ctm, &self.device_rect) else { return };
@@ -712,6 +699,20 @@ impl<'a> Interp<'a> {
                 dash = tiny_skia::StrokeDash::new(dv, (self.gs.dash_phase * scale) as f32);
             }
         }
+        if alpha <= 0.0 {
+            return;
+        }
+        // Single segments: the stroke is a parallelogram, exact at any width.
+        if dash.is_none() && dev_w > 0.0 && self.gs.blend == BlendMode::SourceOver && self.gs.cap != tiny_skia::LineCap::Round {
+            if let Some(quads) = path.segment_quad(lw, self.gs.cap == tiny_skia::LineCap::Square) {
+                let sm = self.gs.smask.clone();
+                let mut b = quads.device_bounds(&ctm);
+                // Keep zero-height bounds alive.
+                b.add_point(b.x0 + 1e-6, b.y0 + 1e-6);
+                self.canvas.fill_solid(&quads, &ctm, IRect::from_rect(&b), false, self.gs.stroke.rgb, alpha, sm.as_ref());
+                return;
+            }
+        }
         // Thin strokes: draw at least ~1px but keep the ink (alpha) proportional.
         if dev_w < 1.0 {
             if dev_w > 0.0 {
@@ -751,6 +752,20 @@ impl<'a> Interp<'a> {
             let Some(dp) = path.to_device(&ctm, &self.device_rect) else { return };
             let mut st = tiny_skia::Stroke { width: dev_w as f32, miter_limit: self.gs.miter as f32, line_cap: self.gs.cap, line_join: self.gs.join, dash: None };
             st.dash = dash;
+            if self.gs.blend == BlendMode::SourceOver && dev_w > 1.0 {
+                let dashed = st.dash.as_ref().map(|d| dp.dash(d, 1.0));
+                let line = match &dashed {
+                    Some(Some(p)) => p,
+                    Some(None) => return,
+                    None => &dp,
+                };
+                st.dash = None;
+                let Some(outline) = line.stroke(&st, 1.0) else { return };
+                let u = UPath::from_skia(&outline);
+                let b = u.device_bounds(&Matrix::IDENTITY);
+                self.canvas.fill_solid(&u, &Matrix::IDENTITY, IRect::from_rect(&b), false, self.gs.stroke.rgb, alpha, sm.as_ref());
+                return;
+            }
             self.canvas.stroke_path(&dp, &paint, &st, sm.as_ref(), Transform::identity());
         } else {
             // Stroke in user space (small numbers), then fill the outline
@@ -766,7 +781,12 @@ impl<'a> Interp<'a> {
                 st.dash = tiny_skia::StrokeDash::new(pat, self.gs.dash_phase as f32);
             }
             let Some(outline) = up.stroke(&st, (scale as f32).clamp(1e-3, 1e4)) else { return };
-            let u = super::path::UPath::from_skia(&outline);
+            let u = UPath::from_skia(&outline);
+            if self.gs.blend == BlendMode::SourceOver {
+                let b = u.device_bounds(&ctm);
+                self.canvas.fill_solid(&u, &ctm, IRect::from_rect(&b), false, self.gs.stroke.rgb, alpha, sm.as_ref());
+                return;
+            }
             let Some(dp) = u.to_device(&ctm, &self.device_rect) else { return };
             self.canvas.fill_path(&dp, FillRule::Winding, &paint, sm.as_ref(), Transform::identity());
         }
@@ -860,7 +880,7 @@ impl<'a> Interp<'a> {
         };
         if mask.w > 0 {
             let r = IRect { x: fx as i32 + mask.dx, y: fy as i32 + mask.dy, w: mask.w, h: mask.h };
-            self.canvas.blend_solid_coverage(r, &mask.cov, self.gs.fill.rgb, self.gs.fill_alpha);
+            self.canvas.draw_glyph(mask, r, self.gs.fill.rgb, self.gs.fill_alpha, None);
         }
         true
     }
