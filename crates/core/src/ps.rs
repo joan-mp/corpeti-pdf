@@ -326,8 +326,8 @@ impl PsProgram {
                             push!(V::R(a.max(0.0).sqrt()))
                         }
                         Sin | Cos => {
-                            let a = pop!().f().to_radians();
-                            push!(V::R(if op == Sin { a.sin() } else { a.cos() }))
+                            let turn = if op == Sin { 0.0 } else { 1.0 };
+                            push!(V::R(crate::psc::sin_deg(pop!().f(), turn)))
                         }
                         Atan => {
                             let den = pop!().f();

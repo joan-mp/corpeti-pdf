@@ -135,7 +135,7 @@ impl Function {
                 }
                 let prog = PsProgram::compile(&code, domain.len(), range.len())?;
                 let t = std::time::Instant::now();
-                let fast = crate::psc::Compiled::compile(&code, domain.len(), range.len()).map(Arc::new);
+                let fast = crate::psc::Compiled::compile(&code, &domain, range.len()).map(Arc::new);
                 crate::trace("postscript compile", t);
                 Some(Function::PostScript { domain, range, prog: Arc::new(prog), fast })
             }
@@ -169,7 +169,8 @@ impl Function {
             for p in 0..pts {
                 for i in 0..ni {
                     let v = &mut clamped[p * ni + i];
-                    *v = v.clamp(domain[i].0, domain[i].1);
+                    // Not a number: the lower limit.
+                    *v = if *v >= domain[i].0 { v.min(domain[i].1) } else { domain[i].0 };
                 }
             }
             c.eval_many(&clamped, out, pts);

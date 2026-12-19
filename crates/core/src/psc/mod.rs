@@ -17,6 +17,11 @@
 //! fall back to the bytecode interpreter.
 
 use crate::ps::{parse_block, Node, OpCode, V};
+mod code;
+
+pub use code::sin_deg;
+use code::{Interp, Lin, Part, Range};
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -67,7 +72,7 @@ impl Op {
             _ => 2,
         }
     }
-    fn commutative(self) -> bool {
+    pub(super) fn commutative(self) -> bool {
         use Op::*;
         matches!(self, Add | Mul | Eq | Ne | BAnd | BOr | BXor | IAnd | IOr | IXor)
     }
@@ -81,8 +86,8 @@ fn ap(op: Op, a: f64, b: f64, c: f64) -> f64 {
         Neg => -a,
         Abs => a.abs(),
         Sqrt => a.max(0.0).sqrt(),
-        Sin => a.to_radians().sin(),
-        Cos => a.to_radians().cos(),
+        Sin => code::sin_deg(a, 0.0),
+        Cos => code::sin_deg(a, 1.0),
         Ln => {
             if a > 0.0 {
                 a.ln()
@@ -506,173 +511,47 @@ fn shape(g: &G, root: u32, leaf: &HashMap<u32, u32>, memo: &mut HashMap<u32, u64
 }
 
 // ---------------------------------------------------------------------------
-// Register code
+// Running it
 
-const L: usize = 16;
-
-#[derive(Clone, Copy, Debug)]
-struct Ins {
-    op: Op,
-    a: u32,
-    b: u32,
-    c: u32,
+/// Code that can run, for a block of points at a time.
+struct Kernel {
+    n_out: usize,
+    /// Columns a block needs: inputs or outputs, whatever is more.
+    width: usize,
+    lanes: usize,
+    code: Interp,
 }
 
-#[derive(Debug)]
-struct Code {
-    n_in: usize,
-    consts: Vec<f64>,
-    ins: Vec<Ins>,
-    outs: Vec<u32>,
+#[derive(Default)]
+struct Scratch {
+    st: Vec<f64>,
+    regs: Vec<[f64; code::LANES]>,
 }
 
-impl Code {
-    /// Build code computing `roots` from the values in `leaves`.
-    fn build(g: &G, leaves: &[u32], roots: &[u32]) -> Option<Code> {
-        let mut reg: HashMap<u32, u32> = HashMap::new();
-        for (i, &l) in leaves.iter().enumerate() {
-            reg.entry(l).or_insert(i as u32);
-        }
-        let n_in = leaves.len();
-        // Collect constants and ops in post-order.
-        let mut consts: Vec<f64> = Vec::new();
-        let mut const_ids: Vec<u32> = Vec::new();
-        let mut order: Vec<u32> = Vec::new();
-        let mut seen: HashMap<u32, ()> = HashMap::new();
-        for &r in roots {
-            let mut stack: Vec<(u32, bool)> = vec![(r, false)];
-            while let Some((id, done)) = stack.pop() {
-                if reg.contains_key(&id) || (!done && seen.contains_key(&id)) {
-                    continue;
-                }
-                match g.e[id as usize] {
-                    E::In(_) => return None,
-                    E::K(b, _) => {
-                        seen.insert(id, ());
-                        consts.push(f64::from_bits(b));
-                        const_ids.push(id);
-                    }
-                    E::Op(op, a, b, c) => {
-                        if done {
-                            order.push(id);
-                        } else {
-                            seen.insert(id, ());
-                            stack.push((id, true));
-                            let kids = [a, b, c];
-                            for &k in kids[..op.arity()].iter().rev() {
-                                stack.push((k, false));
-                            }
-                        }
-                    }
-                }
-                if order.len() > MAX_NODES {
-                    return None;
-                }
-            }
-        }
-        for (i, &id) in const_ids.iter().enumerate() {
-            reg.insert(id, (n_in + i) as u32);
-        }
-        let base = n_in + consts.len();
-        let mut ins = Vec::with_capacity(order.len());
-        for (k, &id) in order.iter().enumerate() {
-            let E::Op(op, a, b, c) = g.e[id as usize] else { unreachable!() };
-            let n = op.arity();
-            let r = |x: u32| reg[&x];
-            ins.push(Ins { op, a: if n >= 1 { r(a) } else { 0 }, b: if n >= 2 { r(b) } else { 0 }, c: if n >= 3 { r(c) } else { 0 } });
-            reg.insert(id, (base + k) as u32);
-        }
-        let outs = roots.iter().map(|r| reg[r]).collect();
-        Some(Code { n_in, consts, ins, outs })
-    }
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = RefCell::default();
+}
 
-    fn n_regs(&self) -> usize {
-        self.n_in + self.consts.len() + self.ins.len()
+impl Kernel {
+    fn new(l: &Lin) -> Kernel {
+        Kernel { n_out: l.outs.len(), width: l.n_in.max(l.outs.len()).max(1), lanes: code::LANES, code: Interp::new(l) }
     }
+    /// `rounds` times over a block, in place.
+    fn run(&self, st: &mut [f64], rounds: usize, table: &[f64], regs: &mut Vec<[f64; code::LANES]>) {
+        self.code.run(st, rounds, table, regs);
+    }
+}
 
-    fn new_regs(&self) -> Vec<f64> {
-        let mut r = vec![0.0; self.n_regs() * L];
-        for (i, &v) in self.consts.iter().enumerate() {
-            r[(self.n_in + i) * L..][..L].fill(v);
-        }
-        r
-    }
-
-    #[inline]
-    fn exec(&self, r: &mut [f64]) {
-        let base = self.n_in + self.consts.len();
-        for (k, ins) in self.ins.iter().enumerate() {
-            let (lo, hi) = r.split_at_mut((base + k) * L);
-            let dst: &mut [f64; L] = (&mut hi[..L]).try_into().unwrap();
-            let a: &[f64; L] = (&lo[ins.a as usize * L..][..L]).try_into().unwrap();
-            macro_rules! bin {
-                ($f:expr) => {{
-                    let b: &[f64; L] = (&lo[ins.b as usize * L..][..L]).try_into().unwrap();
-                    for l in 0..L {
-                        dst[l] = $f(a[l], b[l]);
-                    }
-                }};
-            }
-            macro_rules! un {
-                ($f:expr) => {{
-                    for l in 0..L {
-                        dst[l] = $f(a[l]);
-                    }
-                }};
-            }
-            match ins.op {
-                Op::Add => bin!(|x: f64, y: f64| x + y),
-                Op::Sub => bin!(|x: f64, y: f64| x - y),
-                Op::Mul => bin!(|x: f64, y: f64| x * y),
-                Op::Lt => bin!(|x: f64, y: f64| (x < y) as u8 as f64),
-                Op::Le => bin!(|x: f64, y: f64| (x <= y) as u8 as f64),
-                Op::Neg => un!(|x: f64| -x),
-                Op::Abs => un!(|x: f64| x.abs()),
-                Op::Sqrt => un!(|x: f64| x.max(0.0).sqrt()),
-                Op::Sel => {
-                    let b: &[f64; L] = (&lo[ins.b as usize * L..][..L]).try_into().unwrap();
-                    let c: &[f64; L] = (&lo[ins.c as usize * L..][..L]).try_into().unwrap();
-                    for l in 0..L {
-                        dst[l] = if a[l] != 0.0 { b[l] } else { c[l] };
-                    }
-                }
-                op => {
-                    let n = op.arity();
-                    for l in 0..L {
-                        let b = if n >= 2 { lo[ins.b as usize * L + l] } else { 0.0 };
-                        dst[l] = ap(op, a[l], b, 0.0);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Run over `pts` points: `inp` is pts x n_in, `out` is pts x outs.len().
-    fn run_many(&self, inp: &[f64], out: &mut [f64], pts: usize) {
-        let mut r = self.new_regs();
-        let (ni, no) = (self.n_in, self.outs.len());
-        let mut p = 0;
-        while p < pts {
-            let n = (pts - p).min(L);
-            for l in 0..n {
-                for s in 0..ni {
-                    r[s * L + l] = inp[(p + l) * ni + s];
-                }
-            }
-            self.exec(&mut r);
-            for l in 0..n {
-                for (s, &o) in self.outs.iter().enumerate() {
-                    out[(p + l) * no + s] = r[o as usize * L + l];
-                }
-            }
-            p += n;
-        }
-    }
+/// Columns of values, one for each slot of the state.
+struct Columns {
+    pts: usize,
+    v: Vec<f64>,
 }
 
 enum Seg {
-    Straight(Code),
-    Loop { body: Code, count: u64, core: Vec<usize>, acc: Vec<usize> },
+    /// Kernels with how often each runs on its own results, and its table.
+    Straight(Vec<(Kernel, usize, Vec<f64>)>),
+    Loop { body: Kernel, count: u64, core: Vec<usize>, acc: Vec<usize> },
 }
 
 impl std::fmt::Debug for Compiled {
@@ -685,15 +564,16 @@ pub struct Compiled {
     n_in: usize,
     n_out: usize,
     segs: Vec<Seg>,
-    /// Width of the state vector entering each segment.
-    widths: Vec<usize>,
 }
 
 const MIN_RUN: usize = 16;
-const MAX_CORE: usize = 32;
+/// Conditionals in a round of a loop.
+const MAX_STEPS: usize = 8;
 
 impl Compiled {
-    pub fn compile(src: &[u8], n_in: usize, n_out: usize) -> Option<Compiled> {
+    /// `domain` has the limits of each input.
+    pub fn compile(src: &[u8], domain: &[(f64, f64)], n_out: usize) -> Option<Compiled> {
+        let n_in = domain.len();
         let mut pos = 0;
         let top = parse_block(src, &mut pos, 0)?;
         let body = match top.into_iter().next()? {
@@ -729,88 +609,292 @@ impl Compiled {
             let v: Option<Vec<u64>> = b.iter().map(|&r| shape(&g, r, &leaf, &mut memo, &mut budget)).collect();
             shapes.push(v);
         }
-        // Runs of identical transitions.
-        let mut runs: Vec<(usize, usize)> = Vec::new();
+        // Runs of rounds of the same transitions: from, to, transitions in
+        // a round.
+        let mut runs: Vec<(usize, usize, usize)> = Vec::new();
         let mut k = 0;
         while k < shapes.len() {
-            if shapes[k].is_none() {
-                k += 1;
-                continue;
-            }
-            let mut e = k + 1;
-            while e < shapes.len() && shapes[e] == shapes[k] {
-                e += 1;
-            }
-            if e - k >= MIN_RUN {
-                runs.push((k, e));
-            }
-            k = e;
-        }
-
-        let mut segs = Vec::new();
-        let mut widths = Vec::new();
-        let mut prev: Vec<u32> = inputs.clone();
-        let mut ok = true;
-        for &(a, b) in &runs {
-            let (sa, sa1, sb) = (&snaps[a], &snaps[a + 1], &snaps[b]);
-            let Some(pro) = Code::build(&g, &prev, sa) else {
-                ok = false;
-                break;
-            };
-            let Some(body) = Code::build(&g, sa, sa1) else {
-                ok = false;
-                break;
-            };
-            let (core, acc) = classify(&g, sa, sa1);
-            widths.push(prev.len());
-            segs.push(Seg::Straight(pro));
-            widths.push(sa.len());
-            segs.push(Seg::Loop { body, count: (b - a) as u64, core, acc });
-            prev = sb.clone();
-        }
-        if ok {
-            match Code::build(&g, &prev, &outs) {
-                Some(epi) => {
-                    widths.push(prev.len());
-                    segs.push(Seg::Straight(epi));
+            let len = |p: usize| (k..shapes.len().saturating_sub(p)).take_while(|&i| shapes[i].is_some() && shapes[i] == shapes[i + p]).count() + p;
+            match (1..=MAX_STEPS).find_map(|p| Some((p, len(p) / p)).filter(|r| r.1 >= MIN_RUN)) {
+                Some((p, n)) => {
+                    runs.push((k, k + n * p, p));
+                    k += n * p;
                 }
-                None => ok = false,
+                None => k += 1,
             }
         }
-        if !ok {
-            segs.clear();
-            widths.clear();
-            widths.push(n_in);
-            segs.push(Seg::Straight(Code::build(&g, &inputs, &outs)?));
-        }
-        Some(Compiled { n_in, n_out, segs, widths })
+
+        // Straight code up to each loop, and after the last one.
+        let straight = |from: &[u32], known: &[Range], to: &[u32]| -> Option<Seg> {
+            let mut parts = Vec::new();
+            code::split(Lin::build(&g, from, known, to)?, &mut parts);
+            let kernel = |p: &Part| match p {
+                Part::Once(l) => (Kernel::new(l), 1, Vec::new()),
+                Part::Table { body, table, count } => (Kernel::new(body), *count, table.clone()),
+            };
+            Some(Seg::Straight(parts.iter().map(kernel).collect()))
+        };
+        let known: Vec<Range> = domain.iter().map(|d| if d.0 <= d.1 { Range { lo: d.0, hi: d.1, int: false } } else { Range::ANY }).collect();
+        let build = || -> Option<Vec<Seg>> {
+            let mut segs = Vec::new();
+            let (mut prev, mut at) = (&inputs, known.clone());
+            for &(a, b, p) in &runs {
+                let (sa, sa1) = (&snaps[a], &snaps[a + p]);
+                segs.push(straight(prev, &at, sa)?);
+                at = vec![Range::ANY; sa.len()];
+                let body = Lin::build(&g, sa, &at, sa1)?;
+                let (core, acc) = classify(&g, sa, sa1);
+                segs.push(Seg::Loop { body: Kernel::new(&body), count: ((b - a) / p) as u64, core, acc });
+                prev = &snaps[b];
+            }
+            segs.push(straight(prev, &at, &outs)?);
+            Some(segs)
+        };
+        let segs = match build() {
+            Some(s) => s,
+            None => vec![straight(&inputs, &known, &outs)?],
+        };
+        Some(Compiled { n_in, n_out, segs })
     }
 
-    pub fn n_in(&self) -> usize {
-        self.n_in
-    }
-
-    /// Number of rerolled loops (diagnostics).
+    /// Number of loops found (diagnostics).
     pub fn loops(&self) -> usize {
-        self.segs.iter().filter(|s| matches!(s, Seg::Loop { .. })).count()
+        let tables = |s: &Seg| match s {
+            Seg::Straight(k) => k.iter().filter(|k| k.1 > 1).count(),
+            Seg::Loop { .. } => 1,
+        };
+        self.segs.iter().map(tables).sum()
     }
 
     /// Evaluate `pts` points: `inp` is pts x n_in, `out` is pts x n_out.
+    /// Inputs have to be within the domain.
     pub fn eval_many(&self, inp: &[f64], out: &mut [f64], pts: usize) {
-        let mut cur: Vec<f64> = inp[..pts * self.n_in].to_vec();
-        for (seg, &_w) in self.segs.iter().zip(&self.widths) {
-            match seg {
-                Seg::Straight(code) => {
-                    let mut next = vec![0.0; pts * code.outs.len()];
-                    code.run_many(&cur, &mut next, pts);
-                    cur = next;
+        if pts == 0 {
+            return;
+        }
+        let n = self.n_in;
+        let mut cur = Columns { pts, v: (0..n * pts).map(|i| inp[(i % pts) * n + i / pts]).collect() };
+        SCRATCH.with_borrow_mut(|s| {
+            for seg in &self.segs {
+                match seg {
+                    Seg::Straight(k) => run_straight(k, &mut cur, s),
+                    Seg::Loop { body, count, core, acc } => run_loop(body, *count, core, acc, &mut cur, s),
                 }
-                Seg::Loop { body, count, core, acc } => {
-                    run_loop(body, *count, core, acc, &mut cur, pts);
+            }
+        });
+        let n = self.n_out;
+        for (p, o) in out.chunks_exact_mut(n.max(1)).take(pts).enumerate() {
+            for (j, o) in o.iter_mut().enumerate() {
+                *o = cur.v[j * pts + p];
+            }
+        }
+    }
+}
+
+fn run_straight(kernels: &[(Kernel, usize, Vec<f64>)], cur: &mut Columns, s: &mut Scratch) {
+    let pts = cur.pts;
+    let n_in = cur.v.len() / pts;
+    let n_out = kernels.last().map_or(n_in, |k| k.0.n_out);
+    let mut next = vec![0.0; n_out * pts];
+    let lanes = kernels[0].0.lanes;
+    let width = kernels.iter().map(|k| k.0.width).max().unwrap_or(1);
+    for from in (0..pts).step_by(lanes) {
+        let n = lanes.min(pts - from);
+        s.st.resize((width * lanes).max(s.st.len()), 0.0);
+        for (st, c) in s.st.chunks_exact_mut(lanes).zip(cur.v.chunks_exact(pts)) {
+            st[..n].copy_from_slice(&c[from..from + n]);
+            // The rest of the block repeats a point: whatever there was
+            // before could be slow to calculate with.
+            let x = st[0];
+            st[n..].fill(x);
+        }
+        for (k, rounds, table) in kernels {
+            k.run(&mut s.st[..k.width * lanes], *rounds, table, &mut s.regs);
+        }
+        for (st, c) in s.st.chunks_exact(lanes).zip(next.chunks_exact_mut(pts)) {
+            c[from..from + n].copy_from_slice(&st[..n]);
+        }
+    }
+    cur.v = next;
+}
+
+/// Rounds between looks at the state. Cycles whose length divides it are
+/// found by comparing with the last look, longer ones with an older state.
+const LOOK: usize = 8;
+
+/// What is left to do of a point: some rounds, and then so much to add to
+/// its accumulators.
+struct Rest {
+    pt: usize,
+    rounds: u64,
+}
+
+/// Run `count` rounds of `body` on every point, in place. `core` are the
+/// slots that decide what comes next, `acc` those that only add up.
+fn run_loop(body: &Kernel, count: u64, core: &[usize], acc: &[usize], cur: &mut Columns, s: &mut Scratch) {
+    let (w, d, pts) = (body.lanes, body.n_out, cur.pts);
+    s.st.resize((body.width * w).max(s.st.len()), 0.0);
+    let st = &mut s.st[..body.width * w];
+    let mut rest: Vec<Rest> = Vec::new();
+    // State at the last look, and at an older one that moves on at ages
+    // that double.
+    let mut last = vec![0f64; d * w];
+    let mut old = vec![0f64; d * w];
+    const NOBODY: usize = usize::MAX;
+    let mut who = vec![NOBODY; w];
+    let (mut done, mut old_at, mut renew) = (vec![0u64; w], vec![0u64; w], vec![0u64; w]);
+    let (mut next, mut active) = (0, 0);
+    // Looks so far, and the first at which something is due: a point that
+    // has few rounds left, or an old state to renew.
+    let mut due = 0;
+    let mut now = 0u64;
+    let look = LOOK as u64;
+    // Put the next point in a lane; age counts from here.
+    let mut born = vec![0u64; w];
+    macro_rules! fill {
+        ($l:expr) => {{
+            let l = $l;
+            if next < pts && count > look {
+                for k in 0..d {
+                    let v = cur.v[k * pts + next];
+                    st[k * w + l] = v;
+                    last[k * w + l] = v;
+                    old[k * w + l] = v;
+                }
+                (who[l], done[l], old_at[l], renew[l], born[l]) = (next, 0, 0, 1, now);
+                due = due.min(now + 1);
+                next += 1;
+                active += 1;
+            } else {
+                who[l] = NOBODY;
+            }
+        }};
+    }
+    if count <= look {
+        rest.extend((0..pts).map(|pt| Rest { pt, rounds: count }));
+        next = pts;
+    }
+    for l in 0..w {
+        fill!(l);
+    }
+    if active < w && active > 0 {
+        // Idle lanes do the same as the first.
+        for k in 0..d {
+            let v = st[k * w];
+            (0..w).filter(|&l| who[l] == NOBODY).for_each(|l| st[k * w + l] = v);
+        }
+    }
+    let words = w.div_ceil(64);
+    let (mut a, mut b) = (vec![0u64; words], vec![0u64; words]);
+    while active > 0 {
+        body.run(st, LOOK, &[], &mut s.regs);
+        now += 1;
+        alike(st, &last, core, w, &mut a);
+        alike(st, &old, core, w, &mut b);
+        for i in 0..words {
+            let mut m = a[i] | b[i];
+            while m != 0 {
+                let l = i * 64 + m.trailing_zeros() as usize;
+                m &= m - 1;
+                if who[l] == NOBODY {
+                    continue;
+                }
+                let at = (now - born[l]) * look;
+                // Looks since the state it equals.
+                let (than, period) = if a[i] >> (l % 64) & 1 != 0 { (&last, look) } else { (&old, at - old_at[l] * look) };
+                let left = count - at;
+                let (times, rounds) = (left / period, left % period);
+                for k in 0..d {
+                    let v = st[k * w + l];
+                    cur.v[k * pts + who[l]] = if acc.contains(&k) && times > 0 { v + times as f64 * (v - than[k * w + l]) } else { v };
+                }
+                if rounds > 0 {
+                    rest.push(Rest { pt: who[l], rounds });
+                }
+                active -= 1;
+                fill!(l);
+                if who[l] != NOBODY {
+                    // Its state is not from this look.
+                    continue;
                 }
             }
         }
-        out[..pts * self.n_out].copy_from_slice(&cur[..pts * self.n_out]);
+        // Keep what there is now as the last state, but not over what was
+        // just put in: that is the same there anyway.
+        last.copy_from_slice(&st[..d * w]);
+        if now >= due {
+            due = u64::MAX;
+            for l in 0..w {
+                if who[l] == NOBODY {
+                    continue;
+                }
+                let age = now - born[l];
+                if count - age * look <= look {
+                    for k in 0..d {
+                        cur.v[k * pts + who[l]] = st[k * w + l];
+                    }
+                    if count > age * look {
+                        rest.push(Rest { pt: who[l], rounds: count - age * look });
+                    }
+                    active -= 1;
+                    fill!(l);
+                    if who[l] != NOBODY {
+                        due = due.min(now + 1);
+                    }
+                    continue;
+                }
+                if age >= renew[l] {
+                    for k in 0..d {
+                        old[k * w + l] = st[k * w + l];
+                    }
+                    old_at[l] = age;
+                    renew[l] = age * 2;
+                }
+                // When only the last rounds are left.
+                due = due.min(born[l] + renew[l].min((count - 1) / look));
+            }
+        }
+    }
+    // The rounds left, those with a similar number together.
+    rest.sort_unstable_by_key(|r| std::cmp::Reverse(r.rounds));
+    for block in rest.chunks(w) {
+        for l in 0..w {
+            let r = block.get(l).unwrap_or(&block[0]);
+            for k in 0..d {
+                st[k * w + l] = cur.v[k * pts + r.pt];
+            }
+        }
+        let (mut n, mut at) = (block.len(), 0);
+        while n > 0 {
+            let step = block[n - 1].rounds - at;
+            if step > 0 {
+                body.run(st, step as usize, &[], &mut s.regs);
+                at += step;
+            }
+            while n > 0 && block[n - 1].rounds == at {
+                n -= 1;
+                for k in 0..d {
+                    cur.v[k * pts + block[n].pt] = st[k * w + n];
+                }
+            }
+        }
+    }
+}
+
+/// The lanes in which all the slots of `core` have the same bits.
+fn alike(x: &[f64], y: &[f64], core: &[usize], w: usize, out: &mut [u64]) {
+    out.fill(!0);
+    for &k in core {
+        let (x, y) = (&x[k * w..][..w], &y[k * w..][..w]);
+        for (o, (x, y)) in out.iter_mut().zip(x.chunks(64).zip(y.chunks(64))) {
+            let mut m = 0u64;
+            for (i, (x, y)) in x.as_chunks::<8>().0.iter().zip(y.as_chunks::<8>().0).enumerate() {
+                let eq: [u8; 8] = std::array::from_fn(|j| (x[j].to_bits() == y[j].to_bits()) as u8);
+                let bits = u64::from_le_bytes(eq).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+                m |= bits << (i * 8);
+            }
+            *o &= m;
+        }
     }
 }
 
@@ -886,7 +970,10 @@ fn classify(g: &G, sa: &[u32], sa1: &[u32]) -> (Vec<usize>, Vec<usize>) {
     let mut acc = Vec::new();
     for j in 0..d {
         let read_by_others = (0..d).any(|i| i != j && dep[i] & (1u64 << j) != 0);
-        if !read_by_others && sa1[j] != sa[j] && is_inc(g, sa1[j], j, &leaf, &mut memo, 0) {
+        if sa1[j] == sa[j] {
+            continue; // it stays as it is
+        }
+        if !read_by_others && is_inc(g, sa1[j], j, &leaf, &mut memo, 0) {
             acc.push(j);
         } else {
             core.push(j);
@@ -895,164 +982,15 @@ fn classify(g: &G, sa: &[u32], sa1: &[u32]) -> (Vec<usize>, Vec<usize>) {
     (core, acc)
 }
 
-#[derive(Clone, Copy)]
-enum Phase {
-    Empty,
-    Search,
-    /// No cycle can shorten the rest: run to the end.
-    Plain,
-    /// Cycle of period p detected at iteration i; capture at i+r and i+p.
-    Capture { i: u64, p: u64, r: u64, q: u64 },
-}
-
-struct Lane {
-    pt: usize,
-    iter: u64,
-    power: u64,
-    lam: u64,
-    phase: Phase,
-    tort: [u64; MAX_CORE],
-    acc_i: [f64; MAX_CORE],
-    acc_r: [f64; MAX_CORE],
-    saved: Vec<f64>,
-}
-
-/// Run `count` iterations of `body` on every point's state, in place.
-fn run_loop(body: &Code, count: u64, core: &[usize], acc: &[usize], states: &mut [f64], pts: usize) {
-    let d = body.n_in;
-    if count == 0 || pts == 0 {
-        return;
-    }
-    let detect = core.len() <= MAX_CORE && acc.len() <= MAX_CORE;
-    let mut r = body.new_regs();
-    let mut lanes: Vec<Lane> = (0..L)
-        .map(|_| Lane { pt: 0, iter: 0, power: 1, lam: 1, phase: Phase::Empty, tort: [0; MAX_CORE], acc_i: [0.0; MAX_CORE], acc_r: [0.0; MAX_CORE], saved: vec![0.0; d] })
-        .collect();
-    let mut next = 0usize;
-    let mut active = 0usize;
-    let load = |r: &mut [f64], lane: &mut Lane, l: usize, pt: usize, states: &[f64]| {
-        lane.pt = pt;
-        lane.iter = 0;
-        lane.power = 1;
-        lane.lam = 1;
-        lane.phase = if detect { Phase::Search } else { Phase::Plain };
-        for s in 0..d {
-            r[s * L + l] = states[pt * d + s];
-        }
-        for (c, &s) in core.iter().enumerate().take(MAX_CORE) {
-            lane.tort[c] = states[pt * d + s].to_bits();
-        }
-    };
-    for (l, lane) in lanes.iter_mut().enumerate() {
-        if next < pts {
-            load(&mut r, lane, l, next, states);
-            next += 1;
-            active += 1;
-        }
-    }
-    let outs: Vec<usize> = body.outs.iter().map(|&o| o as usize).collect();
-    while active > 0 {
-        body.exec(&mut r);
-        // New state into the input registers.
-        for s in 0..d {
-            let o = outs[s];
-            if o != s {
-                r.copy_within(o * L..o * L + L, s * L);
-            }
-        }
-        for l in 0..L {
-            let lane = &mut lanes[l];
-            if matches!(lane.phase, Phase::Empty) {
-                continue;
-            }
-            lane.iter += 1;
-            let mut finished = lane.iter >= count;
-            match lane.phase {
-                Phase::Search => {
-                    let same = core.iter().enumerate().all(|(c, &s)| r[s * L + l].to_bits() == lane.tort[c]);
-                    if same {
-                        let (i, p) = (lane.iter, lane.lam);
-                        let remaining = count - i;
-                        if remaining >= p && !finished {
-                            let (q, rr) = (remaining / p, remaining % p);
-                            for (c, &s) in acc.iter().enumerate() {
-                                lane.acc_i[c] = r[s * L + l];
-                            }
-                            lane.phase = Phase::Capture { i, p, r: rr, q };
-                            if rr == 0 {
-                                for s in 0..d {
-                                    lane.saved[s] = r[s * L + l];
-                                }
-                                for (c, &s) in acc.iter().enumerate() {
-                                    lane.acc_r[c] = r[s * L + l];
-                                }
-                            }
-                        } else {
-                            lane.phase = Phase::Plain;
-                        }
-                    } else {
-                        if lane.power == lane.lam {
-                            for (c, &s) in core.iter().enumerate() {
-                                lane.tort[c] = r[s * L + l].to_bits();
-                            }
-                            lane.power *= 2;
-                            lane.lam = 0;
-                        }
-                        lane.lam += 1;
-                    }
-                }
-                Phase::Capture { i, p, r: rr, q } => {
-                    if lane.iter == i + rr {
-                        for s in 0..d {
-                            lane.saved[s] = r[s * L + l];
-                        }
-                        for (c, &s) in acc.iter().enumerate() {
-                            lane.acc_r[c] = r[s * L + l];
-                        }
-                    }
-                    if lane.iter == i + p {
-                        for (c, &s) in acc.iter().enumerate() {
-                            let cyc = r[s * L + l] - lane.acc_i[c];
-                            lane.saved[s] = lane.acc_i[c] + q as f64 * cyc + (lane.acc_r[c] - lane.acc_i[c]);
-                        }
-                        let pt = lane.pt;
-                        states[pt * d..pt * d + d].copy_from_slice(&lane.saved);
-                        lane.phase = Phase::Empty;
-                        active -= 1;
-                        finished = false;
-                        if next < pts {
-                            load(&mut r, lane, l, next, states);
-                            next += 1;
-                            active += 1;
-                        }
-                    }
-                }
-                _ => {}
-            }
-            if finished {
-                let pt = lane.pt;
-                for s in 0..d {
-                    states[pt * d + s] = r[s * L + l];
-                }
-                lane.phase = Phase::Empty;
-                active -= 1;
-                if next < pts {
-                    load(&mut r, lane, l, next, states);
-                    next += 1;
-                    active += 1;
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ps::PsProgram;
 
     fn check(src: &str, n_in: usize, n_out: usize, inputs: &[Vec<f64>]) {
-        let c = Compiled::compile(src.as_bytes(), n_in, n_out).expect("compile");
+        let reach = |i: usize| inputs.iter().fold((f64::MAX, f64::MIN), |r, p| (r.0.min(p[i]), r.1.max(p[i])));
+        let domain: Vec<_> = (0..n_in).map(reach).collect();
+        let c = Compiled::compile(src.as_bytes(), &domain, n_out).expect("compile");
         let p = PsProgram::compile(src.as_bytes(), n_in, n_out).unwrap();
         let flat: Vec<f64> = inputs.iter().flatten().copied().collect();
         let mut out = vec![0.0; inputs.len() * n_out];
@@ -1081,7 +1019,7 @@ mod tests {
             s.push_str(if i % 3 == 0 { b } else { a });
         }
         s.push_str("pop pop 3 1 roll pop pop 300 div }");
-        let c = Compiled::compile(s.as_bytes(), 2, 1).unwrap();
+        let c = Compiled::compile(s.as_bytes(), &[(-2.1, 0.7), (-1.4, 1.4)], 1).unwrap();
         assert_eq!(c.loops(), 1);
         let mut pts = Vec::new();
         for i in 0..40 {
@@ -1090,5 +1028,101 @@ mod tests {
             }
         }
         check(&s, 2, 1, &pts);
+    }
+
+    /// Points all over `lo..hi`.
+    fn spread(n: usize, dims: usize, lo: f64, hi: f64) -> Vec<Vec<f64>> {
+        let mut seed = 11u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            lo + (hi - lo) * (seed >> 33) as f64 / (1u64 << 31) as f64
+        };
+        (0..n).map(|_| (0..dims).map(|_| rnd()).collect()).collect()
+    }
+
+    fn loops(src: &str, domain: &[(f64, f64)]) -> usize {
+        Compiled::compile(src.as_bytes(), domain, 1).unwrap().loops()
+    }
+
+    /// Two conditionals in each round, with a sine in one.
+    #[test]
+    fn rounds_of_several_steps() {
+        let step = "2 copy dup mul exch dup mul add 4 lt { 2 copy mul 2 mul 3 1 roll dup mul exch dup mul exch sub 4 index add exch 3 index add 3 -1 roll 1 add 3 1 roll } if\n";
+        let trap = "2 copy 16000 mul sin exch 16000 mul sin mul 0.85 gt {exch pop 100 exch} if\n";
+        let s = format!("{{ 0 0 0 {} {} pop pop 3 1 roll pop pop }}", step.repeat(40), (step.to_string() + trap).repeat(700));
+        assert_eq!(loops(&s, &[(-0.8, 0.4), (-0.6, 0.6)]), 2);
+        check(&s, 2, 1, &spread(700, 2, -0.6, 0.4));
+    }
+
+    /// Other constants in each round: whole numbers, and not.
+    #[test]
+    fn rounds_with_their_own_constants() {
+        for (round, n) in [("dup dup mul KEY add 3 -1 roll add 4093 mod\n", 2), ("dup mul KEY 4093 div add 1.75 sub\n", 1), ("exch KEY mul 911 idiv 2 index sub 777 mod exch 1 index add -50 mod\n", 3)] {
+            let mut s = String::from("{ cvi exch cvi exch ");
+            (0..500u64).for_each(|i| s += &round.replace("KEY", &(i * 7919 % 4093).to_string()));
+            s += "}";
+            let inputs = spread(150, 3, 0.0, 900.0);
+            assert_eq!(loops(&s, &[(0.0, 900.0); 3]), 1, "{round}");
+            check(&s, 3, n, &inputs);
+            // A loop that forgets a cycle: nothing in it may be cut short.
+            check(&s, 3, n, &inputs[..1]);
+        }
+    }
+
+    #[test]
+    fn divisions_of_any_sign() {
+        let mut pts = spread(300, 2, -40.0, 40.0);
+        pts.extend(spread(300, 2, -2.0e9, 2.0e9));
+        pts.extend([vec![0.0, 0.0], vec![7.0, 0.0], vec![-7.0, 0.9], vec![6.0, -3.0]]);
+        check("{ cvi exch cvi exch 2 copy idiv 3 1 roll mod }", 2, 2, &pts);
+        for m in [1.0, -1.0, 3.0, -7.0, 10.0, 4093.0, -65536.0, 2147483647.0, 0.0] {
+            check(&format!("{{ cvi exch cvi dup {m} cvi mod exch {m} cvi idiv }}"), 2, 2, &pts);
+        }
+    }
+
+    #[test]
+    fn sines_are_right() {
+        let mut worst = 0f64;
+        for p in spread(20000, 1, -20000.0, 20000.0) {
+            let a = p[0];
+            let r = (a % 360.0).to_radians();
+            worst = worst.max((sin_deg(a, 0.0) - r.sin()).abs()).max((sin_deg(a, 1.0) - r.cos()).abs());
+        }
+        assert!(worst < 2e-15, "{worst}");
+        for (a, s) in [(0.0, 0.0), (90.0, 1.0), (180.0, 0.0), (270.0, -1.0), (-90.0, -1.0), (720.0, 0.0)] {
+            assert_eq!(sin_deg(a, 0.0), s, "{a}");
+        }
+    }
+
+    /// Programs put together at random give what running them step by step
+    /// does.
+    #[test]
+    fn any_program() {
+        let mut seed = 3u64;
+        let mut rnd = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let one = ["neg", "abs", "floor", "ceiling", "round", "truncate", "sin", "cos", "abs sqrt", "cvi", "0.37 mul", "3 add", "8 div", "dup mul 50 div", "cvi 12 mod", "cvi 5 idiv", "abs 1 add ln"];
+        let two = ["add", "sub", "mul 40 div", "div", "cvi exch cvi mod", "cvi exch cvi idiv", "2 copy gt { exch } if pop", "lt { 3 } { -4.5 } ifelse", "2 copy eq 3 1 roll le or { 1 } { 2 } ifelse", "2 copy lt 3 1 roll ne and not { 7 } { 0.25 } ifelse"];
+        for case in 0..400 {
+            let mut s = String::from("{ ");
+            for _ in 0..1 + rnd(40) {
+                match rnd(3) {
+                    0 => s += ["exch ", "3 1 roll ", "3 -1 roll "][rnd(3)],
+                    1 => {
+                        s += "1 index ";
+                        s += two[rnd(two.len())];
+                        s += " ";
+                    }
+                    _ => {
+                        s += one[rnd(one.len())];
+                        s += " ";
+                    }
+                }
+            }
+            s += "}";
+            check(&s, 3, 3, &spread(70 + case % 3, 3, -90.0, 90.0));
+        }
     }
 }
