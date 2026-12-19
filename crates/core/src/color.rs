@@ -130,22 +130,25 @@ impl ColorSpace {
         }
         let obj = doc.resolve(obj);
         match &obj {
-            Object::Name(n) => match n.as_bytes() {
-                b"DeviceGray" | b"G" | b"CalGray" => Some(ColorSpace::Gray),
-                b"DeviceRGB" | b"RGB" | b"CalRGB" => Some(ColorSpace::Rgb),
-                b"DeviceCMYK" | b"CMYK" => Some(ColorSpace::Cmyk),
-                b"Pattern" => Some(ColorSpace::Pattern { under: None }),
-                b"Indexed" | b"I" => None,
-                other => {
-                    // Named resource.
-                    let res = resources?;
-                    let cs = res.get("ColorSpace").map(|o| doc.resolve(o))?;
-                    let cs = cs.as_dict()?;
-                    let key = std::str::from_utf8(other).ok()?;
-                    let v = cs.get(key)?.clone();
+            Object::Name(n) => {
+                let device = match n.as_bytes() {
+                    b"DeviceGray" => return Some(ColorSpace::Gray),
+                    b"DeviceRGB" => return Some(ColorSpace::Rgb),
+                    b"DeviceCMYK" => return Some(ColorSpace::Cmyk),
+                    b"Pattern" => return Some(ColorSpace::Pattern { under: None }),
+                    b"G" | b"CalGray" => Some(ColorSpace::Gray),
+                    b"RGB" | b"CalRGB" => Some(ColorSpace::Rgb),
+                    b"CMYK" | b"CalCMYK" => Some(ColorSpace::Cmyk),
+                    _ => None,
+                };
+                // Any other name is the page's to define.
+                let named = || {
+                    let cs = doc.resolve(resources?.get("ColorSpace")?);
+                    let v = cs.as_dict()?.get(std::str::from_utf8(n.as_bytes()).ok()?)?.clone();
                     Self::parse_depth(doc, &v, resources, depth + 1)
-                }
-            },
+                };
+                named().or(device)
+            }
             Object::Array(a) => {
                 let fam = a.first().and_then(|o| o.as_name())?;
                 match fam {

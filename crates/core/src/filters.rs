@@ -174,7 +174,10 @@ impl<R: Read> Read for FlateReader<R> {
                 let b = &self.buf[self.pos..self.len];
                 // zlib header check: CM=8 and FCHECK.
                 let zlib = b.len() >= 2 && (b[0] & 0x0F) == 8 && ((b[0] as u16) << 8 | b[1] as u16) % 31 == 0;
-                self.dec = Some(Decompress::new(zlib));
+                // Past the header: some streams reach further back than the
+                // window it declares.
+                self.pos += if zlib { 2 } else { 0 };
+                self.dec = Some(Decompress::new(false));
             }
             let dec = self.dec.as_mut().unwrap();
             let in_before = dec.total_in();
@@ -633,7 +636,8 @@ pub fn inflate_all(data: &[u8], size_hint: usize) -> Vec<u8> {
         return crate::inflate::inflate_small(data, size_hint);
     }
     let zlib = data.len() >= 2 && (data[0] & 0x0F) == 8 && ((data[0] as u16) << 8 | data[1] as u16) % 31 == 0;
-    let mut d = Decompress::new(zlib);
+    let data = if zlib { &data[2..] } else { data };
+    let mut d = Decompress::new(false);
     let mut out: Vec<u8> = Vec::with_capacity(size_hint.max(data.len() * 4).max(4096));
     loop {
         let before_in = d.total_in() as usize;

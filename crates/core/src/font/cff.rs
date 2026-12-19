@@ -430,21 +430,22 @@ impl<'a> State<'a> {
                 }
                 21 => {
                     self.width_if(2);
-                    let (dx, dy) = (self.stack.first().copied().unwrap_or(0.0), self.stack.get(1).copied().unwrap_or(0.0));
+                    // The last ones: some writers repeat the width every time.
+                    let (dy, dx) = (self.pop(), self.pop());
                     let (x, y) = (self.x + dx, self.y + dy);
                     self.move_to(x, y);
                     self.stack.clear();
                 }
                 22 => {
                     self.width_if(1);
-                    let x = self.x + self.stack.first().copied().unwrap_or(0.0);
+                    let x = self.x + self.pop();
                     let y = self.y;
                     self.move_to(x, y);
                     self.stack.clear();
                 }
                 4 => {
                     self.width_if(1);
-                    let y = self.y + self.stack.first().copied().unwrap_or(0.0);
+                    let y = self.y + self.pop();
                     let x = self.x;
                     self.move_to(x, y);
                     self.stack.clear();

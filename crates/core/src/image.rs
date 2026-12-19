@@ -157,7 +157,7 @@ pub fn decode_image_cancellable(
         Some(Filter::Dct) | Some(Filter::Jpx) | Some(Filter::Jbig2) | Some(Filter::Ccitt) => {
             let codec = codec.clone().unwrap();
             let data = read_codec_input(doc, &src, &chain)?;
-            let (cw, ch, comps, samples) = decode_codec(doc, &codec, &data, &p, dict)?;
+            let (cw, ch, comps, samples) = decode_codec(doc, &codec, &data, &p)?;
             p.w = cw;
             p.h = ch;
             if comps != ncomp_cs && !p.stencil {
@@ -168,6 +168,13 @@ pub fn decode_image_cancellable(
                     _ => ColorSpace::Rgb,
                 });
                 p.decode = p.cs.as_ref().unwrap().default_decode(8);
+            }
+            if let (Filter::Jpx, Some(ColorSpace::Indexed { .. }), None) = (codec.filter, &p.cs, &decode_arr) {
+                // Samples were scaled to 8 bits from their own depth.
+                let settings = hayro_jpeg2000::DecodeSettings::default();
+                if let Ok(i) = hayro_jpeg2000::Image::new(&data, &settings) {
+                    p.decode = vec![(0.0, ((1u64 << i.original_bit_depth().min(16)) - 1) as f64)];
+                }
             }
             p.bpc = 8;
             let (tw, th) = target(cw, ch, max);
@@ -239,7 +246,7 @@ fn read_codec_input(doc: &Document, src: &ImageSource, chain: &[FilterSpec]) -> 
 }
 
 /// Returns (w, h, components, 8-bit interleaved samples).
-fn decode_codec(doc: &Document, codec: &FilterSpec, data: &[u8], p: &Params, dict: &Dict) -> Option<(usize, usize, usize, Vec<u8>)> {
+fn decode_codec(doc: &Document, codec: &FilterSpec, data: &[u8], p: &Params) -> Option<(usize, usize, usize, Vec<u8>)> {
     match codec.filter {
         Filter::Dct => {
             use zune_core::bytestream::ZCursor;
@@ -269,7 +276,9 @@ fn decode_codec(doc: &Document, codec: &FilterSpec, data: &[u8], p: &Params, dic
             Some((info.width as usize, info.height as usize, comps, px))
         }
         Filter::Jpx => {
-            let settings = hayro_jpeg2000::DecodeSettings::default();
+            // A palette in the PDF is for the indices as they are.
+            let indexed = matches!(p.cs, Some(ColorSpace::Indexed { .. }));
+            let settings = hayro_jpeg2000::DecodeSettings { resolve_palette_indices: !indexed, ..Default::default() };
             let img = hayro_jpeg2000::Image::new(data, &settings).ok()?;
             let (w, h) = (img.width() as usize, img.height() as usize);
             let alpha = img.has_alpha();
@@ -299,7 +308,6 @@ fn decode_codec(doc: &Document, codec: &FilterSpec, data: &[u8], p: &Params, dic
             let page = hayro_jbig2::Page::new_embedded(data, globals.as_ref(), &settings).ok()?;
             let bm = page.decode().ok()?;
             let px = bm.data_u8().ok()?; // 0 = black, 255 = white
-            let _ = p;
             // Express as 8-bit gray, then the 1-bit decode array semantics below
             // are handled by treating it as /DeviceGray samples.
             Some((bm.width() as usize, bm.height() as usize, 1, px))

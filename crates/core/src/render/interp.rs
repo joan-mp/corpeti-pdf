@@ -1126,12 +1126,17 @@ impl<'a> Interp<'a> {
             }
         }
         if stroke {
-            let paint = self.solid_paint(self.gs.stroke.rgb, self.gs.stroke_alpha);
-            let inv_scale = 1.0 / gm.expansion().max(1e-12);
-            let w = (self.gs.line_width * self.gs.ctm.expansion()).max(1.0) * inv_scale;
-            let st = tiny_skia::Stroke { width: w as f32, ..Default::default() };
-            let sm = self.gs.smask.clone();
-            self.canvas.stroke_path(&outline, &paint, &st, sm.as_ref(), ts);
+            if let Some(dp) = (*outline).clone().transform(ts) {
+                // In device space, with the width the page gives it.
+                let ctm = std::mem::replace(&mut self.gs.ctm, Matrix::IDENTITY);
+                let k = ctm.expansion();
+                let dash = Arc::new(self.gs.dash.iter().map(|d| d * k).collect());
+                let (width, dash, phase) = (self.gs.line_width, std::mem::replace(&mut self.gs.dash, dash), self.gs.dash_phase);
+                self.gs.line_width = (width * k).max(1.0);
+                self.gs.dash_phase = phase * k;
+                self.stroke_exact(&UPath::from_skia(&dp));
+                (self.gs.ctm, self.gs.line_width, self.gs.dash, self.gs.dash_phase) = (ctm, width, dash, phase);
+            }
         }
         if mode >= 4 {
             if let Some(dp) = (*outline).clone().transform(ts) {
