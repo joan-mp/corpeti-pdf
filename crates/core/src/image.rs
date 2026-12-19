@@ -7,6 +7,7 @@ use crate::document::Document;
 use crate::filters::{Filter, FilterSpec};
 use crate::object::{Dict, Object, Stream};
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
 pub struct DecodedImage {
@@ -177,8 +178,21 @@ pub fn decode_image_cancellable(
     let mut img = match codec.as_ref().map(|c| c.filter) {
         Some(Filter::Dct) | Some(Filter::Jpx) | Some(Filter::Jbig2) | Some(Filter::Ccitt) => {
             let codec = codec.clone().unwrap();
-            let data = read_codec_input(doc, &src, &chain)?;
-            let (cw, ch, comps, samples) = decode_codec(doc, &codec, &data, &p, max)?;
+            // As it is in the file, if nothing else was done to it.
+            let data = match &src {
+                ImageSource::Stream(s) if chain[0].filter.is_image_codec() => doc.stream_raw(s),
+                _ => read_codec_input(doc, &src, &chain)?.into(),
+            };
+            let strips = Some(&data).filter(|_| codec.filter == Filter::Dct).and_then(|d| crate::jpeg::Strips::new(d, crate::jpeg::out_colors(d)?));
+            // Given up on in the middle, if one turns out to be broken.
+            let broken = AtomicBool::new(false);
+            let (cw, ch, comps, mut samples) = match &strips {
+                Some(s) => (s.w, s.h, s.comps, Samples::Strips(s, &broken)),
+                None => {
+                    let (w, h, n, all) = decode_codec(doc, &codec, &data, &p, max)?;
+                    (w, h, n, Samples::All(all))
+                }
+            };
             p.w = cw;
             p.h = ch;
             if comps != ncomp_cs && !p.stencil {
@@ -198,17 +212,39 @@ pub fn decode_image_cancellable(
                 }
             }
             p.bpc = 8;
+            let whole = |p: &Params| decode_codec(doc, &codec, &data, p, max).map(|d| Samples::All(d.3));
             if let Some(part) = part {
-                let mut samples = std::io::Cursor::new(samples);
-                let win = window(cw, ch, part);
+                let mut win = window(cw, ch, part);
                 cut = win.fractions(cw, ch);
-                let mut r = Crop::new(&mut samples, &win, cw, comps * 8, cancel);
+                let max = max.map(|m| win.scaled(cw, ch, m));
+                let rows = match &samples {
+                    Samples::Strips(s, _) => s.many(win.y..win.y + win.h, cancel),
+                    Samples::All(_) => None,
+                };
+                if cancel() {
+                    return None;
+                }
+                let all = match (rows, samples) {
+                    (Some(rows), _) => {
+                        win.y = 0;
+                        rows
+                    }
+                    (None, Samples::All(all)) => all,
+                    (None, _) => decode_codec(doc, &codec, &data, &p, None)?.3,
+                };
+                let mut all = std::io::Cursor::new(all);
+                let mut r = Crop::new(&mut all, &win, cw, comps * 8, cancel);
                 (p.w, p.h) = (win.w, win.h);
-                let (tw, th) = target(win.w, win.h, max.map(|m| win.scaled(cw, ch, m)));
+                let (tw, th) = target(win.w, win.h, max);
                 convert_rows(&p, &mut r, tw, th, comps)?
             } else {
                 let (tw, th) = target(cw, ch, max);
-                convert_samples(&p, &samples, tw, th, comps)?
+                let mut made = convert_samples(&p, &samples, tw, th, comps, cancel);
+                if broken.load(Relaxed) {
+                    samples = whole(&p)?;
+                    made = convert_samples(&p, &samples, tw, th, comps, cancel);
+                }
+                made?
             }
         }
         _ if part.is_none() && parallel_ok(doc, &src, &chain, tw, th, &p) => {
@@ -384,31 +420,9 @@ fn read_codec_input(doc: &Document, src: &ImageSource, chain: &[FilterSpec]) -> 
 fn decode_codec(doc: &Document, codec: &FilterSpec, data: &[u8], p: &Params, max: Option<(u32, u32)>) -> Option<(usize, usize, usize, Vec<u8>)> {
     match codec.filter {
         Filter::Dct => {
-            use zune_core::bytestream::ZCursor;
-            use zune_core::colorspace::ColorSpace as ZC;
-            use zune_core::options::DecoderOptions;
-            let limits = DecoderOptions::default().set_max_width(1 << 17).set_max_height(1 << 17).set_strict_mode(false);
-            let mut dec = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), limits);
-            dec.decode_headers().ok()?;
-            let input = dec.input_colorspace()?;
-            let out = match input {
-                ZC::Luma => ZC::Luma,
-                ZC::CMYK | ZC::YCCK => ZC::CMYK,
-                _ => ZC::RGB,
-            };
-            // CMYK samples are used as stored: files that hold them inverted
-            // say so with a Decode array.
-            let opts = limits.jpeg_set_out_colorspace(out);
-            let mut dec = zune_jpeg::JpegDecoder::new(ZCursor::new(data));
-            dec.set_options(opts);
-            let px = dec.decode().ok()?;
-            let info = dec.info()?;
-            let comps = match out {
-                ZC::Luma => 1,
-                ZC::CMYK => 4,
-                _ => 3,
-            };
-            Some((info.width as usize, info.height as usize, comps, px))
+            let colors = crate::jpeg::out_colors(data)?;
+            let (w, h, px) = crate::jpeg::decode(data, colors.0)?;
+            Some((w, h, colors.1, px))
         }
         Filter::Jpx => {
             // A palette in the PDF is for the indices as they are.
@@ -819,24 +833,50 @@ fn premultiply(px: &mut [u8], opaque: bool) {
     }
 }
 
-/// The same for samples that are all there: on several cores.
-fn convert_samples(p: &Params, data: &[u8], tw: usize, th: usize, ncomp: usize) -> Option<DecodedImage> {
+/// What a codec gave: all of it, or what it can be asked for in parts, and
+/// whether one of those could not be read.
+enum Samples<'a> {
+    All(Vec<u8>),
+    Strips(&'a crate::jpeg::Strips<'a>, &'a AtomicBool),
+}
+
+/// The same for samples that are all there, or can be had in parts: on
+/// several cores.
+fn convert_samples(p: &Params, from: &Samples, tw: usize, th: usize, ncomp: usize, cancel: &(dyn Fn() -> bool + Sync)) -> Option<DecodedImage> {
     use rayon::prelude::*;
     let (w, h) = (p.w, p.h);
     let conv = RowConv::new(p, ncomp);
     let rb = conv.row_bytes;
-    if data.is_empty() || rb == 0 {
+    if rb == 0 || matches!(from, Samples::All(d) if d.is_empty()) {
         return None;
     }
     let spans = spans(w, tw);
     let mut out = vec![0u8; tw * th * 4];
     // Output rows for one core at a time.
-    let rows = (300_000 * th / (w * h)).clamp(1, th);
+    let rows = match from {
+        Samples::All(_) => 300_000 * th / (w * h),
+        Samples::Strips(s, _) => (s.grain() * th).div_ceil(h),
+    };
+    let rows = rows.clamp(1, th);
+    let first_of = |oy: usize| (oy * h).div_ceil(th);
     let band = |(b, out): (usize, &mut [u8])| {
         let mut short = Vec::new();
+        let (oy, n) = (b * rows, out.len() / (tw * 4));
+        let strip;
+        let (data, from) = match from {
+            Samples::All(d) => (&d[..], 0),
+            Samples::Strips(s, broken) => {
+                if broken.load(Relaxed) || cancel() {
+                    return;
+                }
+                let Some(px) = s.rows(first_of(oy)..first_of(oy + n)) else { return broken.store(true, Relaxed) };
+                strip = px;
+                (&strip.1[..], strip.0)
+            }
+        };
         if tw == w && th == h {
             for (i, out) in out.chunks_exact_mut(w * 4).enumerate() {
-                let Some(r) = row_of(data, b * rows + i, rb, &mut short) else { break };
+                let Some(r) = row_of(data, oy + i - from, rb, &mut short) else { break };
                 conv.convert(r, out);
             }
             return premultiply(out, conv.opaque);
@@ -844,10 +884,9 @@ fn convert_samples(p: &Params, data: &[u8], tw: usize, th: usize, ncomp: usize) 
         let mut sum = Shrink::new(&conv, &spans);
         let mut acc = vec![0u32; tw * 5];
         for (i, out) in out.chunks_exact_mut(tw * 4).enumerate() {
-            let oy = b * rows + i;
             acc.fill(0);
-            for y in (oy * h).div_ceil(th)..((oy + 1) * h).div_ceil(th) {
-                let Some(r) = row_of(data, y, rb, &mut short) else { break };
+            for y in first_of(oy + i)..first_of(oy + i + 1) {
+                let Some(r) = row_of(data, y - from, rb, &mut short) else { break };
                 sum.add(r, &mut acc);
             }
             sum.settle(&mut acc);
@@ -1108,7 +1147,7 @@ mod tests {
             p.color_key = None;
             assert!(actual.rgba == reference.rgba);
             assert!(parallel.rgba == reference.rgba);
-            assert!(convert_samples(&p, &pixels, tw, th, 3).unwrap().rgba == reference.rgba);
+            assert!(convert_samples(&p, &Samples::All(pixels.clone()), tw, th, 3, &|| false).unwrap().rgba == reference.rgba);
         }
     }
 }

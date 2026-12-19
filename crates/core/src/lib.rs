@@ -13,6 +13,7 @@ pub mod geom;
 mod icc;
 pub mod image;
 pub mod inflate;
+mod jpeg;
 pub mod nav;
 pub mod object;
 pub mod pages;
