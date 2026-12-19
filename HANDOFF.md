@@ -51,11 +51,13 @@ Load time has hard limits.
 
 ## 2. Layout
 
-The workspace `Cargo.toml` has two crates. `.cargo/config.toml` sets
-`target-cpu=native`.
+The workspace `Cargo.toml` has three crates. `.cargo/config.toml` sets
+`target-cpu=native`. Plain `cargo build` leaves the viewer out: use
+`-p corpeti-viewer`.
 
 - `crates/core` is the library `corpeti_core`.
 - `crates/corpeti` is the CLI.
+- `crates/viewer` is the window, binary `corpeti-pdf` (see below).
 
 ### `crates/core/src`
 
@@ -68,7 +70,9 @@ The workspace `Cargo.toml` has two crates. `.cargo/config.toml` sets
 | `pages.rs` | lazy page tree, O(log n) page lookup without walking everything |
 | `filters.rs` | Flate (zlib-rs one-shot for ≥ 64 KB, own `inflate_small` below), LZW, ASCII85/Hex, RunLength, predictors; `decode_bytes`; `apply_chain` |
 | `inflate.rs` | own deflate decoder plus **parallel inflate** (block-boundary finder, u16 marker windows, in-order validation, sequential fallback). Reader mode is `ParallelInflate` (implements `Read`). Sink mode is `inflate_parallel_each(data, chunk, sink, release, stop)` |
-| `crypt.rs` | RC4 / AES-128 / AES-256 (R6) |
+| `crypt.rs` | RC4 / AES-128 / AES-256 (R6), with passwords (`Document::open_with`) |
+| `nav.rs` | outline, links and where they lead |
+| `text.rs`, `font/text.rs` | text of a page with the place of each character (`Renderer::text`): the interpreter runs the page with `Interp.text` set and draws nothing. `PageText` has words, lines, carets and `find` (ignores case, accents and line breaks) |
 | `content.rs` | content-stream lexer; `OpStream` trait; `produce` / `PipedOps` lex on a producer thread for contents ≥ 256 KB |
 | `image.rs` | `decode_image` and `decode_image_cancellable`; `RowConv`; box-filter downsampling while decoding; `convert_parallel` (sink-mode parallel inflate plus parallel downsample for big Flate images); JPEG, JPX and JBIG2 |
 | `color.rs`, `function.rs` | colour spaces, PDF functions (types 0, 2, 3, 4) |
@@ -114,6 +118,39 @@ What `render/canvas.rs` handles:
 - `corpeti info <pdf>`.
 - `corpeti bench-inflate <pdf>` compares zlib-rs, own sequential and own
   parallel inflate.
+
+- `corpeti text <pdf> <page>` prints the text of a page.
+
+### Viewer `crates/viewer/src`
+
+winit and softbuffer (Wayland shared memory), no toolkit: it draws its own
+header, sidebar, search box and scrollbar.
+
+| File | Purpose |
+|---|---|
+| `view.rs` | where we are: a page and an offset, so only visible pages are measured |
+| `pool.rs` | two threads that draw pages, with cancel and prefetch; one that reads text; search in four, told in page order; copying |
+| `app.rs` | input, modes, selection, search, drawing of everything |
+| `paint.rs` | fonts, shapes, icons, highlights |
+| `pinch.rs` | touchpad pinch, straight from the Wayland protocol |
+| `recent.rs` | recent files and their place, `~/.local/state/corpeti-pdf/recent` |
+| `main.rs` | window, clipboard, test modes |
+
+- `tools/install.sh` builds and installs it in `~/.local`. Without `--default`
+  the desktop entry must not list `application/pdf`: where the user has set no
+  default, that alone makes it the default app.
+- The clipboard connection opens after the first complete frame, not at the
+  first copy: Wayland drops copies from a connection that has seen no input.
+- Tests without a screen: `corpeti-pdf --snapshot OUT.ppm 1200x800@1 FILE
+  [ACTION...]` with `point=X,Y`, `drag=X,Y`, `copy`, `find=TEXT`, `enter`,
+  `scroll=`, `click=`, `wait=MS`... A `copy` that prints `None` may just mean
+  that the drag began on blank paper: look at the picture.
+- `--exercise FILE` scrolls and prints frame times; `CORPETI_TRACE=1` prints
+  every frame. `mutter --headless --virtual-monitor 2560x1600@120` under
+  `dbus-run-session` gives a real compositor, and its
+  `org.gnome.Mutter.RemoteDesktop` interface real input.
+- Measured (2560x1600 at 120 Hz): page complete 25–29 ms after launch, 28 MB,
+  no CPU while idle, 8.3 ms between frames (worst 9.8), 0.7 ms to draw one.
 
 ### Examples (`cargo run --release --example X`)
 
@@ -265,10 +302,15 @@ python3 bench/corpus.py ~/projects/corpeti-bench/corpus/pdfjs/test/pdfs \
 
 | | 2026-12-19 first run | now |
 |---|---|---|
-| similar to poppler | 742 | 847 |
-| different | 355 | 253 |
+| similar to poppler | 742 | 887 |
+| different | 355 | 213 |
 | panics in the engine / hangs | 3 / 0 | 0 / 0 |
 | does not open (password or damaged) | 16 | 16 |
+
+`python3 bench/arbiter.py DIR WORK` asks Ghostscript about the files where we
+differ from poppler. `python3 bench/text.py DIR` compares words with pdftotext
+(101 of 1131 pages share under 80%; many are poppler's fault, or text outside
+the page, which we leave out).
 
 "CRASH" in the report includes the CLI's own exit on a missing password or
 page. "Different" does not mean wrong: poppler fails many JBIG2, JPEG 2000 and
@@ -290,6 +332,10 @@ anything. Only page 1 is checked.
 
 ## 5. Latest work
 
+- Viewer with selection, copying and search. Clips of a page no longer cut its
+  annotations.
+- JPEG 2000 is decoded at the resolution shown, and big images only where they
+  are in sight.
 - Knockout groups and the vendored tiny-skia 0.12.0 Hue/Color fix are
   committed. `validate_blend.py` now passes all checks with maximum channel
   error 2.5. Non-isolated knockout still assumes a transparent backdrop, and
@@ -310,17 +356,18 @@ anything. Only page 1 is checked.
 ## 6. Known failure points (by priority)
 
 1. **Corpus differences not yet explained or fixed** (§3e). Known real ones:
-   - vertical text with fallback fonts is misplaced
-     (`vertical_rotated_fallback_glyphs`);
-   - substitutes wider than the PDF's widths overlap (`bug1671312_*`);
-   - clipping to text with CFF CID fonts (`text_clip_cff_cid`);
-   - an xref table with junk inside loses objects (`filled-background`);
-   - black image in `issue6931_reduced`, filled shapes in `issue13561_reduced`,
-     blank `issue14200`;
-   - CalRGB/CalGray and transfer functions are ignored or approximate;
-   - `issue19517` takes 6.8 s.
+   - substitutes wider than the PDF's widths overlap (`bug1671312_*`), and
+     `issue4934` wants a system font (Impact) that we don't look for;
+   - Arabic presentation forms are copied as such, so that searching for
+     typed Arabic misses them;
+   - not looked at yet: issue18032, issue11740_reduced, bug2082236,
+     IndexedCS_negative_and_high, bug1650302_reduced, rc_annotation,
+     resetform_parent, issue13316_reduced, issue19695, ThuluthFeatures,
+     bug1844583, perf_transparency_groups;
+   - slow: a clip mask covers the whole page even for a small clip
+     (`bug1978317`, about 1 s), `issue16263` decodes one image 40 times.
 2. **Memory use** remains an issue on large images, dense paths and
-   the 30k-font stress case. Use the latest measurements in
+   the 30k-font stress case, and zooming far into abismo (1.5 GB). Use the latest measurements in
    [the Arena comparison](bench/ARENA.md) for the first two.
 3. **Patterns and shadings still go through tiny-skia.** The tile is sampled
    over the whole bounding box and then sampled again through the path (63% of
@@ -341,10 +388,9 @@ anything. Only page 1 is checked.
 - Faster deflate block finder (parallel inflate is about 1.7–2.8 GB/s now;
   sequential is about 300–414 MB/s).
 - Speed up infinito, abismo, ovillo and oraculo.
-- **Viewer GUI**: progressive/tiled rendering, cancel on navigation, prefetch
-  neighbouring pages, a tile cache. The GPU belongs here, for compositing, pan
-  and zoom; page rendering is dominated by parsing and inflate, and starting a
-  GPU context may cost more than an ordinary page (1.5 to 20 ms).
+- **Viewer**: pinch has not been tried with real fingers; two pages side by
+  side, printing, notes and forms are missing. Scrolling needs no GPU here;
+  it may pay on Android.
 - **Portability:**
   - ARM NEON paths;
   - macOS and Windows (`Source::release` is unix-only; Windows needs

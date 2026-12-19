@@ -9,6 +9,5 @@ Exec=@BIN@/corpeti-pdf %f
 Icon=corpeti-pdf
 Terminal=false
 Categories=Office;Viewer;
-MimeType=application/pdf;
 StartupWMClass=corpeti-pdf
 StartupNotify=false
