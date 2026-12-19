@@ -26,6 +26,42 @@ pub struct ResourceCache {
     pub(crate) impostors: Mutex<ImpostorCache>,
     pub(crate) glyphs: Mutex<GlyphCache>,
     pub(crate) shadings: Mutex<ShadingCache>,
+    pub(crate) tiles: Mutex<TileCache>,
+    /// Mean color of each colored tiling pattern.
+    pub(crate) averages: Mutex<HashMap<ObjRef, [u8; 4]>>,
+}
+
+/// Rendered cells of colored tiling patterns.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct TileKey {
+    pub id: ObjRef,
+    pub tw: u32,
+    pub th: u32,
+    pub fine: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct TileCache {
+    /// Most recent last.
+    list: Vec<(TileKey, Arc<tiny_skia::Pixmap>)>,
+}
+
+const TILE_BUDGET: usize = 64 << 20;
+
+impl TileCache {
+    pub(crate) fn get(&mut self, k: &TileKey) -> Option<Arc<tiny_skia::Pixmap>> {
+        let i = self.list.iter().position(|e| e.0 == *k)?;
+        let e = self.list.remove(i);
+        let v = e.1.clone();
+        self.list.push(e);
+        Some(v)
+    }
+    pub(crate) fn put(&mut self, k: TileKey, v: Arc<tiny_skia::Pixmap>) {
+        self.list.push((k, v));
+        while self.list.len() > 256 || self.list.len() > 1 && self.list.iter().map(|e| e.1.data().len()).sum::<usize>() > TILE_BUDGET {
+            self.list.remove(0);
+        }
+    }
 }
 
 /// Shadings that took long to draw, as drawn: a mesh is often used twice on

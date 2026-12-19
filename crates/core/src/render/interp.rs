@@ -3,6 +3,7 @@
 use super::canvas::{Canvas, IRect, LayerKind, SoftMask};
 use super::path::{Seg, UPath};
 use super::ResourceCache;
+use rayon::prelude::*;
 use crate::color::ColorSpace;
 use crate::content::{ContentLexer, OpStream};
 use crate::document::Document;
@@ -140,6 +141,8 @@ pub struct Interp<'a> {
     no_color: bool,
     ops: u64,
     cancelled: bool,
+    /// Drawing a tile at several times the resolution it is seen at.
+    fine: bool,
     device_rect: Rect,
 }
 
@@ -202,6 +205,7 @@ impl<'a> Interp<'a> {
             no_color: false,
             ops: 0,
             cancelled: false,
+            fine: false,
             device_rect: Rect::new(pr.x as f64, pr.y as f64, (pr.x + pr.w) as f64, (pr.y + pr.h) as f64),
         }
     }
@@ -713,6 +717,7 @@ impl<'a> Interp<'a> {
                 return;
             }
         }
+        let (true_w, true_alpha) = (dev_w, alpha);
         // Thin strokes: draw at least ~1px but keep the ink (alpha) proportional.
         if dev_w < 1.0 {
             if dev_w > 0.0 {
@@ -752,7 +757,7 @@ impl<'a> Interp<'a> {
             let Some(dp) = path.to_device(&ctm, &self.device_rect) else { return };
             let mut st = tiny_skia::Stroke { width: dev_w as f32, miter_limit: self.gs.miter as f32, line_cap: self.gs.cap, line_join: self.gs.join, dash: None };
             st.dash = dash;
-            if self.gs.blend == BlendMode::SourceOver && dev_w > 1.0 {
+            if self.gs.blend == BlendMode::SourceOver && true_w > 0.0 {
                 let dashed = st.dash.as_ref().map(|d| dp.dash(d, 1.0));
                 let line = match &dashed {
                     Some(Some(p)) => p,
@@ -760,10 +765,11 @@ impl<'a> Interp<'a> {
                     None => &dp,
                 };
                 st.dash = None;
+                st.width = true_w as f32;
                 let Some(outline) = line.stroke(&st, 1.0) else { return };
                 let u = UPath::from_skia(&outline);
                 let b = u.device_bounds(&Matrix::IDENTITY);
-                self.canvas.fill_solid(&u, &Matrix::IDENTITY, IRect::from_rect(&b), false, self.gs.stroke.rgb, alpha, sm.as_ref());
+                self.canvas.fill_solid(&u, &Matrix::IDENTITY, IRect::from_rect(&b), false, self.gs.stroke.rgb, true_alpha, sm.as_ref());
                 return;
             }
             self.canvas.stroke_path(&dp, &paint, &st, sm.as_ref(), Transform::identity());
@@ -1405,28 +1411,64 @@ impl<'a> Interp<'a> {
                 return Some(canvas.into_pixmap().take());
             }
         }
-        // Many cells: render one cell (XStep x YStep in pattern space) into a tile, repeat it.
-        let tw = (cw.ceil() as u32).clamp(1, 4096);
-        let th = (ch.ceil() as u32).clamp(1, 4096);
-        let tile = self.render_cell(&s, paint_type, bbox, xstep, ystep, tw, th)?;
-        // Tile pixel (i, j) -> pattern space (bbox.x0 + i * xstep / tw, bbox.y0 + j * ystep / th) -> device.
-        let cell_to_dev = Matrix::new(xstep / tw as f64, 0.0, 0.0, ystep / th as f64, bbox.x0, bbox.y0).then(m);
-        // Shade the area by sampling the tile.
-        let Some(inv) = cell_to_dev.invert() else { return None };
-        let (twi, thi) = (tw as i64, th as i64);
-        let td = tile.data();
-        for y in 0..area.h {
-            let py = area.y as f64 + y as f64 + 0.5;
-            for x in 0..area.w {
-                let px = area.x as f64 + x as f64 + 0.5;
-                let (u, v) = inv.apply(px, py);
-                let iu = (u.floor() as i64).rem_euclid(twi);
-                let iv = (v.floor() as i64).rem_euclid(thi);
-                let s = ((iv * twi + iu) * 4) as usize;
-                let o = ((y * area.w + x) * 4) as usize;
-                out[o..o + 4].copy_from_slice(&td[s..s + 4]);
+        // Many cells: render one into a tile and repeat it. Unless the tile
+        // falls exactly on the pixel grid it is drawn finer than needed and
+        // each pixel averages 4x4 samples of it. Inside such a tile, single
+        // samples do: the outer average smooths them.
+        let near = |v: f64| (v - v.round()).abs() < 1e-3;
+        let on_grid = vy.abs() < 1e-6 && ux.abs() < 1e-6 && near(cw) && near(ch) || vx.abs() < 1e-6 && uy.abs() < 1e-6 && near(cw) && near(ch);
+        let k = if on_grid || self.fine { 1 } else if cw * ch < 250_000.0 { 4 } else { 2 };
+        let size = |v: f64| ((v * k as f64 - 1e-3).ceil().max(1.0) as u32).min(4096);
+        let (tw, th) = (size(cw), size(ch));
+        let key = pid.filter(|_| paint_type == 1).map(|id| super::TileKey { id, tw, th, fine: k > 1 || self.fine });
+        let hit = key.and_then(|k| self.cache.tiles.lock().get(&k));
+        let tile = match hit {
+            Some(t) => t,
+            None => {
+                let fine = self.fine;
+                self.fine = fine || k > 1;
+                let t = self.render_cell(&s, paint_type, bbox, xstep, ystep, tw, th);
+                self.fine = fine;
+                let t = Arc::new(t?);
+                if self.cancelled || (self.cancel)() {
+                    self.cancelled = true;
+                    return None;
+                }
+                if let Some(k) = key {
+                    self.cache.tiles.lock().put(k, t.clone());
+                }
+                t
             }
-        }
+        };
+        // Device -> cells, whose fractions (times 2^32) wrap by themselves.
+        let Some(inv) = Matrix::new(xstep, 0.0, 0.0, ystep, bbox.x0, bbox.y0).then(m).invert() else { return None };
+        let fix = |v: f64| ((v - v.floor()) * 4294967296.0) as u64 as u32;
+        let texels = tile.data().as_chunks::<4>().0;
+        let step = 1.0 / k as f64;
+        let (du, dv) = (fix(inv.a * step), fix(inv.b * step));
+        let n = (k * k) as u16;
+        out.par_chunks_mut(area.w as usize * 4).enumerate().with_min_len(8).for_each(|(y, row)| {
+            let mut sums = vec![[0u16; 4]; area.w as usize];
+            for j in 0..k {
+                let py = area.y as f64 + y as f64 + (j as f64 + 0.5) * step;
+                let (u, v) = inv.apply(area.x as f64 + 0.5 * step, py);
+                let (mut u, mut v) = (fix(u), fix(v));
+                for s in &mut sums {
+                    for _ in 0..k {
+                        let i = (v as u64 * th as u64 >> 32) * tw as u64 + (u as u64 * tw as u64 >> 32);
+                        let t = texels[i as usize];
+                        for c in 0..4 {
+                            s[c] += t[c] as u16;
+                        }
+                        u = u.wrapping_add(du);
+                        v = v.wrapping_add(dv);
+                    }
+                }
+            }
+            for (d, s) in row.as_chunks_mut::<4>().0.iter_mut().zip(&sums) {
+                *d = s.map(|s| ((s + n / 2) / n) as u8);
+            }
+        });
         Some(out)
     }
 
@@ -1454,6 +1496,7 @@ impl<'a> Interp<'a> {
             let cancel = self.cancel;
             let mut sub = Interp::new(self.doc, self.cache, canvas, ctm, cancel);
             sub.depth = self.depth + 1;
+            sub.fine = self.fine;
             if paint_type == 2 {
                 sub.gs.fill = self.gs.fill.clone();
                 sub.gs.fill.pattern = None;
@@ -1490,16 +1533,9 @@ impl<'a> Interp<'a> {
 
     /// Average premultiplied color of one pattern cell.
     fn pattern_average(&mut self, s: &Arc<Stream>, pid: Option<ObjRef>, paint_type: i64) -> Option<[u8; 4]> {
-        thread_local! {
-            static AVG: std::cell::RefCell<std::collections::HashMap<(usize, ObjRef), [u8; 4]>> = Default::default();
-        }
-        let doc_key = self.doc as *const Document as usize;
-        if paint_type == 1 {
-            if let Some(r) = pid {
-                if let Some(v) = AVG.with(|m| m.borrow().get(&(doc_key, r)).copied()) {
-                    return Some(v);
-                }
-            }
+        let key = pid.filter(|_| paint_type == 1);
+        if let Some(v) = key.and_then(|k| self.cache.averages.lock().get(&k).copied()) {
+            return Some(v);
         }
         let d = &s.dict;
         let bbox = d.get("BBox").and_then(|o| self.doc.resolve(o).f64_array()).and_then(|v| Rect::from_slice(&v))?;
@@ -1518,11 +1554,9 @@ impl<'a> Interp<'a> {
             }
         }
         let cnt = (n * n) as u64;
-        let v = [(acc[0] / cnt) as u8, (acc[1] / cnt) as u8, (acc[2] / cnt) as u8, (acc[3] / cnt) as u8];
-        if paint_type == 1 {
-            if let Some(r) = pid {
-                AVG.with(|m| m.borrow_mut().insert((doc_key, r), v));
-            }
+        let v = acc.map(|a| ((a + cnt / 2) / cnt) as u8);
+        if let Some(k) = key {
+            self.cache.averages.lock().insert(k, v);
         }
         Some(v)
     }
