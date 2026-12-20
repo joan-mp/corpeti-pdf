@@ -14,7 +14,7 @@ repository, branch master, no remote); the installed viewer
 | PDF Arena v2, overall by its formula (our own measurement) | 97.9; next 89.3 |
 | Its 15 speed tests | 4.08 s in all; next 8.32 s; first on 7, typically 1.09x the best |
 | Conformance / hostile files / broken at random | 33 of 33 / 18 of 18 / 150 of 150 |
-| pdf.js corpus, 1,132 files | 890 like poppler, 210 differ (many of them poppler's fault), 16 don't open (password or damaged), no panics or hangs |
+| pdf.js corpus, 1,132 files | 890 like poppler, 210 differ (many of them poppler's fault), 16 don't open (see 5. below), no panics in the engine, no hangs |
 | Tests | 91 core, 19 viewer |
 
 The arena's published times are from an Apple M1 Pro, ours from this laptop:
@@ -45,7 +45,11 @@ possible methods cannot exist; say so plainly, and do not claim otherwise.
 3. Turned images (2.5 ns a pixel), soft masks and groups (1.4),
    `Canvas::draw_mask` (one thread, whole layer).
 4. cebolla and others take 2 to 4 times the CPU time of the best reader.
-5. Real files: section 6. Other systems (ARM, macOS, Windows, Android): section 7.
+5. `BrotliDecode`, the newer compression for PDF, is missing: such files don't
+   open (`Brotli-Prototype-FileA` in the corpus). Of the 16 that don't, 8 want a
+   password and 5 don't open in poppler either; `PDFBOX-3148-2-fuzzed` and
+   `poppler-937-0-fuzzed` do there, and were not looked at.
+6. Real files: section 6. Other systems (ARM, macOS, Windows, Android): section 7.
 
 **Beware:** a few drawing choices depend on how a page is divided into parts
 (`Drawn::insert`, `used` in `interp.rs`: a form or pattern seen before is taken
