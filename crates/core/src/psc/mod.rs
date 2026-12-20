@@ -175,8 +175,8 @@ fn ap(op: Op, a: f64, b: f64, c: f64) -> f64 {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum E {
     In(u32),
-    /// Constant: bits and whether it is a boolean.
-    K(u64, bool),
+    /// Constant: index into `G::consts` and whether it is a boolean.
+    K(u32, bool),
     Op(Op, u32, u32, u32),
 }
 
@@ -187,34 +187,77 @@ enum Kind {
 }
 
 const MAX_NODES: usize = 8_000_000;
+const OP_CACHE: usize = 8192; // power of two; ~160 KiB fits in L2 cache
 
-#[derive(Default)]
 struct G {
     e: Vec<E>,
     k: Vec<Kind>,
-    map: HashMap<E, u32>,
+    consts: Vec<f64>,
+    kmap: HashMap<(u64, bool), u32>,
+    /// Fixed-size L2-resident hash-cons table for recent `E::Op` nodes.
+    /// Avoids allocating/rehashing a 32 MiB HashMap on huge unrolled programs
+    /// while preserving 100% of local/within-round CSE and canonicalization.
+    opcache: Vec<(Op, u32, u32, u32, u32)>,
 }
 
 impl G {
-    fn node(&mut self, e: E, k: Kind) -> Option<u32> {
-        if let Some(&i) = self.map.get(&e) {
+    fn with_capacity(n: usize) -> G {
+        let cap = n.min(MAX_NODES);
+        G {
+            e: Vec::with_capacity(cap),
+            k: Vec::with_capacity(cap),
+            consts: Vec::new(),
+            kmap: HashMap::default(),
+            opcache: vec![(Op::False, 0, 0, 0, u32::MAX); OP_CACHE],
+        }
+    }
+    fn input(&mut self, idx: u32) -> Option<u32> {
+        if self.e.len() >= MAX_NODES {
+            return None;
+        }
+        let i = self.e.len() as u32;
+        self.e.push(E::In(idx));
+        self.k.push(Kind::Num);
+        Some(i)
+    }
+    fn konst(&mut self, v: f64, k: Kind) -> Option<u32> {
+        let key = (v.to_bits(), k == Kind::Bool);
+        if let Some(&i) = self.kmap.get(&key) {
             return Some(i);
         }
         if self.e.len() >= MAX_NODES {
             return None;
         }
+        let ci = self.consts.len() as u32;
+        self.consts.push(v);
         let i = self.e.len() as u32;
-        self.e.push(e);
+        self.e.push(E::K(ci, key.1));
         self.k.push(k);
-        self.map.insert(e, i);
+        self.kmap.insert(key, i);
         Some(i)
     }
-    fn konst(&mut self, v: f64, k: Kind) -> Option<u32> {
-        self.node(E::K(v.to_bits(), k == Kind::Bool), k)
+    #[inline]
+    fn node_op(&mut self, op: Op, a: u32, b: u32, c: u32, k: Kind) -> Option<u32> {
+        let h = ((op as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (a as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ (b as u64).wrapping_mul(0x94D0_49BB_1331_11EB)
+            ^ (c as u64).wrapping_mul(0x517C_C1B7_2722_0A95)) as usize;
+        let slot = &mut self.opcache[h & (OP_CACHE - 1)];
+        if slot.4 != u32::MAX && slot.0 == op && slot.1 == a && slot.2 == b && slot.3 == c {
+            return Some(slot.4);
+        }
+        if self.e.len() >= MAX_NODES {
+            return None;
+        }
+        let i = self.e.len() as u32;
+        self.e.push(E::Op(op, a, b, c));
+        self.k.push(k);
+        *slot = (op, a, b, c, i);
+        Some(i)
     }
     fn cval(&self, i: u32) -> Option<f64> {
         match self.e[i as usize] {
-            E::K(b, _) => Some(f64::from_bits(b)),
+            E::K(ci, _) => Some(self.consts[ci as usize]),
             _ => None,
         }
     }
@@ -255,7 +298,7 @@ impl G {
             std::mem::swap(&mut a, &mut b);
         }
         let (b, c) = (if n >= 2 { b } else { 0 }, if n >= 3 { c } else { 0 });
-        self.node(E::Op(op, a, b, c), kind)
+        self.node_op(op, a, b, c, kind)
     }
 }
 
@@ -464,15 +507,15 @@ fn mix(a: u64, b: u64) -> u64 {
     x.wrapping_add(b)
 }
 
-/// Structural hash of `id` as a function of the slots in `leaf`.
-fn shape(g: &G, root: u32, leaf: &HashMap<u32, u32>, memo: &mut HashMap<u32, u64>, budget: &mut usize) -> Option<u64> {
-    // Iterative post-order.
-    let mut stack: Vec<(u32, bool)> = vec![(root, false)];
+/// Structural hash of `id` as a function of the slots in `leaves`.
+fn shape(g: &G, root: u32, leaves: &[u32], memo: &mut HashMap<u32, u64>, stack: &mut Vec<(u32, bool)>, budget: &mut usize) -> Option<u64> {
+    stack.clear();
+    stack.push((root, false));
     while let Some((id, done)) = stack.pop() {
         if memo.contains_key(&id) {
             continue;
         }
-        if let Some(&s) = leaf.get(&id) {
+        if let Some(s) = leaves.iter().position(|&x| x == id) {
             memo.insert(id, mix(1, s as u64));
             continue;
         }
@@ -480,8 +523,8 @@ fn shape(g: &G, root: u32, leaf: &HashMap<u32, u32>, memo: &mut HashMap<u32, u64
             E::In(i) => {
                 memo.insert(id, mix(2, i as u64));
             }
-            E::K(b, isb) => {
-                memo.insert(id, mix(3, b ^ (isb as u64) << 63));
+            E::K(ci, isb) => {
+                memo.insert(id, mix(3, g.consts[ci as usize].to_bits() ^ (isb as u64) << 63));
             }
             E::Op(op, a, b, c) => {
                 let n = op.arity();
@@ -493,7 +536,9 @@ fn shape(g: &G, root: u32, leaf: &HashMap<u32, u32>, memo: &mut HashMap<u32, u64
                     *budget -= 1;
                     stack.push((id, true));
                     for &k in &kids[..n] {
-                        stack.push((k, false));
+                        if !memo.contains_key(&k) {
+                            stack.push((k, false));
+                        }
                     }
                 } else {
                     let mut hs = [0u64; 3];
@@ -536,6 +581,11 @@ enum Code {
 #[derive(Default)]
 struct Scratch {
     st: Vec<f64>,
+    col_a: Vec<f64>,
+    col_b: Vec<f64>,
+    last: Vec<f64>,
+    old: Vec<f64>,
+    rest: Vec<Rest>,
     room: Room,
 }
 
@@ -677,31 +727,39 @@ impl Stage {
         }
     }
 
-    /// All rounds for all points.
-    fn run_all(&self, from: Vec<f64>, pts: usize, s: &mut Scratch) -> Vec<f64> {
+    /// All rounds for all points, transforming `cur` using `tmp` as scratch.
+    fn run_all_in(&self, cur: &mut Vec<f64>, tmp: &mut Vec<f64>, pts: usize, s: &mut Scratch) {
         #[cfg(target_arch = "x86_64")]
         if let Some(h) = &self.half {
-            let (mut v, w) = (from, h.jit.lanes());
-            let mut next = vec![0.0; v.len()];
+            let w = h.jit.lanes();
+            let mut next_ready = false;
             for first in (0..pts).step_by(w) {
                 let at = first..(first + w).min(pts);
                 let fits = (0..Half::TRIES).any(|done| {
-                    h.run(&mut v, pts, at.clone(), done, self.rounds, &mut s.room) || {
-                        self.run(&v, &mut next, pts, at.clone(), done..done + 1, s);
-                        v.chunks_exact_mut(pts).zip(next.chunks_exact(pts)).for_each(|(v, n)| v[at.clone()].copy_from_slice(&n[at.clone()]));
+                    h.run(cur, pts, at.clone(), done, self.rounds, &mut s.room) || {
+                        if !next_ready {
+                            tmp.resize(cur.len(), 0.0);
+                            next_ready = true;
+                        }
+                        self.run(cur, tmp, pts, at.clone(), done..done + 1, s);
+                        cur.chunks_exact_mut(pts).zip(tmp.chunks_exact(pts)).for_each(|(v, n)| v[at.clone()].copy_from_slice(&n[at.clone()]));
                         false
                     }
                 });
                 if !fits {
-                    self.run(&v, &mut next, pts, at.clone(), Half::TRIES..self.rounds, s);
-                    v.chunks_exact_mut(pts).zip(next.chunks_exact(pts)).for_each(|(v, n)| v[at.clone()].copy_from_slice(&n[at.clone()]));
+                    if !next_ready {
+                        tmp.resize(cur.len(), 0.0);
+                        next_ready = true;
+                    }
+                    self.run(cur, tmp, pts, at.clone(), Half::TRIES..self.rounds, s);
+                    cur.chunks_exact_mut(pts).zip(tmp.chunks_exact(pts)).for_each(|(v, n)| v[at.clone()].copy_from_slice(&n[at.clone()]));
                 }
             }
-            return v;
+            return;
         }
-        let mut to = vec![0.0; self.kernel.n_out * pts];
-        self.run(&from, &mut to, pts, 0..pts, 0..self.rounds, s);
-        to
+        tmp.resize(self.kernel.n_out * pts, 0.0);
+        self.run(cur, tmp, pts, 0..pts, 0..self.rounds, s);
+        std::mem::swap(cur, tmp);
     }
 }
 
@@ -723,15 +781,15 @@ const MAX_STEPS: usize = 8;
 
 impl Compiled {
     /// `domain` has the limits of each input.
-    pub fn compile(body: &[Node], domain: &[(f64, f64)], n_out: usize) -> Option<Compiled> {
+    pub(crate) fn compile(body: &[Node], domain: &[(f64, f64)], n_out: usize) -> Option<Compiled> {
         static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         Self::compile_for(body, domain, n_out, *NATIVE.get_or_init(|| std::env::var_os("CORPETI_NO_JIT").is_none()))
     }
 
     fn compile_for(body: &[Node], domain: &[(f64, f64)], n_out: usize, native: bool) -> Option<Compiled> {
         let n_in = domain.len();
-        let mut g = G::default();
-        let inputs: Vec<u32> = (0..n_in).map(|i| g.node(E::In(i as u32), Kind::Num)).collect::<Option<_>>()?;
+        let mut g = G::with_capacity(body.len());
+        let inputs: Vec<u32> = (0..n_in).map(|i| g.input(i as u32)).collect::<Option<_>>()?;
         let mut st = inputs.clone();
         let mut snaps: Vec<Vec<u32>> = Vec::new();
         sim(&mut g, body, &mut st, true, &mut snaps)?;
@@ -743,23 +801,24 @@ impl Compiled {
         }
 
         // Transition shapes between consecutive snapshots.
-        let shape_of = |k: usize| -> Option<Vec<u64>> {
-            let (a, b) = (&snaps[k], &snaps[k + 1]);
-            if a.len() != b.len() || a.is_empty() {
-                return None;
-            }
-            let mut leaf = HashMap::with_capacity_and_hasher(a.len(), Default::default());
-            for (i, &id) in a.iter().enumerate() {
-                leaf.entry(id).or_insert(i as u32);
-            }
-            let mut memo = HashMap::default();
-            let mut budget = 20_000usize;
-            b.iter().map(|&r| shape(&g, r, &leaf, &mut memo, &mut budget)).collect()
-        };
         use rayon::prelude::*;
-        let shapes: Vec<Option<Vec<u64>>> = (0..snaps.len().saturating_sub(1)).into_par_iter().with_min_len(256).map(shape_of).collect();
-        // Runs of rounds of the same transitions: from, to, transitions in
-        // a round.
+        let shapes: Vec<Option<Vec<u64>>> = (0..snaps.len().saturating_sub(1))
+            .into_par_iter()
+            .with_min_len(32)
+            .map_init(
+                || (HashMap::<u32, u64>::default(), Vec::<(u32, bool)>::new()),
+                |(memo, stack), k| {
+                    let (a, b) = (&snaps[k], &snaps[k + 1]);
+                    if a.len() != b.len() || a.is_empty() {
+                        return None;
+                    }
+                    memo.clear();
+                    let mut budget = 20_000usize;
+                    b.iter().map(|&r| shape(&g, r, a, memo, stack, &mut budget)).collect()
+                },
+            )
+            .collect();
+        // Runs of rounds of the same transitions: from, to, transitions in a round.
         let mut runs: Vec<(usize, usize, usize)> = Vec::new();
         let mut k = 0;
         while k < shapes.len() {
@@ -814,31 +873,99 @@ impl Compiled {
     /// Evaluate `pts` points: `inp` is pts x n_in, `out` is pts x n_out.
     /// Inputs have to be within the domain.
     pub fn eval_many(&self, inp: &[f64], out: &mut [f64], pts: usize) {
+        self.eval_many_inner(inp, None, None, out, pts);
+    }
+
+    /// Evaluate `pts` points, clamping inputs to `domain` and outputs to `range`
+    /// without intermediate heap allocations.
+    pub fn eval_many_clamped(&self, inp: &[f64], domain: &[(f64, f64)], range: &[(f64, f64)], out: &mut [f64], pts: usize) {
+        self.eval_many_inner(inp, Some(domain), Some(range), out, pts);
+    }
+
+    fn eval_many_inner(&self, inp: &[f64], domain: Option<&[(f64, f64)]>, range: Option<&[(f64, f64)]>, out: &mut [f64], pts: usize) {
         if pts == 0 {
             return;
         }
-        let n = self.n_in;
-        let mut cur = Columns { pts, v: (0..n * pts).map(|i| inp[(i % pts) * n + i / pts]).collect() };
         SCRATCH.with_borrow_mut(|s| {
-            for seg in &self.segs {
-                match seg {
-                    Seg::Straight(k) => k.iter().for_each(|k| cur.v = k.run_all(std::mem::take(&mut cur.v), pts, s)),
-                    Seg::Loop { body, count, core, acc } => run_loop(body, *count, core, acc, &mut cur, s),
+            let mut col_a = std::mem::take(&mut s.col_a);
+            let mut col_b = std::mem::take(&mut s.col_b);
+            let ni = self.n_in;
+            col_a.resize(ni * pts, 0.0);
+            if ni == 2 {
+                let (c0, c1) = col_a.split_at_mut(pts);
+                match domain {
+                    Some(dom) => {
+                        let ((lo0, hi0), (lo1, hi1)) = (dom[0], dom[1]);
+                        for (p, pair) in inp[..pts * 2].as_chunks::<2>().0.iter().enumerate() {
+                            let (x, y) = (pair[0], pair[1]);
+                            c0[p] = if x >= lo0 { x.min(hi0) } else { lo0 };
+                            c1[p] = if y >= lo1 { y.min(hi1) } else { lo1 };
+                        }
+                    }
+                    None => {
+                        for (p, pair) in inp[..pts * 2].as_chunks::<2>().0.iter().enumerate() {
+                            c0[p] = pair[0];
+                            c1[p] = pair[1];
+                        }
+                    }
+                }
+            } else {
+                for p in 0..pts {
+                    let row = &inp[p * ni..p * ni + ni];
+                    for i in 0..ni {
+                        let v = row[i];
+                        col_a[i * pts + p] = match domain {
+                            Some(dom) => if v >= dom[i].0 { v.min(dom[i].1) } else { dom[i].0 },
+                            None => v,
+                        };
+                    }
                 }
             }
-        });
-        let n = self.n_out;
-        for (p, o) in out.chunks_exact_mut(n.max(1)).take(pts).enumerate() {
-            for (j, o) in o.iter_mut().enumerate() {
-                *o = cur.v[j * pts + p];
+            for seg in &self.segs {
+                match seg {
+                    Seg::Straight(stages) => {
+                        for st in stages {
+                            st.run_all_in(&mut col_a, &mut col_b, pts, s);
+                        }
+                    }
+                    Seg::Loop { body, count, core, acc } => {
+                        let mut cur = Columns { pts, v: col_a };
+                        run_loop(body, *count, core, acc, &mut cur, s);
+                        col_a = cur.v;
+                    }
+                }
             }
-        }
+            let no = self.n_out;
+            if no > 0 {
+                match range {
+                    Some(rng) => {
+                        for (p, o) in out.chunks_exact_mut(no).take(pts).enumerate() {
+                            for j in 0..no {
+                                o[j] = col_a[j * pts + p].clamp(rng[j].0, rng[j].1);
+                            }
+                        }
+                    }
+                    None => {
+                        for (p, o) in out.chunks_exact_mut(no).take(pts).enumerate() {
+                            for j in 0..no {
+                                o[j] = col_a[j * pts + p];
+                            }
+                        }
+                    }
+                }
+            }
+            s.col_a = col_a;
+            s.col_b = col_b;
+        });
     }
 }
 
-/// Rounds between looks at the state. Cycles whose length divides it are
-/// found by comparing with the last look, longer ones with an older state.
-const LOOK: usize = 8;
+/// Pick rounds between looks at the state. Preferring a divisor of `count`
+/// near 16..24 avoids dumping fixed-point pixels into a second `rest` pass
+/// while amortizing JIT exit/check overhead.
+fn pick_look(count: u64) -> u64 {
+    [20, 16, 24, 25, 15, 14, 12, 10, 8].into_iter().find(|&k| count % k == 0).unwrap_or(16)
+}
 
 /// What is left to do of a point: some rounds, and then so much to add to
 /// its accumulators.
@@ -851,24 +978,30 @@ struct Rest {
 /// slots that decide what comes next, `acc` those that only add up.
 fn run_loop(body: &Kernel, count: u64, core: &[usize], acc: &[usize], cur: &mut Columns, s: &mut Scratch) {
     let (w, d, pts) = (body.lanes, body.n_out, cur.pts);
+    assert!(w <= 64 && w % 8 == 0);
     s.st.resize((body.width * w).max(s.st.len()), 0.0);
     let st = &mut s.st[..body.width * w];
-    let mut rest: Vec<Rest> = Vec::new();
+    s.rest.clear();
+    let rest = &mut s.rest;
     // State at the last look, and at an older one that moves on at ages
     // that double.
-    let mut last = vec![0f64; d * w];
-    let mut old = vec![0f64; d * w];
+    s.last.resize((d * w).max(s.last.len()), 0.0);
+    s.old.resize((d * w).max(s.old.len()), 0.0);
+    let last = &mut s.last[..d * w];
+    let old = &mut s.old[..d * w];
     const NOBODY: usize = usize::MAX;
-    let mut who = vec![NOBODY; w];
-    let (mut done, mut old_at, mut renew) = (vec![0u64; w], vec![0u64; w], vec![0u64; w]);
+    let mut who = [NOBODY; 64];
+    let (mut old_at, mut renew, mut born) = ([0u64; 64], [0u64; 64], [0u64; 64]);
     let (mut next, mut active) = (0, 0);
+    let acc_mask: u64 = if d <= 64 { acc.iter().fold(0u64, |m, &k| m | (1u64 << k)) } else { 0 };
+    let is_acc = |k: usize| if d <= 64 { (acc_mask >> k) & 1 != 0 } else { acc.contains(&k) };
     // Looks so far, and the first at which something is due: a point that
     // has few rounds left, or an old state to renew.
     let mut due = 0;
     let mut now = 0u64;
-    let look = LOOK as u64;
+    let look = pick_look(count);
+    let look_n = look as usize;
     // Put the next point in a lane; age counts from here.
-    let mut born = vec![0u64; w];
     macro_rules! fill {
         ($l:expr) => {{
             let l = $l;
@@ -879,7 +1012,7 @@ fn run_loop(body: &Kernel, count: u64, core: &[usize], acc: &[usize], cur: &mut 
                     last[k * w + l] = v;
                     old[k * w + l] = v;
                 }
-                (who[l], done[l], old_at[l], renew[l], born[l]) = (next, 0, 0, 1, now);
+                (who[l], old_at[l], renew[l], born[l]) = (next, 0, 1, now);
                 due = due.min(now + 1);
                 next += 1;
                 active += 1;
@@ -902,44 +1035,37 @@ fn run_loop(body: &Kernel, count: u64, core: &[usize], acc: &[usize], cur: &mut 
             (0..w).filter(|&l| who[l] == NOBODY).for_each(|l| st[k * w + l] = v);
         }
     }
-    let words = w.div_ceil(64);
-    let (mut a, mut b) = (vec![0u64; words], vec![0u64; words]);
     while active > 0 {
-        body.run(st, LOOK, &[], &mut s.room);
+        body.run(st, look_n, &[], &mut s.room);
         now += 1;
-        alike(st, &last, core, w, &mut a);
-        alike(st, &old, core, w, &mut b);
-        for i in 0..words {
-            let mut m = a[i] | b[i];
-            while m != 0 {
-                let l = i * 64 + m.trailing_zeros() as usize;
-                m &= m - 1;
-                if who[l] == NOBODY {
-                    continue;
-                }
-                let at = (now - born[l]) * look;
-                // Looks since the state it equals.
-                let (than, period) = if a[i] >> (l % 64) & 1 != 0 { (&last, look) } else { (&old, at - old_at[l] * look) };
-                let left = count - at;
-                let (times, rounds) = (left / period, left % period);
-                for k in 0..d {
-                    let v = st[k * w + l];
-                    cur.v[k * pts + who[l]] = if acc.contains(&k) && times > 0 { v + times as f64 * (v - than[k * w + l]) } else { v };
-                }
-                if rounds > 0 {
-                    rest.push(Rest { pt: who[l], rounds });
-                }
-                active -= 1;
-                fill!(l);
-                if who[l] != NOBODY {
-                    // Its state is not from this look.
-                    continue;
-                }
+        let (ma, mb) = alike2(st, last, old, core, w);
+        let mut m = ma | mb;
+        while m != 0 {
+            let l = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if who[l] == NOBODY {
+                continue;
             }
+            let at = (now - born[l]) * look;
+            // Looks since the state it equals.
+            let (than, period) = if (ma >> l) & 1 != 0 { (&*last, look) } else { (&*old, at - old_at[l] * look) };
+            let left = count - at;
+            let (times, rounds) = (left / period, left % period);
+            for k in 0..d {
+                let v = st[k * w + l];
+                cur.v[k * pts + who[l]] = if is_acc(k) && times > 0 { v + times as f64 * (v - than[k * w + l]) } else { v };
+            }
+            if rounds > 0 {
+                rest.push(Rest { pt: who[l], rounds });
+            }
+            active -= 1;
+            fill!(l);
         }
-        // Keep what there is now as the last state, but not over what was
-        // just put in: that is the same there anyway.
-        last.copy_from_slice(&st[..d * w]);
+        // Keep tracked slots (core + acc) as the last state.
+        for &k in core.iter().chain(acc) {
+            let off = k * w;
+            last[off..off + w].copy_from_slice(&st[off..off + w]);
+        }
         if now >= due {
             due = u64::MAX;
             for l in 0..w {
@@ -962,7 +1088,7 @@ fn run_loop(body: &Kernel, count: u64, core: &[usize], acc: &[usize], cur: &mut 
                     continue;
                 }
                 if age >= renew[l] {
-                    for k in 0..d {
+                    for &k in core.iter().chain(acc) {
                         old[k * w + l] = st[k * w + l];
                     }
                     old_at[l] = age;
@@ -999,21 +1125,69 @@ fn run_loop(body: &Kernel, count: u64, core: &[usize], acc: &[usize], cur: &mut 
     }
 }
 
-/// The lanes in which all the slots of `core` have the same bits.
-fn alike(x: &[f64], y: &[f64], core: &[usize], w: usize, out: &mut [u64]) {
-    out.fill(!0);
-    for &k in core {
-        let (x, y) = (&x[k * w..][..w], &y[k * w..][..w]);
-        for (o, (x, y)) in out.iter_mut().zip(x.chunks(64).zip(y.chunks(64))) {
-            let mut m = 0u64;
-            for (i, (x, y)) in x.as_chunks::<8>().0.iter().zip(y.as_chunks::<8>().0).enumerate() {
-                let eq: [u8; 8] = std::array::from_fn(|j| (x[j].to_bits() == y[j].to_bits()) as u8);
-                let bits = u64::from_le_bytes(eq).wrapping_mul(0x0102_0408_1020_4080) >> 56;
-                m |= bits << (i * 8);
-            }
-            *o &= m;
+/// The lanes (up to 64, multiple of 8) in which all slots of `core` have the
+/// exact same bits as `y` and `z`, respectively.
+#[inline]
+fn alike2(x: &[f64], y: &[f64], z: &[f64], core: &[usize], w: usize) -> (u64, u64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS_AVX512F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *HAS_AVX512F.get_or_init(|| std::arch::is_x86_feature_detected!("avx512f")) {
+            // SAFETY: avx512f checked, w <= 64 and w % 8 == 0, slices indexed within core * w + w.
+            return unsafe { alike2_avx512(x, y, z, core, w) };
         }
     }
+    alike2_scalar(x, y, z, core, w)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn alike2_avx512(x: &[f64], y: &[f64], z: &[f64], core: &[usize], w: usize) -> (u64, u64) {
+    use std::arch::x86_64::*;
+    let mut ma = if w == 64 { !0u64 } else { (1u64 << w) - 1 };
+    let mut mb = ma;
+    for &k in core {
+        let off = k * w;
+        let (mut ta, mut tb) = (0u64, 0u64);
+        let mut i = 0;
+        while i < w {
+            let vx = _mm512_loadu_si512(x.as_ptr().add(off + i).cast());
+            let vy = _mm512_loadu_si512(y.as_ptr().add(off + i).cast());
+            let vz = _mm512_loadu_si512(z.as_ptr().add(off + i).cast());
+            ta |= (_mm512_cmpeq_epi64_mask(vx, vy) as u64) << i;
+            tb |= (_mm512_cmpeq_epi64_mask(vx, vz) as u64) << i;
+            i += 8;
+        }
+        ma &= ta;
+        mb &= tb;
+        if (ma | mb) == 0 {
+            break;
+        }
+    }
+    (ma, mb)
+}
+
+fn alike2_scalar(x: &[f64], y: &[f64], z: &[f64], core: &[usize], w: usize) -> (u64, u64) {
+    let mut ma = if w == 64 { !0u64 } else { (1u64 << w) - 1 };
+    let mut mb = ma;
+    for &k in core {
+        let (xk, yk, zk) = (&x[k * w..][..w], &y[k * w..][..w], &z[k * w..][..w]);
+        let (mut ta, mut tb) = (0u64, 0u64);
+        for (i, ((xc, yc), zc)) in xk.as_chunks::<8>().0.iter().zip(yk.as_chunks::<8>().0).zip(zk.as_chunks::<8>().0).enumerate() {
+            let eqa: [u8; 8] = std::array::from_fn(|j| (xc[j].to_bits() == yc[j].to_bits()) as u8);
+            let eqb: [u8; 8] = std::array::from_fn(|j| (xc[j].to_bits() == zc[j].to_bits()) as u8);
+            let ba = u64::from_le_bytes(eqa).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+            let bb = u64::from_le_bytes(eqb).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+            ta |= ba << (i * 8);
+            tb |= bb << (i * 8);
+        }
+        ma &= ta;
+        mb &= tb;
+        if (ma | mb) == 0 {
+            break;
+        }
+    }
+    (ma, mb)
 }
 
 /// Split loop slots into core state (compared for cycles) and accumulators

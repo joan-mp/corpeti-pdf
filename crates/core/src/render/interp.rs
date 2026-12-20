@@ -1173,7 +1173,7 @@ impl<'a> Interp<'a> {
     /// Tables for a transfer function or one per component. None: identity.
     fn transfer(&self, tr: &Object) -> Option<[[u8; 256]; 3]> {
         let table = |o: &Object| -> Option<[u8; 256]> {
-            let f = Function::parse(self.doc, o)?;
+            let f = Function::parse_arc(self.doc, o)?;
             (f.n_in() == 1).then(|| std::array::from_fn(|i| {
                 let mut v = [0.0];
                 f.eval(&[i as f64 / 255.0], &mut v);
@@ -2425,12 +2425,12 @@ impl<'a> Interp<'a> {
             }
             None => [0.0, 0.0, 0.0],
         };
-        let transfer = sm.get("TR").and_then(|t| {
-            let t = self.doc.resolve(t);
+        let transfer = sm.get("TR").and_then(|raw| {
+            let t = self.doc.resolve(raw);
             if t.as_name() == Some(b"Identity") {
                 return None;
             }
-            let f = Function::parse(self.doc, &t)?;
+            let f = Function::parse_arc(self.doc, raw)?;
             Some((0..256).map(|i| {
                 let mut o = [0.0];
                 f.eval(&[i as f64 / 255.0], &mut o);

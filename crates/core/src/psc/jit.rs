@@ -139,7 +139,41 @@ impl Jit {
         let truth = |v: usize| v >= l.n_in && l.ins[v - l.n_in].p.truth();
         let (nums, masks) = (allocate(l, |v| !truth(v)), allocate(l, truth));
         let need = nums.count.max(l.outs.len());
-        let groups = (1..=8).rev().find(|g| need <= VALUES / g && masks.count <= 7 / g).unwrap_or(1);
+
+        // Count loop-invariant constant uses so we can hoist the hottest ones
+        // into spare ZMM registers outside the loop.
+        let mut cuses = vec![0u32; l.consts.len()];
+        for ins in &l.ins {
+            for a in ins.args() {
+                if let A::C(idx) = *a {
+                    cuses[idx as usize] += 1;
+                }
+            }
+        }
+        let distinct_consts = cuses.iter().filter(|&&n| n > 0).count();
+        let max_g = (1..=8).rev().find(|g| need <= VALUES / g && masks.count <= 7 / g).unwrap_or(1);
+        // On tight loops, leave room for up to 4 hot constants if we still
+        // keep at least 4 independent vector groups in flight.
+        let want_hoist = if l.ins.len() <= 256 { distinct_consts.min(4) } else { 0 };
+        let groups = if want_hoist > 0 && VALUES.saturating_sub(need * max_g) < want_hoist {
+            (4..=max_g).rev().find(|g| need * g + want_hoist <= VALUES && masks.count <= 7 / g).unwrap_or(max_g)
+        } else {
+            max_g
+        };
+
+        let spare_start = need * groups;
+        let spare_regs = VALUES.saturating_sub(spare_start);
+        let mut const_reg: Vec<Option<u8>> = vec![None; l.consts.len()];
+        let mut hoisted: Vec<(usize, u8)> = Vec::new();
+        if spare_regs > 0 && distinct_consts > 0 {
+            let mut order_c: Vec<(u32, usize)> = cuses.iter().enumerate().filter(|&(_, &n)| n > 0).map(|(i, &n)| (n, i)).collect();
+            order_c.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            for (slot_i, &(_, ci)) in order_c.iter().take(spare_regs).enumerate() {
+                let reg = (spare_start + slot_i) as u8;
+                const_reg[ci] = Some(reg);
+                hoisted.push((ci, reg));
+            }
+        }
 
         // With too many truths, the last two registers pass around those that
         // live in memory, behind the numbers there.
@@ -167,7 +201,10 @@ impl Jit {
         };
         let loc = |a: A, g: usize| match a {
             A::V(v) => place(nums.of[v as usize], g),
-            A::C(c) => Loc::Mem(RCX, c as i32 * size, true),
+            A::C(ci) => match const_reg[ci as usize] {
+                Some(r) => Loc::Reg(r),
+                None => Loc::Mem(RCX, ci as i32 * size, true),
+            },
             A::T(t) => Loc::Mem(RDX, t as i32 * size, true),
         };
         let kreg = |a: A, g: usize| match a {
@@ -197,6 +234,9 @@ impl Jit {
         };
         for s in 0..l.n_in {
             (0..groups).for_each(|g| put(&mut c, place(s as u32, g), slot(s, g)));
+        }
+        for &(ci, reg) in &hoisted {
+            c.mov(reg, Loc::Mem(RCX, ci as i32 * size, true));
         }
         // What rounding is set to goes behind all else in the room, and then
         // comes the one that goes towards zero.
@@ -253,7 +293,11 @@ impl Jit {
                 let x = |j: usize| loc(ins.a[j], g);
                 match ins.p {
                     P::Add | P::Sub | P::Mul | P::Div | P::Max => {
-                        let a = c.reg(x(0), TMP[1]);
+                        let (mut a_loc, mut b_loc) = (x(0), x(1));
+                        if matches!(ins.p, P::Add | P::Mul) && matches!(a_loc, Loc::Mem(..)) && matches!(b_loc, Loc::Reg(_)) {
+                            std::mem::swap(&mut a_loc, &mut b_loc);
+                        }
+                        let a = c.reg(a_loc, TMP[1]);
                         let o = match ins.p {
                             P::Add => ADD,
                             P::Sub => SUB,
@@ -261,7 +305,7 @@ impl Jit {
                             P::Div => DIV,
                             _ => MAX,
                         };
-                        c.op(o, d, a, x(1));
+                        c.op(o, d, a, b_loc);
                     }
                     P::Neg | P::Abs => {
                         let a = c.reg(x(0), TMP[1]);
@@ -284,13 +328,21 @@ impl Jit {
                         c.evex(BLEND, d, other, x(1), k, false);
                     }
                     P::Fma | P::Fnma => {
-                        // 213: d = b * d + c. 231: d = a * b + d.
-                        let (f213, f231) = if ins.p == P::Fma { (0xA8, 0xB8) } else { (0xAC, 0xBC) };
+                        // 132: d = d * rm + src (or src - d * rm).
+                        // 213: d = src * d + rm (or rm - src * d).
+                        // 231: d = src * rm + d (or d - src * rm).
+                        let (f132, f213, f231) = if ins.p == P::Fma { (0x98, 0xA8, 0xB8) } else { (0x9C, 0xAC, 0xBC) };
                         let (mut a, mut b, z) = (x(0), x(1), x(2));
                         if matches!(a, Loc::Mem(..)) || b == Loc::Reg(d) {
                             std::mem::swap(&mut a, &mut b);
                         }
-                        if z == Loc::Reg(d) || (a != Loc::Reg(d) && matches!(b, Loc::Mem(..))) {
+                        if z == Loc::Reg(d) {
+                            let a = c.reg(a, TMP[1]);
+                            c.op((f231, 2, 1), d, a, b);
+                        } else if a == Loc::Reg(d) && matches!(b, Loc::Mem(..)) {
+                            let z = c.reg(z, TMP[1]);
+                            c.op((f132, 2, 1), d, z, b);
+                        } else if a != Loc::Reg(d) && matches!(b, Loc::Mem(..)) {
                             let a = c.reg(a, TMP[1]);
                             c.mov(d, z);
                             c.op((f231, 2, 1), d, a, b);

@@ -84,17 +84,18 @@ fn once(body: &Lin, columns: &[Whole], state: &[Whole]) -> Option<(Lin, Vec<Whol
             A::C(c) => Whole::of(body.consts[c as usize]),
             A::T(t) => Some(columns[t as usize]),
         };
-        // A quotient: times the inverse, and without its fraction. Both at
-        // once, rounded towards zero where only whole numbers are left.
+        // A quotient: times the inverse (rounded toward zero by MXCSR in Half),
+        // then truncated via `vrndscaleps` (non-destructive 2-op sequence, zero
+        // UNIT/-UNIT constant registers needed).
         if let (P::Mul, A::C(c), Some(x)) = (ins.p, ins.a[1], get(0)) {
             let m = (1.0 / body.consts[c as usize]).round();
             let next = body.ins.get(i + 1).filter(|q| q.p == P::Trunc && q.a[0] == A::V((n + i) as u32) && uses(n + i) == 1);
             if next.is_some() && m >= 2.0 && body.consts[c as usize] == (1.0 / m).next_up() {
                 let inverse = inverse(m, x)?;
                 let k = out.consts.len() as u32;
-                out.consts.extend([inverse, UNIT, -UNIT]);
-                out.ins.push(I { p: P::Fma, a: [ins.a[0], A::C(k), A::C(k + 1)] });
-                out.ins.push(I { p: P::Add, a: [A::V((n + i) as u32), A::C(k + 2), A::C(0)] });
+                out.consts.push(inverse);
+                out.ins.push(I { p: P::Mul, a: [ins.a[0], A::C(k), A::C(0)] });
+                out.ins.push(I { p: P::Trunc, a: [A::V((n + i) as u32), A::C(0), A::C(0)] });
                 known.extend([None, Some(Whole { lo: 0.0, hi: (x.hi / m).floor(), neg: false })]);
                 quotients.push((n + i + 1, ins.a[0], m));
                 continue;

@@ -57,6 +57,28 @@ impl Function {
         Self::parse_depth(doc, obj, 0)
     }
 
+    /// Parse a PDF function, caching indirect functions by object reference on `doc`.
+    pub fn parse_arc(doc: &Document, obj: &Object) -> Option<Arc<Function>> {
+        Self::parse_arc_depth(doc, obj, 0)
+    }
+
+    fn parse_arc_depth(doc: &Document, obj: &Object, depth: u32) -> Option<Arc<Function>> {
+        if depth > 16 {
+            return None;
+        }
+        let key = obj.as_ref().or_else(|| obj.as_stream().and_then(|s| s.id));
+        if let Some(id) = key {
+            if let Some(hit) = doc.functions.lock().get(&id) {
+                return hit.clone();
+            }
+        }
+        let parsed = Self::parse_depth(doc, obj, depth).map(Arc::new);
+        if let Some(id) = key {
+            doc.functions.lock().insert(id, parsed.clone());
+        }
+        parsed
+    }
+
     fn parse_depth(doc: &Document, obj: &Object, depth: u32) -> Option<Function> {
         if depth > 16 {
             return None;
@@ -64,7 +86,7 @@ impl Function {
         let obj = doc.resolve(obj);
         if let Object::Array(a) = &obj {
             let fs: Vec<Arc<Function>> =
-                a.iter().filter_map(|f| Self::parse_depth(doc, f, depth + 1).map(Arc::new)).collect();
+                a.iter().filter_map(|f| Self::parse_arc_depth(doc, f, depth + 1)).collect();
             if fs.is_empty() {
                 return None;
             }
@@ -119,7 +141,7 @@ impl Function {
                 let funcs: Vec<Arc<Function>> = fo
                     .as_array()?
                     .iter()
-                    .map(|f| Self::parse_depth(doc, f, depth + 1).map(Arc::new))
+                    .map(|f| Self::parse_arc_depth(doc, f, depth + 1))
                     .collect::<Option<_>>()?;
                 let bounds = r("Bounds").and_then(|o| o.f64_array()).unwrap_or_default();
                 let encode =
@@ -164,25 +186,11 @@ impl Function {
 
     /// Evaluate `pts` points at once: `inp` is pts x n_in, `out` is pts x n_out.
     pub fn eval_many(&self, inp: &[f64], out: &mut [f64], pts: usize) {
-        let (ni, no) = (self.n_in(), self.n_out());
         if let Function::PostScript { domain, range, fast: Some(c), .. } = self {
-            let mut clamped = inp[..pts * ni].to_vec();
-            for p in 0..pts {
-                for i in 0..ni {
-                    let v = &mut clamped[p * ni + i];
-                    // Not a number: the lower limit.
-                    *v = if *v >= domain[i].0 { v.min(domain[i].1) } else { domain[i].0 };
-                }
-            }
-            c.eval_many(&clamped, out, pts);
-            for p in 0..pts {
-                for j in 0..no {
-                    let v = &mut out[p * no + j];
-                    *v = v.clamp(range[j].0, range[j].1);
-                }
-            }
+            c.eval_many_clamped(inp, domain, range, out, pts);
             return;
         }
+        let (ni, no) = (self.n_in(), self.n_out());
         for p in 0..pts {
             self.eval(&inp[p * ni..p * ni + ni], &mut out[p * no..p * no + no]);
         }

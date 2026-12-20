@@ -219,14 +219,14 @@ impl ColorSpace {
                     b"Separation" => {
                         let name = a.get(1).and_then(|o| o.as_name()).unwrap_or(b"");
                         let alt = Self::parse_depth(doc, a.get(2)?, resources, depth + 1).unwrap_or(ColorSpace::Gray);
-                        let func = a.get(3).and_then(|f| Function::parse(doc, f)).map(Arc::new);
+                        let func = a.get(3).and_then(|f| Function::parse_arc(doc, f));
                         Some(ColorSpace::Separation { alt: Arc::new(alt), func, none: name == b"None", all: name == b"All" })
                     }
                     b"DeviceN" => {
                         let names = doc.resolve(a.get(1)?);
                         let n = names.as_array().map(|x| x.len()).unwrap_or(1).max(1);
                         let alt = Self::parse_depth(doc, a.get(2)?, resources, depth + 1).unwrap_or(ColorSpace::Gray);
-                        let func = a.get(3).and_then(|f| Function::parse(doc, f)).map(Arc::new);
+                        let func = a.get(3).and_then(|f| Function::parse_arc(doc, f));
                         Some(ColorSpace::DeviceN { n, alt: Arc::new(alt), func })
                     }
                     b"Pattern" => {

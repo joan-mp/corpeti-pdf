@@ -151,34 +151,82 @@ impl Lower {
     }
     fn range_of(&self, p: P, a: &[A; 3]) -> Range {
         let r = |i: usize| self.range(a[i]);
-        let hull = |v: &[f64], int: bool| {
-            let lo = v.iter().copied().fold(f64::INFINITY, f64::min);
-            let hi = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            if lo.is_finite() && hi.is_finite() && !v.iter().any(|x| x.is_nan()) {
+        let hull2 = |lo: f64, hi: f64, int: bool| {
+            if lo.is_finite() && hi.is_finite() {
                 let r = Range { lo, hi, int };
                 Range { int: r.exact(), ..r }
             } else {
                 Range::ANY
             }
         };
-        let products = |x: Range, y: Range| [x.lo * y.lo, x.lo * y.hi, x.hi * y.lo, x.hi * y.hi];
-        match p {
-            P::Add => hull(&[r(0).lo + r(1).lo, r(0).hi + r(1).hi], r(0).int && r(1).int),
-            P::Sub => hull(&[r(0).lo - r(1).hi, r(0).hi - r(1).lo], r(0).int && r(1).int),
-            P::Mul => hull(&products(r(0), r(1)), r(0).int && r(1).int),
-            P::Fma => {
-                let m = hull(&products(r(0), r(1)), r(0).int && r(1).int);
-                hull(&[m.lo + r(2).lo, m.hi + r(2).hi], m.int && r(2).int)
+        let mul_range = |x: Range, y: Range| {
+            let p0 = x.lo * y.lo;
+            let p1 = x.lo * y.hi;
+            let p2 = x.hi * y.lo;
+            let p3 = x.hi * y.hi;
+            if p0.is_nan() || p1.is_nan() || p2.is_nan() || p3.is_nan() {
+                return Range::ANY;
             }
-            P::Sqrt if r(0).lo >= 0.0 => hull(&[0.0, r(0).hi.sqrt()], false),
-            P::Max => hull(&[r(0).lo.max(r(1).lo), r(0).hi.max(r(1).hi)], r(0).int && r(1).int),
-            P::Abs => hull(&[if r(0).lo <= 0.0 && r(0).hi >= 0.0 { 0.0 } else { r(0).lo.abs() }, r(0).mag(), r(0).lo.abs().min(r(0).mag())], r(0).int),
-            P::Neg => hull(&[-r(0).lo, -r(0).hi], r(0).int),
-            P::Floor => hull(&[r(0).lo.floor(), r(0).hi.floor()], true),
-            P::Ceil => hull(&[r(0).lo.ceil(), r(0).hi.ceil()], true),
-            P::Trunc => hull(&[r(0).lo.trunc(), r(0).hi.trunc()], true),
-            P::Even => hull(&[r(0).lo.round_ties_even(), r(0).hi.round_ties_even()], true),
-            P::Sel => hull(&[r(1).lo, r(2).lo, r(1).hi, r(2).hi], r(1).int && r(2).int),
+            let lo = p0.min(p1).min(p2).min(p3);
+            let hi = p0.max(p1).max(p2).max(p3);
+            hull2(lo, hi, x.int && y.int)
+        };
+        match p {
+            P::Add => {
+                let (x, y) = (r(0), r(1));
+                hull2(x.lo + y.lo, x.hi + y.hi, x.int && y.int)
+            }
+            P::Sub => {
+                let (x, y) = (r(0), r(1));
+                hull2(x.lo - y.hi, x.hi - y.lo, x.int && y.int)
+            }
+            P::Mul => mul_range(r(0), r(1)),
+            P::Fma => {
+                let m = mul_range(r(0), r(1));
+                let z = r(2);
+                hull2(m.lo + z.lo, m.hi + z.hi, m.int && z.int)
+            }
+            P::Sqrt => {
+                let x = r(0);
+                if x.lo >= 0.0 {
+                    hull2(0.0, x.hi.sqrt(), false)
+                } else {
+                    Range::ANY
+                }
+            }
+            P::Max => {
+                let (x, y) = (r(0), r(1));
+                hull2(x.lo.max(y.lo), x.hi.max(y.hi), x.int && y.int)
+            }
+            P::Abs => {
+                let x = r(0);
+                let lo = if x.lo <= 0.0 && x.hi >= 0.0 { 0.0 } else { x.lo.abs().min(x.hi.abs()) };
+                hull2(lo, x.mag(), x.int)
+            }
+            P::Neg => {
+                let x = r(0);
+                hull2(-x.hi, -x.lo, x.int)
+            }
+            P::Floor => {
+                let x = r(0);
+                hull2(x.lo.floor(), x.hi.floor(), true)
+            }
+            P::Ceil => {
+                let x = r(0);
+                hull2(x.lo.ceil(), x.hi.ceil(), true)
+            }
+            P::Trunc => {
+                let x = r(0);
+                hull2(x.lo.trunc(), x.hi.trunc(), true)
+            }
+            P::Even => {
+                let x = r(0);
+                hull2(x.lo.round_ties_even(), x.hi.round_ties_even(), true)
+            }
+            P::Sel => {
+                let (x, y) = (r(1), r(2));
+                hull2(x.lo.min(y.lo), x.hi.max(y.hi), x.int && y.int)
+            }
             _ => Range::ANY,
         }
     }
@@ -438,34 +486,43 @@ impl Lin {
     /// `known`.
     pub(super) fn build(g: &G, leaves: &[u32], known: &[Range], roots: &[u32]) -> Option<Lin> {
         let n_in = leaves.len();
-        let mut l = Lower { out: Lin { n_in, ..Lin::default() }, ranges: known.to_vec(), known: HashMap::default() };
-        let mut at: HashMap<u32, A> = HashMap::default();
+        let cap = g.e.len();
+        let mut ranges = Vec::with_capacity(n_in + cap);
+        ranges.extend_from_slice(known);
+        let mut l = Lower {
+            out: Lin { n_in, consts: Vec::new(), ins: Vec::with_capacity(cap), outs: Vec::with_capacity(roots.len()) },
+            ranges,
+            known: HashMap::default(),
+        };
+        let mut at = vec![Z; cap];
         for (i, &id) in leaves.iter().enumerate() {
-            at.entry(id).or_insert(A::V(i as u32));
+            if at[id as usize] == Z {
+                at[id as usize] = A::V(i as u32);
+            }
         }
         let zero = l.k(0.0);
         for &id in leaves {
             if g.k[id as usize] == Kind::Bool {
-                if let A::V(i) = at[&id] {
+                if let A::V(i) = at[id as usize] {
                     if (i as usize) < n_in {
                         let v = l.emit(P::Ne, &[A::V(i), zero]);
-                        at.insert(id, v);
+                        at[id as usize] = v;
                     }
                 }
             }
         }
-        let mut stack: Vec<(u32, bool)> = Vec::new();
+        let mut stack: Vec<(u32, bool)> = Vec::with_capacity(64);
         for &r in roots {
             stack.push((r, false));
             while let Some((id, done)) = stack.pop() {
-                if at.contains_key(&id) {
+                if at[id as usize] != Z {
                     continue;
                 }
                 match g.e[id as usize] {
                     E::In(_) => return None,
-                    E::K(b, _) => {
-                        let v = l.k(f64::from_bits(b));
-                        at.insert(id, v);
+                    E::K(ci, _) => {
+                        let v = l.k(g.consts[ci as usize]);
+                        at[id as usize] = v;
                     }
                     E::Op(op, a, b, c) => {
                         let kids = [a, b, c];
@@ -473,14 +530,16 @@ impl Lin {
                         if done {
                             let mut x = [Z; 3];
                             for i in 0..n {
-                                x[i] = at[&kids[i]];
+                                x[i] = at[kids[i] as usize];
                             }
                             let v = l.op(g, op, kids, x);
-                            at.insert(id, v);
+                            at[id as usize] = v;
                         } else {
                             stack.push((id, true));
                             for &k in kids[..n].iter().rev() {
-                                stack.push((k, false));
+                                if at[k as usize] == Z {
+                                    stack.push((k, false));
+                                }
                             }
                         }
                     }
@@ -488,7 +547,7 @@ impl Lin {
             }
         }
         for &r in roots {
-            let mut v = at[&r];
+            let mut v = at[r as usize];
             if g.k[r as usize] == Kind::Bool {
                 v = l.number(v);
             }
@@ -555,31 +614,65 @@ const MAX_BACK: usize = 8;
 /// Find the loops in code that was written out round by round, where only
 /// constants change from one to the next.
 pub fn split(l: Lin, out: &mut Vec<Part>) {
-    // A value that is handed on from round to round stays where it is when
-    // as many rounds are taken at once.
-    let once = roll(&l, 1);
-    let rolled = match &once {
-        Some((_, back @ 2..)) => roll(&l, *back).or(once),
-        _ => once,
-    };
-    match rolled.map(|r| r.0) {
-        Some([pre, Part::Table { body, table, count }, post]) => {
-            for (p, last) in [(pre, false), (post, true)] {
-                let Part::Once(l) = p else { unreachable!() };
-                split(l, out);
-                if !last {
-                    out.push(Part::Table { body: body.clone(), table: table.clone(), count });
-                }
-            }
+    let rolled = roll_best(&l);
+    match rolled {
+        Some([Part::Once(pre), Part::Table { body, table, count }, Part::Once(post)]) => {
+            split(pre, out);
+            out.push(Part::Table { body, table, count });
+            split(post, out);
         }
         _ => out.push(Part::Once(l)),
     }
 }
 
-/// With `times` as many rounds in one. Also tells how far back they look.
-fn roll(l: &Lin, times: usize) -> Option<([Part; 3], usize)> {
+fn roll_best(l: &Lin) -> Option<[Part; 3]> {
     let (n, n_in) = (l.ins.len(), l.n_in);
     if n < 256 {
+        return None;
+    }
+    let same = |i: usize, p: usize| {
+        let (x, y) = (&l.ins[i], &l.ins[i + p]);
+        x.p == y.p
+            && x.args().iter().zip(y.args()).all(|(a, b)| match (a, b) {
+                (A::V(a), A::V(b)) => *b as usize == *a as usize + p || a == b,
+                (A::C(_), A::C(_)) => true,
+                _ => false,
+            })
+    };
+    let mid = n / 2;
+    let base_p = (1..=MAX_PERIOD.min(n / 8)).find(|&p| (mid..(mid + (4 * p).max(64)).min(n - p)).all(|i| same(i, p)))?;
+    // Estimate `back` from one period at `mid` so we try `base_p * back` first
+    // without building and discarding `table`/`pre`/`post` for `base_p`.
+    let mut est_back = 1usize;
+    for o in 0..base_p {
+        for (j, a) in l.ins[mid + o].args().iter().enumerate() {
+            if let (A::V(v), A::V(v2)) = (*a, l.ins[mid + o + base_p].a[j]) {
+                if v != v2 && (v as usize) < n_in + mid {
+                    let b = -(v as isize - n_in as isize - mid as isize).div_euclid(base_p as isize);
+                    if (2..=MAX_BACK as isize).contains(&b) {
+                        est_back = est_back.max(b as usize);
+                    }
+                }
+            }
+        }
+    }
+    if est_back >= 2 {
+        if let Some((parts, _)) = roll_p(l, base_p * est_back) {
+            return Some(parts);
+        }
+    }
+    let once = roll_p(l, base_p);
+    match &once {
+        Some((_, back @ 2..)) if *back != est_back => roll_p(l, base_p * *back).or(once).map(|r| r.0),
+        _ => once.map(|r| r.0),
+    }
+}
+
+/// Roll a loop with period `p`. Also tells how far back it looks.
+fn roll_p(l: &Lin, p: usize) -> Option<([Part; 3], usize)> {
+    let (n, n_in) = (l.ins.len(), l.n_in);
+    let mid = n / 2;
+    if p == 0 || mid + p >= n {
         return None;
     }
     // The same operation, with operands that moved along or stayed.
@@ -592,8 +685,6 @@ fn roll(l: &Lin, times: usize) -> Option<([Part; 3], usize)> {
                 _ => false,
             })
     };
-    let mid = n / 2;
-    let p = (1..=MAX_PERIOD.min(n / 8)).find(|&p| (mid..(mid + (4 * p).max(64)).min(n - p)).all(|i| same(i, p)))? * times;
     let mut s = mid;
     while s > 0 && same(s - 1, p) {
         s -= 1;
@@ -626,15 +717,21 @@ fn roll(l: &Lin, times: usize) -> Option<([Part; 3], usize)> {
     // Every operand does the same in every round: it stays, or comes from
     // the same distance.
     let stays = |o: usize, j: usize| matches!((l.ins[s + o].a[j], l.ins[s + o + p].a[j]), (A::V(a), A::V(b)) if a == b);
+    let mut o = 0usize;
+    let mut round_off = p;
     for i in s + p..end {
-        let o = (i - s) % p;
         for (j, a) in l.ins[i].args().iter().enumerate() {
             if let (A::V(v), A::V(first)) = (*a, l.ins[s + o].a[j]) {
-                let want = if stays(o, j) { first as usize } else { first as usize + (i - s - o) };
+                let want = if stays(o, j) { first as usize } else { first as usize + round_off };
                 if v as usize != want {
                     return None;
                 }
             }
+        }
+        o += 1;
+        if o == p {
+            o = 0;
+            round_off += p;
         }
     }
     // The state: values from outside, and results `back` rounds ago.

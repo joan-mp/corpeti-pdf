@@ -79,9 +79,9 @@ impl Shading {
         let r = |k: &str| d.get(k).map(|o| doc.resolve(o));
         let ty = r("ShadingType")?.as_i64()? as u32;
         let cs = ColorSpace::parse(doc, &r("ColorSpace")?, resources)?;
-        let func = match r("Function") {
+        let func = match d.get("Function") {
             // A shading whose function cannot be used is not painted.
-            Some(f) => Some(Arc::new(Function::parse(doc, &f).filter(|f| f.n_in() == if ty == 1 { 2 } else { 1 })?)),
+            Some(f) => Some(Function::parse_arc(doc, f).filter(|f| f.n_in() == if ty == 1 { 2 } else { 1 })?),
             None => None,
         };
         let background = r("Background").and_then(|o| o.f64_array()).map(|v| cs.to_rgb(&v));
@@ -168,55 +168,67 @@ impl Shading {
                 let Some(finv) = matrix.invert() else { return false };
                 let full = inv.then(&finv);
                 let ncs = self.cs.n_comps().clamp(1, 16);
-                // Enough points at a time to keep whole vectors busy.
-                let rows = (4096 / w.max(1)).max(1);
-                out.par_chunks_mut(w * 4 * rows).enumerate().for_each(|(task, line)| {
-                    if cancel() {
-                        return;
-                    }
-                    // Gather the points inside the domain, evaluate them in bulk.
-                    let mut cols: Vec<usize> = Vec::with_capacity(w * rows);
-                    let mut inp: Vec<f64> = Vec::with_capacity(w * rows * 2);
-                    for row in 0..line.len() / (w * 4) {
-                        let py = rect.y as f64 + (task * rows + row) as f64 + 0.5;
-                        for col in 0..w {
-                            let px = rect.x as f64 + col as f64 + 0.5;
-                            let (sx, sy) = inv.apply(px, py);
-                            let (u, v) = full.apply(px, py);
-                            if u < domain[0] || u > domain[1] || v < domain[2] || v > domain[3] || !inside_bbox(sx, sy) {
-                                continue;
-                            }
-                            cols.push(row * w + col);
-                            inp.push(u);
-                            inp.push(v);
+                // Balance parallel work-stealing across rows with uneven cost
+                // (e.g. fractals) while keeping strips wide enough to saturate SIMD.
+                let rows = (1536 / w.max(1)).max(1);
+                out.par_chunks_mut(w * 4 * rows).enumerate().for_each_init(
+                    || (Vec::<usize>::new(), Vec::<f64>::new(), Vec::<f64>::new()),
+                    |(cols, inp, o), (task, line)| {
+                        if cancel() {
+                            return;
                         }
-                    }
-                    if cols.is_empty() {
-                        return;
-                    }
-                    let n = cols.len();
-                    let comps: Vec<f64> = match &self.func {
-                        Some(f) => {
-                            let no = f.n_out().max(1);
-                            let mut o = vec![0.0; n * no];
-                            f.eval_many(&inp, &mut o, n);
-                            if no == ncs {
-                                o
+                        cols.clear();
+                        inp.clear();
+                        // Gather the points inside the domain, evaluate them in bulk.
+                        for row in 0..line.len() / (w * 4) {
+                            let py = rect.y as f64 + (task * rows + row) as f64 + 0.5;
+                            for col in 0..w {
+                                let px = rect.x as f64 + col as f64 + 0.5;
+                                let (sx, sy) = inv.apply(px, py);
+                                let (u, v) = full.apply(px, py);
+                                if u < domain[0] || u > domain[1] || v < domain[2] || v > domain[3] || !inside_bbox(sx, sy) {
+                                    continue;
+                                }
+                                cols.push(row * w + col);
+                                inp.push(u);
+                                inp.push(v);
+                            }
+                        }
+                        if cols.is_empty() {
+                            return;
+                        }
+                        let n = cols.len();
+                        let (no, stride) = match &self.func {
+                            Some(f) => {
+                                let no = f.n_out().max(1);
+                                o.resize(n * no, 0.0);
+                                f.eval_many(inp, o, n);
+                                (no, no)
+                            }
+                            None => {
+                                o.clear();
+                                o.resize(n * ncs, 0.0);
+                                (ncs, ncs)
+                            }
+                        };
+                        let mut tmp = [0.0f64; 16];
+                        for (p, &col) in cols.iter().enumerate() {
+                            let c = if no == ncs {
+                                self.cs.to_rgb(&o[p * stride..p * stride + ncs])
                             } else {
-                                (0..n * ncs).map(|i| if i % ncs < no { o[(i / ncs) * no + i % ncs] } else { 0.0 }).collect()
-                            }
+                                let m = no.min(ncs);
+                                tmp[..m].copy_from_slice(&o[p * stride..p * stride + m]);
+                                tmp[m..ncs].fill(0.0);
+                                self.cs.to_rgb(&tmp[..ncs])
+                            };
+                            let off = col * 4;
+                            line[off] = (c[0] * 255.0 + 0.5) as u8;
+                            line[off + 1] = (c[1] * 255.0 + 0.5) as u8;
+                            line[off + 2] = (c[2] * 255.0 + 0.5) as u8;
+                            line[off + 3] = 255;
                         }
-                        None => (0..n).flat_map(|_| std::iter::repeat(0.0).take(ncs)).collect(),
-                    };
-                    for (p, &col) in cols.iter().enumerate() {
-                        let c = self.cs.to_rgb(&comps[p * ncs..p * ncs + ncs]);
-                        let o = col * 4;
-                        line[o] = (c[0] * 255.0 + 0.5) as u8;
-                        line[o + 1] = (c[1] * 255.0 + 0.5) as u8;
-                        line[o + 2] = (c[2] * 255.0 + 0.5) as u8;
-                        line[o + 3] = 255;
-                    }
-                });
+                    },
+                );
                 true
             }
             Kind::Axial { coords, domain, extend } => {
