@@ -604,6 +604,16 @@ impl<'p> RowConv<'p> {
         d0 + v * (d1 - d0) / maxv
     }
 
+    /// What becomes of each value of images with one component, premultiplied.
+    fn colors(&self) -> Option<Vec<[u8; 4]>> {
+        let mut t = self.single_lut.clone()?;
+        if let Some(&[(from, to), ..]) = self.p.color_key.as_deref() {
+            t.iter_mut().zip(0..).filter(|(_, raw)| (from..=to).contains(raw)).for_each(|(c, _)| *c = [0; 4]);
+        }
+        premultiply(t.as_flattened_mut(), self.opaque);
+        Some(t)
+    }
+
     fn raw_at(&self, row: &[u8], idx: usize) -> u32 {
         match self.bpc {
             8 => row[idx] as u32,
@@ -646,16 +656,17 @@ impl<'p> RowConv<'p> {
             }
         } else if let Some(lut) = &self.single_lut {
             if bpc == 8 {
-                for x in 0..w {
-                    rgba_row[x * 4..x * 4 + 4].copy_from_slice(&lut[row[x] as usize]);
+                let lut: &[[u8; 4]; 256] = lut.first_chunk().unwrap();
+                for (o, &v) in rgba_row.as_chunks_mut().0.iter_mut().zip(&row[..w]) {
+                    *o = lut[v as usize];
                 }
             } else if bpc < 8 {
-                let per = 8 / bpc;
-                let mask = (1u8 << bpc) - 1;
-                for x in 0..w {
-                    let b = row[x / per];
-                    let shift = 8 - bpc * (x % per + 1);
-                    rgba_row[x * 4..x * 4 + 4].copy_from_slice(&lut[((b >> shift) & mask) as usize]);
+                let px = &mut rgba_row.as_chunks_mut().0[..w];
+                match bpc {
+                    1 => unpack::<1, 8>(row, lut, px),
+                    2 => unpack::<2, 4>(row, lut, px),
+                    4 => unpack::<4, 2>(row, lut, px),
+                    _ => (0..w).for_each(|x| px[x] = lut[self.raw_at(row, x) as usize]),
                 }
             } else {
                 for x in 0..w {
@@ -691,6 +702,19 @@ impl<'p> RowConv<'p> {
     }
 }
 
+/// Pixels out of a table, with `PER` of them in a byte.
+fn unpack<const BITS: usize, const PER: usize>(row: &[u8], lut: &[[u8; 4]], px: &mut [[u8; 4]]) {
+    let lut: &[[u8; 4]] = &lut[..1 << BITS];
+    let of = |b: u8, i: usize| lut[(b >> (8 - BITS * (i + 1))) as usize & ((1 << BITS) - 1)];
+    let (whole, rest) = px.as_chunks_mut::<PER>();
+    for (o, &b) in whole.iter_mut().zip(row) {
+        *o = std::array::from_fn(|i| of(b, i));
+    }
+    for (i, o) in rest.iter_mut().enumerate() {
+        *o = of(row[whole.len()], i);
+    }
+}
+
 /// Averages source pixels over those of the output. Rows are added up as they
 /// come, and only once per output row along it.
 struct Shrink<'a> {
@@ -702,6 +726,97 @@ struct Shrink<'a> {
     rgba: Vec<u8>,
     sums: Vec<u16>,
     rows: u32,
+    bits: Option<Bits>,
+    planes: Option<Planes>,
+}
+
+/// Images of bytes that stand for colors: each channel is added up by itself.
+struct Planes {
+    /// For each one that differs from others what the bytes stand for, and the
+    /// sums of a row.
+    each: Vec<([u8; 256], Vec<u16>)>,
+    /// Which of those red, green, blue and alpha are.
+    of: [usize; 4],
+}
+
+impl Planes {
+    fn new(conv: &RowConv) -> Option<Planes> {
+        if conv.bpc != 8 {
+            return None;
+        }
+        let colors = conv.colors()?;
+        let mut each: Vec<([u8; 256], Vec<u16>)> = Vec::new();
+        let of = std::array::from_fn(|c| {
+            let t = std::array::from_fn(|i| colors[i][c]);
+            each.iter().position(|e| e.0 == t).unwrap_or_else(|| {
+                each.push((t, vec![0; conv.w]));
+                each.len() - 1
+            })
+        });
+        Some(Planes { each, of })
+    }
+
+    fn add(&mut self, row: &[u8]) {
+        for (table, sums) in &mut self.each {
+            let mut done = 0;
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi", target_feature = "avx512bw"))]
+            // SAFETY: the block is only there with these instructions, and
+            // what is loaded and stored are whole chunks of 64.
+            unsafe {
+                use std::arch::x86_64::*;
+                let t: [__m512i; 4] = std::array::from_fn(|i| _mm512_loadu_si512(table[i * 64..][..64].as_ptr().cast()));
+                for (row, sums) in row.as_chunks::<64>().0.iter().zip(sums.as_chunks_mut::<64>().0) {
+                    let v = _mm512_loadu_si512(row.as_ptr().cast());
+                    let (low, high) = (_mm512_permutex2var_epi8(t[0], v, t[1]), _mm512_permutex2var_epi8(t[2], v, t[3]));
+                    let v = _mm512_mask_blend_epi8(_mm512_movepi8_mask(v), low, high);
+                    let halves = [_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64::<1>(v)];
+                    for (half, sums) in halves.into_iter().zip(sums.as_chunks_mut::<32>().0) {
+                        let p = sums.as_mut_ptr().cast();
+                        _mm512_storeu_si512(p, _mm512_add_epi16(_mm512_loadu_si512(p), _mm512_cvtepu8_epi16(half)));
+                    }
+                    done += 64;
+                }
+            }
+            for (s, &v) in sums[done..].iter_mut().zip(&row[done..]) {
+                *s += table[v as usize] as u16;
+            }
+        }
+    }
+}
+
+/// Images of one bit are not converted for that: it is enough to count.
+struct Bits {
+    /// What zeros and ones add, premultiplied.
+    each: [[u8; 4]; 2],
+    /// For each output pixel, how many ones there are so far.
+    ones: Vec<u32>,
+    /// A row, with some bytes to spare behind it.
+    row: Vec<u8>,
+}
+
+impl Bits {
+    fn new(conv: &RowConv, spans: &[usize]) -> Option<Bits> {
+        if conv.bpc != 1 {
+            return None;
+        }
+        let colors = conv.colors()?;
+        Some(Bits { each: [colors[0], colors[1]], ones: vec![0; spans.len() - 1], row: vec![0; conv.row_bytes + 8] })
+    }
+
+    fn add(&mut self, row: &[u8], spans: &[usize]) {
+        let n = self.row.len() - 8;
+        self.row[..n].copy_from_slice(&row[..n]);
+        for (sum, span) in self.ones.iter_mut().zip(spans.windows(2)) {
+            let (mut from, to) = (span[0], span[1]);
+            // What is loaded begins up to 7 bits before.
+            while from < to {
+                let n = (to - from).min(56);
+                let v = u64::from_be_bytes(*self.row[from / 8..].first_chunk().unwrap());
+                *sum += (v << (from % 8) >> (64 - n)).count_ones();
+                from += n;
+            }
+        }
+    }
 }
 
 /// Output pixel j of tw begins at ceil(j * w / tw): pixel x goes to
@@ -713,16 +828,29 @@ fn spans(w: usize, tw: usize) -> Vec<usize> {
 impl<'a> Shrink<'a> {
     fn new(conv: &'a RowConv<'a>, spans: &'a [usize]) -> Shrink<'a> {
         let raw = conv.fast_rgb && conv.opaque && conv.ncomp == 3;
-        let rgba = if raw { Vec::new() } else { vec![0; conv.w * 4] };
-        Shrink { conv, spans, raw, rgba, sums: vec![0; conv.w * if raw { 3 } else { 4 }], rows: 0 }
+        let bits = Bits::new(conv, spans);
+        let planes = Planes::new(conv);
+        let (rgba, sums) = match raw {
+            _ if bits.is_some() || planes.is_some() => (0, 0),
+            true => (0, conv.w * 3),
+            _ => (conv.w * 4, conv.w * 4),
+        };
+        Shrink { conv, spans, raw, rgba: vec![0; rgba], sums: vec![0; sums], rows: 0, bits, planes }
     }
 
     /// Another row for the output row of `acc`.
     fn add(&mut self, row: &[u8], acc: &mut [u32]) {
+        if let Some(bits) = &mut self.bits {
+            self.rows += 1;
+            return bits.add(row, self.spans);
+        }
         if self.rows == 257 {
             self.settle(acc);
         }
         self.rows += 1;
+        if let Some(planes) = &mut self.planes {
+            return planes.add(row);
+        }
         let src = if self.raw {
             row
         } else {
@@ -744,6 +872,30 @@ impl<'a> Shrink<'a> {
     /// each pixel: premultiplied r, g, b, alpha, and how many there were.
     fn settle(&mut self, acc: &mut [u32]) {
         if self.rows == 0 {
+            return;
+        }
+        if let Some(bits) = &mut self.bits {
+            for ((a, span), ones) in acc.as_chunks_mut::<5>().0.iter_mut().zip(self.spans.windows(2)).zip(&mut bits.ones) {
+                let n = (span[1] - span[0]) as u32 * self.rows;
+                let ones = std::mem::take(ones);
+                let [zero, one] = bits.each;
+                (0..4).for_each(|c| a[c] += ones * one[c] as u32 + (n - ones) * zero[c] as u32);
+                a[4] += n;
+            }
+            self.rows = 0;
+            return;
+        }
+        if let Some(planes) = &mut self.planes {
+            for (a, span) in acc.as_chunks_mut::<5>().0.iter_mut().zip(self.spans.windows(2)) {
+                let mut t = [0u32; 4];
+                for (t, (_, sums)) in t.iter_mut().zip(&planes.each) {
+                    *t = sums[span[0]..span[1]].iter().map(|&s| s as u32).sum();
+                }
+                (0..4).for_each(|c| a[c] += t[planes.of[c]]);
+                a[4] += (span[1] - span[0]) as u32 * self.rows;
+            }
+            planes.each.iter_mut().for_each(|p| p.1.fill(0));
+            self.rows = 0;
             return;
         }
         for (a, span) in acc.as_chunks_mut::<5>().0.iter_mut().zip(self.spans.windows(2)) {
@@ -1250,6 +1402,51 @@ mod tests {
                 let (doc, s) = make(&bad);
                 let got = decode_image(&doc, ImageSource::Stream(&s), None, Some((2000, 2000))).unwrap();
                 assert!(got.rgba == convert_rows(&p, &mut &v[..], w, h, ncomp).unwrap().rgba, "{cs}, broken");
+            }
+        }
+    }
+
+    /// Images with few bits or a palette, pixel by pixel.
+    #[test]
+    fn few_colors_add_up() {
+        let mut state = 3u32;
+        let mut noise = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        };
+        for bpc in [1, 2, 4, 8, 16] {
+            for kind in 0..5 {
+                let (w, h) = ([1009, 64, 7][kind % 3], 530);
+                let top = ((1u32 << bpc.min(8)) - 1) as f64;
+                let colors: Vec<u8> = (0..768).map(|_| noise()).collect();
+                let space = match kind {
+                    3 if bpc <= 8 => ColorSpace::Indexed { base: Arc::new(ColorSpace::Rgb), hival: top as usize, lookup: colors.into() },
+                    _ => ColorSpace::Gray,
+                };
+                let decode = match kind { 1 => vec![(1.0, 0.0)], 3 if bpc <= 8 => vec![(0.0, top)], _ => vec![(0.0, 1.0)] };
+                let stencil = bpc == 1 && kind == 2;
+                let color_key = (kind == 4).then(|| vec![(top as u32 / 2, top as u32)]);
+                let p = Params { w, h, bpc: bpc as u32, cs: (!stencil).then_some(space), decode, stencil, color_key };
+                let conv = RowConv::new(&p, 1);
+                let data: Vec<u8> = (0..conv.row_bytes * h).map(|i| if i / conv.row_bytes > 400 { 255 } else { noise() }).collect();
+                let pixel = |x: usize, y: usize| {
+                    let raw = conv.raw_at(&data[y * conv.row_bytes..], x);
+                    let gone = p.color_key.as_ref().is_some_and(|k| (k[0].0..=k[0].1).contains(&raw));
+                    let mut c = if gone { [0; 4] } else { conv.single_lut.as_ref().unwrap()[raw as usize] };
+                    premultiply(&mut c, conv.opaque);
+                    c
+                };
+                for (tw, th) in [(w, h), (1, 1), (w / 2 + 1, h), (w / 7 + 1, 3), (w, 100)] {
+                    let mut acc = vec![0u64; tw * th * 5];
+                    for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+                        let (a, c) = (&mut acc[(y * th / h * tw + x * tw / w) * 5..][..5], pixel(x, y));
+                        (0..4).for_each(|i| a[i] += c[i] as u64);
+                        a[4] += 1;
+                    }
+                    let want: Vec<u8> = acc.chunks(5).flat_map(|a| (0..4).map(|i| (a[i] / a[4]) as u8)).collect();
+                    let got = convert_rows(&p, &mut &data[..], tw, th, 1).unwrap().rgba;
+                    assert!(got == want, "{bpc} bits, kind {kind}, {tw} x {th}");
+                }
             }
         }
     }

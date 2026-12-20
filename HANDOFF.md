@@ -427,6 +427,11 @@ They showed what neither the arena nor the pdf.js corpus did; see
   levels, and the index of all pages is made instead.
 - `content.rs`, `Names`: who reads a piece of content in advance also loads the
   objects its names stand for. Too late is no harm: whoever draws does it then.
+- `image.rs`, `Bits` and `Planes`: to shrink an image of one bit its ones are
+  counted, 56 at a time; palettes and gray are looked up 64 pixels at a time
+  and added up one channel after another, equal channels once. Neither makes
+  pixels of four bytes first. `geology_arkansas` 278 -> 215 ms with half the
+  instructions, `plan_mislata` 85 -> 74, `geology_deathvalley` 212 -> 200.
 - `quick.rs` reads plain numbers and operators 64 bytes at a time, and leaves
   everything else to `ContentLexer::next_append`. Both have to agree on every
   bit: `reading_quickly_changes_nothing` compares them on random content. 2.2
