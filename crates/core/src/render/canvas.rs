@@ -301,7 +301,9 @@ impl Canvas {
         }
         let upright = if self.boxes { None } else { path.as_rect(m) };
         let c = cur.rect;
-        if upright.is_some_and(|r| r.x0 <= c.x as f64 && r.y0 <= c.y as f64 && r.x1 >= (c.x + c.w) as f64 && r.y1 >= (c.y + c.h) as f64) {
+        if upright.is_some_and(|r| r.x0 <= c.x as f64 && r.y0 <= c.y as f64 && r.x1 >= (c.x + c.w) as f64 && r.y1 >= (c.y + c.h) as f64)
+            || (!self.boxes && upright.is_none() && path.covers_rect(m, &crate::geom::Rect::new(c.x as f64, c.y as f64, (c.x + c.w) as f64, (c.y + c.h) as f64)))
+        {
             // All of it stays.
             return;
         }
@@ -548,6 +550,20 @@ impl Canvas {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn fill_pixels(&mut self, path: &UPath, m: &Matrix, area: IRect, even_odd: bool, px: Arc<dyn Texels>, alpha: f32, blend: BlendMode, smask: Option<&Arc<SoftMask>>) {
         self.fill_with(path, m, area, even_odd, false, alpha, blend, smask, &|(ox, oy)| Ink::Pixels(Picture { px: px.clone(), rect: IRect { x: area.x - ox, y: area.y - oy, ..area }, alpha: opacity(alpha) }));
+    }
+
+    /// Fill a path with a repeated pattern tile, sampled on demand per band.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fill_tile(&mut self, path: &UPath, m: &Matrix, area: IRect, even_odd: bool, tile: Arc<Pixmap>, size: (u32, u32), inv: &Matrix, k: u8, alpha: f32, blend: BlendMode, smask: Option<&Arc<SoftMask>>) {
+        self.fill_with(path, m, area, even_odd, false, alpha, blend, smask, &|(ox, oy)| {
+            Ink::Tile(super::tile::TilePaint {
+                tile: tile.clone(),
+                size,
+                to_cell: Matrix::translate(ox as f64, oy as f64).then(inv),
+                k,
+                alpha: opacity(alpha),
+            })
+        });
     }
 
     /// Fill a path with an image, normal blending. `to_device` is where its

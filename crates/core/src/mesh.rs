@@ -31,6 +31,13 @@ const FAR: f64 = (1u32 << 29) as f64;
 const SX: [i32; 16] = [8, 24, 40, 56, 72, 88, 104, 120, 136, 152, 168, 184, 200, 216, 232, 248];
 const SY: [i32; 16] = [8, 136, 72, 200, 40, 168, 104, 232, 24, 152, 88, 216, 56, 184, 120, 248];
 
+/// Interleaved (SX[i], SY[i]) as i16 pairs for single-instruction `vpmaddwd`.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq"))]
+const SXY: [i16; 32] = [
+    8, 8, 24, 136, 40, 72, 56, 200, 72, 40, 88, 168, 104, 104, 120, 232,
+    136, 24, 152, 152, 168, 88, 184, 216, 200, 56, 216, 184, 232, 120, 248, 248,
+];
+
 /// Sixteen 32-bit lanes.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512dq"))]
 mod lanes {
@@ -39,11 +46,21 @@ mod lanes {
     pub struct Lanes(__m512i);
     impl Lanes {
         #[inline(always)]
-        pub fn edge(a: i32, b: i32, x: &[i32; 16], y: &[i32; 16]) -> Lanes {
+        pub fn edge(a: i32, b: i32, _x: &[i32; 16], _y: &[i32; 16]) -> Lanes {
             unsafe {
-                let x = _mm512_mullo_epi32(_mm512_set1_epi32(a), _mm512_loadu_si512(x.as_ptr() as *const _));
-                let y = _mm512_mullo_epi32(_mm512_set1_epi32(b), _mm512_loadu_si512(y.as_ptr() as *const _));
-                Lanes(_mm512_add_epi32(x, y))
+                #[cfg(target_feature = "avx512bw")]
+                {
+                    // `tri_in` bounds |a|, |b| <= 30 * 256 = 7680 <= i16::MAX and
+                    // SX, SY <= 248, so `vpmaddwd` computes a*SX + b*SY exactly in 1 op.
+                    let ab = (a as i16 as u16 as u32) | ((b as i16 as u16 as u32) << 16);
+                    Lanes(_mm512_madd_epi16(_mm512_set1_epi32(ab as i32), _mm512_loadu_si512(super::SXY.as_ptr().cast())))
+                }
+                #[cfg(not(target_feature = "avx512bw"))]
+                {
+                    let x = _mm512_mullo_epi32(_mm512_set1_epi32(a), _mm512_loadu_si512(_x.as_ptr() as *const _));
+                    let y = _mm512_mullo_epi32(_mm512_set1_epi32(b), _mm512_loadu_si512(_y.as_ptr() as *const _));
+                    Lanes(_mm512_add_epi32(x, y))
+                }
             }
         }
         /// Lanes where a + ka, b + kb and c + kc are all >= 0.
@@ -168,6 +185,13 @@ impl Tiles {
         Tiles { tw, index: vec![NONE; tw * h.div_ceil(TILE)], px: Vec::new() }
     }
 
+    /// True if pixel `(x, y)` already has all 16 samples covered in this buffer.
+    #[inline(always)]
+    fn is_full(&self, x: usize, y: usize) -> bool {
+        let id = self.index[(y / TILE) * self.tw + x / TILE];
+        id != NONE && self.px[id as usize * TILE_PX + (y % TILE) * TILE + x % TILE][3] == 0xFFFF
+    }
+
     /// Position of pixel (x, y) in `px`, allocating its tile.
     #[inline(always)]
     fn at(&mut self, x: usize, y: usize) -> usize {
@@ -230,7 +254,7 @@ impl Plane {
 struct Raster<'a> {
     w: usize,
     h: usize,
-    t: Tiles,
+    t: &'a mut Tiles,
     colors: &'a Colors<'a>,
     /// Pixels already full: one bit each, `words` words per row.
     full: &'a [u64],
@@ -257,20 +281,34 @@ impl Raster<'_> {
         }
         let bb = [x0 as usize, y0 as usize, x1 as usize, y1 as usize];
         let n = bb[2] - bb[0];
+        if n == 0 && bb[1] == bb[3] {
+            if (self.full[bb[1] * self.words + bb[0] / 64] >> (bb[0] % 64)) & 1 != 0 {
+                return None;
+            }
+            return Some(bb);
+        }
         if n < 32 && bb[3] - bb[1] < 32 {
             // Look the pixels up among the full ones.
             let (wi, sh) = (bb[0] / 64, bb[0] % 64);
             let m = (2u64 << n) - 1;
             let mut row = bb[1] * self.words + wi;
-            let mut open = 0;
-            for _ in bb[1]..=bb[3] {
-                let two = self.full[row] as u128 | (self.full[row + 1] as u128) << 64;
-                open |= !((two >> sh) as u64) & m;
-                row += self.words;
+            if sh + n < 64 {
+                for _ in bb[1]..=bb[3] {
+                    if !(self.full[row] >> sh) & m != 0 {
+                        return Some(bb);
+                    }
+                    row += self.words;
+                }
+            } else {
+                for _ in bb[1]..=bb[3] {
+                    let two = self.full[row] as u128 | (self.full[row + 1] as u128) << 64;
+                    if !((two >> sh) as u64) & m != 0 {
+                        return Some(bb);
+                    }
+                    row += self.words;
+                }
             }
-            if open == 0 {
-                return None;
-            }
+            return None;
         }
         Some(bb)
     }
@@ -283,6 +321,61 @@ impl Raster<'_> {
     }
 
     fn tri_in(&mut self, p: [P; 3], bb: [usize; 4], colors: impl FnOnce() -> [C; 3]) {
+        if bb[0] == bb[2] && bb[1] == bb[3] {
+            let (x, y) = (bb[0], bb[1]);
+            if self.t.is_full(x, y) {
+                return;
+            }
+            let d = |i: usize, j: usize, k: usize| p[i][k] as i64 - p[j][k] as i64;
+            let det = d(1, 0, 0) * d(2, 0, 1) - d(2, 0, 0) * d(1, 0, 1);
+            if det == 0 {
+                return;
+            }
+            let spans = |k: usize| p[0][k].max(p[1][k]).max(p[2][k]) as i64 - p[0][k].min(p[1][k]).min(p[2][k]) as i64;
+            if spans(0).max(spans(1)) > 30 * SUB as i64 {
+                return self.tri_large(p, bb, det, colors());
+            }
+            let (ox, oy) = (x as i32 * SUB, y as i32 * SUB);
+            let q = p.map(|v| [v[0] - ox, v[1] - oy]);
+            let sign = if det > 0 { 1 } else { -1 };
+            let mut k = [0i32; 3];
+            let e: [Lanes; 3] = std::array::from_fn(|i| {
+                let (u, v) = (q[i], q[(i + 1) % 3]);
+                let (dx, dy) = ((v[0] - u[0]) * sign, (v[1] - u[1]) * sign);
+                let (a, b) = (-dy, dx);
+                let own = dy < 0 || (dy == 0 && dx > 0);
+                k[i] = -(a * u[0] + b * u[1]) - !own as i32;
+                Lanes::edge(a, b, &SX, &SY)
+            });
+            let mut m = Lanes::inside(&e, k);
+            if m == 0 {
+                return;
+            }
+            let i = self.t.at(x, y);
+            m &= !self.t.px[i][3];
+            if m == 0 {
+                return;
+            }
+            let cs = colors();
+            let inv = 1.0 / det as f32;
+            let (rx, ry) = (128.0 - q[0][0] as f32, 128.0 - q[0][1] as f32);
+            let w1 = (rx * (q[2][1] - q[0][1]) as f32 - ry * (q[2][0] - q[0][0]) as f32) * inv;
+            let w2 = (ry * (q[1][0] - q[0][0]) as f32 - rx * (q[1][1] - q[0][1]) as f32) * inv;
+            let nch = match self.colors {
+                Colors::Direct => 3,
+                Colors::Lut(_) => 1,
+                Colors::Space(_, n) => *n,
+            };
+            let mut c = [0f32; 4];
+            for ch in 0..nch {
+                let (c0, c1, c2) = (cs[0][ch], cs[1][ch], cs[2][ch]);
+                let lo = c0.min(c1).min(c2);
+                let hi = c0.max(c1).max(c2);
+                c[ch] = (c0 + (c1 - c0) * w1 + (c2 - c0) * w2).max(lo).min(hi);
+            }
+            put(&mut self.t.px[i], m, self.colors.rgb(c));
+            return;
+        }
         let d = |i: usize, j: usize, k: usize| p[i][k] as i64 - p[j][k] as i64;
         let det = d(1, 0, 0) * d(2, 0, 1) - d(2, 0, 0) * d(1, 0, 1);
         if det == 0 {
@@ -311,15 +404,35 @@ impl Raster<'_> {
         let mut colors = Some(colors);
         for y in bb[1]..=bb[3] {
             let mut kx = k;
+            let frow = y * self.words;
+            let trow = (y / TILE) * self.t.tw;
+            let ty_off = (y % TILE) * TILE;
             for x in bb[0]..=bb[2] {
+                if self.full[frow + x / 64] >> (x % 64) & 1 != 0 {
+                    for i in 0..3 {
+                        kx[i] += step[i][0];
+                    }
+                    continue;
+                }
+                let tid = self.t.index[trow + x / TILE];
+                if tid != NONE && self.t.px[tid as usize * TILE_PX + ty_off + x % TILE][3] == 0xFFFF {
+                    for i in 0..3 {
+                        kx[i] += step[i][0];
+                    }
+                    continue;
+                }
                 let mut m = Lanes::inside(&e, kx);
                 for i in 0..3 {
                     kx[i] += step[i][0];
                 }
-                if m == 0 || self.full[y * self.words + x / 64] >> (x % 64) & 1 != 0 {
+                if m == 0 {
                     continue;
                 }
-                let i = self.t.at(x, y);
+                let i = if tid != NONE {
+                    tid as usize * TILE_PX + ty_off + x % TILE
+                } else {
+                    self.t.at(x, y)
+                };
                 m &= !self.t.px[i][3];
                 if m == 0 {
                     continue;
@@ -475,6 +588,8 @@ struct Decoder<'a> {
     ncomp: usize,
     /// Raw coordinates -> pixels relative to the target.
     m: Matrix,
+    /// Same, pre-scaled by `SUB` for integer subpixel snapping.
+    m_sub: Matrix,
     /// Component offset and scale.
     k: [(f64, f64); 16],
     colors: &'a Colors<'a>,
@@ -516,6 +631,27 @@ impl Decoder<'_> {
     #[inline(always)]
     fn color(&self, data: &[u8], mut pos: usize) -> [f32; 4] {
         if self.plain_rgb {
+            if self.bk == 8 && pos % 8 == 0 {
+                let b = pos / 8;
+                if let Some(&[r, g, bl]) = data.get(b..b + 3) {
+                    return [
+                        ((self.k[0].0 + self.k[0].1 * r as f64) as f32).clamp(0.0, 255.0),
+                        ((self.k[1].0 + self.k[1].1 * g as f64) as f32).clamp(0.0, 255.0),
+                        ((self.k[2].0 + self.k[2].1 * bl as f64) as f32).clamp(0.0, 255.0),
+                        0.0,
+                    ];
+                }
+            } else if self.bk == 16 && pos % 8 == 0 {
+                let b = pos / 8;
+                if let Some(&[r0, r1, g0, g1, b0, b1]) = data.get(b..b + 6) {
+                    return [
+                        ((self.k[0].0 + self.k[0].1 * u16::from_be_bytes([r0, r1]) as f64) as f32).clamp(0.0, 255.0),
+                        ((self.k[1].0 + self.k[1].1 * u16::from_be_bytes([g0, g1]) as f64) as f32).clamp(0.0, 255.0),
+                        ((self.k[2].0 + self.k[2].1 * u16::from_be_bytes([b0, b1]) as f64) as f32).clamp(0.0, 255.0),
+                        0.0,
+                    ];
+                }
+            }
             let mut c = [0f32; 4];
             for k in 0..3 {
                 c[k] = ((self.k[k].0 + self.k[k].1 * bits(data, pos, self.bk) as f64) as f32).clamp(0.0, 255.0);
@@ -539,8 +675,28 @@ impl Decoder<'_> {
 
     #[inline(always)]
     fn vertex(&self, data: &[u8], pos: usize) -> P {
-        let (x, y) = self.point(data, pos);
-        snap(x, y)
+        let (x, y) = if self.bc <= 28 {
+            let b = pos / 8;
+            if let Some(s) = data.get(b..b + 8) {
+                let w = u64::from_be_bytes(s.try_into().unwrap()) << (pos % 8);
+                ((w >> (64 - self.bc)) as f64, ((w << self.bc) >> (64 - self.bc)) as f64)
+            } else {
+                (bits(data, pos, self.bc) as f64, bits(data, pos + self.bc as usize, self.bc) as f64)
+            }
+        } else if self.bc == 32 && pos % 8 == 0 {
+            let b = pos / 8;
+            if let Some(s) = data.get(b..b + 8) {
+                let w = u64::from_be_bytes(s.try_into().unwrap());
+                ((w >> 32) as f64, (w as u32) as f64)
+            } else {
+                (bits(data, pos, 32) as f64, bits(data, pos + 32, 32) as f64)
+            }
+        } else {
+            (bits(data, pos, self.bc) as f64, bits(data, pos + self.bc as usize, self.bc) as f64)
+        };
+        let sx = (self.m_sub.a * x + self.m_sub.c * y + self.m_sub.e).max(-FAR).min(FAR).round_ties_even() as i32;
+        let sy = (self.m_sub.b * x + self.m_sub.d * y + self.m_sub.f).max(-FAR).min(FAR).round_ties_even() as i32;
+        [sx, sy]
     }
 
     #[inline(always)]
@@ -610,6 +766,7 @@ struct Target<'a> {
     colors: &'a Colors<'a>,
     cancel: &'a (dyn Fn() -> bool + Sync),
     picture: Global,
+    empty: bool,
 }
 
 impl Target<'_> {
@@ -617,30 +774,41 @@ impl Target<'_> {
     fn batch(&mut self, n: usize, draw: impl Fn(&mut Raster, usize) + Sync) {
         let (w, h) = (self.picture.w, self.picture.h);
         let t0 = std::time::Instant::now();
-        let mut g = Global::new(w, h);
+        let mut g = if self.empty {
+            std::mem::replace(&mut self.picture, Global::new(0, 0))
+        } else {
+            Global::new(w, h)
+        };
         let per_round = rayon::current_num_threads();
         let mut end = n;
         while end > 0 {
             if (self.cancel)() {
-                return;
+                break;
             }
             let start = end.saturating_sub(per_round);
+            let full = &g.full;
+            let words = g.words;
+            let colors = self.colors;
             let parts: Vec<Tiles> = (start..end)
                 .into_par_iter()
                 .with_max_len(1)
                 .rev()
                 .map(|i| {
-                    let mut r = Raster { w, h, t: Tiles::new(w, h), colors: self.colors, full: &g.full, words: g.words };
+                    let mut t = Tiles::new(w, h);
+                    let mut r = Raster { w, h, t: &mut t, colors, full, words };
                     draw(&mut r, i);
-                    r.t
+                    t
                 })
                 .collect();
             g.add(&parts);
             end = start;
         }
         crate::trace("mesh draw", t0);
-        g.add_below(std::mem::replace(&mut self.picture, Global::new(0, 0)));
+        if !self.empty {
+            g.add_below(std::mem::replace(&mut self.picture, Global::new(0, 0)));
+        }
         self.picture = g;
+        self.empty = false;
     }
 }
 
@@ -705,19 +873,22 @@ pub(crate) fn render(sh: &Shading, doc: &Document, m: &Matrix, rect: IRect, out:
         }
     }
     let ((x0, xs), (y0, ys)) = (range(0, bc), range(1, bc));
+    let m = Matrix::new(xs, 0.0, 0.0, ys, x0, y0).then(m).then(&Matrix::translate(-rect.x as f64, -rect.y as f64));
+    let m_sub = Matrix::new(m.a * SUB as f64, m.b * SUB as f64, m.c * SUB as f64, m.d * SUB as f64, m.e * SUB as f64, m.f * SUB as f64);
     let dec = Decoder {
         bc,
         bk,
         bf: *bpflag,
         ncomp,
-        m: Matrix::new(xs, 0.0, 0.0, ys, x0, y0).then(m).then(&Matrix::translate(-rect.x as f64, -rect.y as f64)),
+        m,
+        m_sub,
         k,
         colors: &colors,
         cs: &sh.cs,
         plain_rgb,
     };
     let (w, h) = (rect.w as usize, rect.h as usize);
-    let mut target = Target { colors: &colors, cancel, picture: Global::new(w, h) };
+    let mut target = Target { colors: &colors, cancel, picture: Global::new(w, h), empty: true };
     let t0 = std::time::Instant::now();
     let mut input = match doc.decode_large(stream, BATCH_BYTES, cancel) {
         Some(v) => Input { whole: Some(v), rd: Box::new(std::io::empty()) },
@@ -770,9 +941,27 @@ fn lattice(dec: &Decoder, n: usize, input: &mut Input, target: &mut Target) {
         target.batch(chunks, |r, c| {
             let from = done + c * per_chunk;
             let to = (from + per_chunk).min(rows - 1);
-            let at = |j: usize, i: usize| j * row_bits + i * dec.body_bits();
+            let body = dec.body_bits();
+            let at = |j: usize, i: usize| j * row_bits + i * body;
+            let fast16 = dec.bc == 16 && body % 8 == 0 && row_bits % 8 == 0;
+            let stride = body / 8;
+            let row_bytes = row_bits / 8;
             let load = |j: usize, v: &mut Vec<P>| {
                 v.clear();
+                if fast16 {
+                    let base = j * row_bytes;
+                    if let Some(row) = data.get(base..base + n * stride) {
+                        let m = &dec.m_sub;
+                        for ch in row.chunks_exact(stride) {
+                            let x = u16::from_be_bytes([ch[0], ch[1]]) as f64;
+                            let y = u16::from_be_bytes([ch[2], ch[3]]) as f64;
+                            let sx = (m.a * x + m.c * y + m.e).max(-FAR).min(FAR).round_ties_even() as i32;
+                            let sy = (m.b * x + m.d * y + m.f).max(-FAR).min(FAR).round_ties_even() as i32;
+                            v.push([sx, sy]);
+                        }
+                        return;
+                    }
+                }
                 v.extend((0..n).map(|i| dec.vertex(data, at(j, i))));
             };
             let (mut lower, mut upper) = (Vec::with_capacity(n), Vec::with_capacity(n));
@@ -781,12 +970,20 @@ fn lattice(dec: &Decoder, n: usize, input: &mut Input, target: &mut Target) {
                 load(j, &mut upper);
                 for i in (0..n - 1).rev() {
                     let (a, b, c, d) = (upper[i], upper[i + 1], lower[i], lower[i + 1]);
-                    if r.visible(&[a, b, c, d]).is_none() {
+                    let Some(qbb) = r.visible(&[a, b, c, d]) else {
                         continue;
-                    }
+                    };
                     let col = |j, i| dec.vertex_color(data, at(j, i));
-                    r.tri([b, d, c], || [col(j, i + 1), col(j + 1, i + 1), col(j + 1, i)]);
-                    r.tri([a, b, c], || [col(j, i), col(j, i + 1), col(j + 1, i)]);
+                    if qbb[0] == qbb[2] && qbb[1] == qbb[3] {
+                        if r.t.is_full(qbb[0], qbb[1]) {
+                            continue;
+                        }
+                        r.tri_in([b, d, c], qbb, || [col(j, i + 1), col(j + 1, i + 1), col(j + 1, i)]);
+                        r.tri_in([a, b, c], qbb, || [col(j, i), col(j, i + 1), col(j + 1, i)]);
+                    } else {
+                        r.tri([b, d, c], || [col(j, i + 1), col(j + 1, i + 1), col(j + 1, i)]);
+                        r.tri([a, b, c], || [col(j, i), col(j, i + 1), col(j + 1, i)]);
+                    }
                 }
                 std::mem::swap(&mut lower, &mut upper);
             }
@@ -1019,9 +1216,11 @@ mod tests {
                 .map(|(s, c)| snap(cx + rad * c, cy + rad * s))
                 .collect();
             let mut hits = vec![0u32; w * h];
-            let mut sum = Raster { w, h, t: Tiles::new(w, h), colors: &colors, full: &full, words: 3 };
+            let mut sum_tiles = Tiles::new(w, h);
+            let mut sum = Raster { w, h, t: &mut sum_tiles, colors: &colors, full: &full, words: 3 };
             for i in 0..n {
-                let mut r = Raster { w, h, t: Tiles::new(w, h), colors: &colors, full: &full, words: 3 };
+                let mut rt = Tiles::new(w, h);
+                let mut r = Raster { w, h, t: &mut rt, colors: &colors, full: &full, words: 3 };
                 let t = [snap(cx, cy), ring[i], ring[(i + 1) % n]];
                 r.tri(t, || [[200.0; 4]; 3]);
                 sum.tri(t, || [[200.0; 4]; 3]);

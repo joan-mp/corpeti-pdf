@@ -374,6 +374,91 @@ impl UPath {
         })
     }
 
+    /// True if this path is a simple convex polygon (3..=8 vertices) under `m`
+    /// that completely encloses `r` (all 4 corners of `r` lie inside or on its
+    /// boundary). Used to elide redundant rotated/clipped full-viewport clips.
+    pub fn covers_rect(&self, m: &Matrix, r: &Rect) -> bool {
+        use Verb::*;
+        let moves = self.verbs.iter().rev().take_while(|v| **v == Move).count();
+        let verbs = &self.verbs[..self.verbs.len() - moves];
+        if verbs.len() < 3 || verbs[0] != Move {
+            return false;
+        }
+        let closed = verbs.last() == Some(&Close);
+        let body = if closed { &verbs[1..verbs.len() - 1] } else { &verbs[1..] };
+        if body.len() < 2 || body.len() > 8 || !body.iter().all(|&v| v == Line) {
+            return false;
+        }
+        let mut n = 1 + body.len();
+        if n > 3 && self.points[n - 1] == self.points[0] {
+            n -= 1;
+        }
+        if !(3..=8).contains(&n) {
+            return false;
+        }
+        let mut pts = [(0.0f64, 0.0f64); 8];
+        let mut k = 0usize;
+        for i in 0..n {
+            let q = m.apply(self.points[i].0, self.points[i].1);
+            if !(q.0.is_finite() && q.1.is_finite()) {
+                return false;
+            }
+            if k == 0 || (q.0 - pts[k - 1].0).abs() + (q.1 - pts[k - 1].1).abs() > 0.0 {
+                pts[k] = q;
+                k += 1;
+            }
+        }
+        if k > 1 && (pts[k - 1].0 - pts[0].0).abs() + (pts[k - 1].1 - pts[0].1).abs() == 0.0 {
+            k -= 1;
+        }
+        if k < 3 {
+            return false;
+        }
+        // Verify strict convexity and y-monotonicity (winding number 1, no stars).
+        let mut sign = 0.0f64;
+        let mut dy_flips = 0u32;
+        let mut prev_dy = 0i8;
+        for i in 0..k {
+            let a = pts[i];
+            let b = pts[(i + 1) % k];
+            let c = pts[(i + 2) % k];
+            let (dx1, dy1) = (b.0 - a.0, b.1 - a.1);
+            let (dx2, dy2) = (c.0 - b.0, c.1 - b.1);
+            let turn = dx1 * dy2 - dy1 * dx2;
+            if turn != 0.0 {
+                if sign == 0.0 {
+                    sign = turn;
+                } else if (turn > 0.0) != (sign > 0.0) {
+                    return false;
+                }
+            }
+            let d = if dy1 > 0.0 { 1 } else if dy1 < 0.0 { -1 } else { 0 };
+            if d != 0 {
+                if prev_dy != 0 && d != prev_dy {
+                    dy_flips += 1;
+                }
+                prev_dy = d;
+            }
+        }
+        if sign == 0.0 || dy_flips > 2 {
+            return false;
+        }
+        let corners = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)];
+        let pos = sign > 0.0;
+        for i in 0..k {
+            let a = pts[i];
+            let b = pts[(i + 1) % k];
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            for &(cx, cy) in &corners {
+                let side = dx * (cy - a.1) - dy * (cx - a.0);
+                if if pos { side < 0.0 } else { side > 0.0 } {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Transform a stored [`Piece`] to device space without cloning its vectors.
     pub fn to_device_piece(&self, p: &Piece, m: &Matrix, clip: &Rect) -> Option<tiny_skia::Path> {
         let mut b = Rect::EMPTY;

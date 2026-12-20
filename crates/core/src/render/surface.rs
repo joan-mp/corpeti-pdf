@@ -9,6 +9,7 @@ use super::clip::{Clip, Sheet, Steps, Walk, MAX_CHAIN, WALK};
 use super::fill::{div255, Colors, Ink, Cov, Line, Outline, Scratch, Shape, SolidBlend};
 use super::later::{after, Due, Later, Soon};
 use super::sample::{Drawn, Image, Place, Samples, Texels};
+use super::tile::{TilePaint, Tiled};
 use super::path::{Piece, UPath};
 use super::pen::Pen;
 use super::GlyphMask;
@@ -52,6 +53,7 @@ pub enum Paint {
     Pixels(Picture),
     Image(Image),
     Later(Arc<Later>, Place),
+    Tile(TilePaint),
 }
 
 /// Premultiplied pixels for a rectangle of the layer.
@@ -533,7 +535,7 @@ impl Surface {
         let pixels = match &ink {
             Paint::Solid(_) => 32,
             Paint::Pixels(_) => 4,
-            Paint::Image(_) | Paint::Later(..) => 2,
+            Paint::Image(_) | Paint::Later(..) | Paint::Tile(_) => 2,
         };
         let cost = 100 + path.len() * 20 + r.h as usize * (20 + r.w as usize / pixels);
         self.push(Item { what: What::Path(piece, *m, even_odd), r, origin: (r.x, r.y), ink, through: Within::ALL }, through, cost);
@@ -604,7 +606,7 @@ impl Surface {
             }
         }
         let px = match &item.ink {
-            Paint::Solid(_) | Paint::Later(..) => None,
+            Paint::Solid(_) | Paint::Later(..) | Paint::Tile(_) => None,
             Paint::Pixels(p) => Some(&p.px),
             Paint::Image(i) => Some(&i.px),
         };
@@ -1041,6 +1043,7 @@ impl Item {
                     self.draw_in(|x, y, _| Samples::new(&i, x, y), s, k, q, px, top, bottom)
                 }
             }
+            Paint::Tile(tp) => self.draw_in(|x, y, _| Tiled::new(tp, x, y), s, k, q, px, top, bottom),
         }
     }
 

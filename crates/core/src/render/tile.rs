@@ -1,7 +1,110 @@
 //! Repeats a tile over an area, several samples per pixel.
 
+use super::fill::{mix_colors, scale, Cov, Ink};
 use crate::geom::Matrix;
 use rayon::prelude::*;
+use std::sync::Arc;
+use tiny_skia::Pixmap;
+
+/// A repeated pattern tile painted on demand per band without allocating a
+/// full-area scratch buffer.
+#[derive(Clone)]
+pub struct TilePaint {
+    pub tile: Arc<Pixmap>,
+    pub size: (u32, u32),
+    pub to_cell: Matrix,
+    pub k: u8,
+    pub alpha: u8,
+}
+
+/// On-demand row sampler for a [`TilePaint`], implementing [`Ink`].
+#[derive(Clone, Copy)]
+pub struct Tiled<'a> {
+    texels: &'a [[u8; 4]],
+    size: (u32, u32),
+    k: usize,
+    at: [(u32, u32); 4],
+    step: (u32, u32),
+    off: usize,
+    alpha: u8,
+}
+
+impl<'a> Tiled<'a> {
+    #[inline]
+    pub fn new(tp: &'a TilePaint, x: usize, y: usize) -> Self {
+        let texels = tp.tile.data().as_chunks::<4>().0;
+        let k = tp.k as usize;
+        assert!(texels.len() == tp.size.0 as usize * tp.size.1 as usize && matches!(k, 1 | 2 | 4));
+        let gap = 1.0 / k as f64;
+        let step = (fix(tp.to_cell.a * gap), fix(tp.to_cell.b * gap));
+        let xf = x as f64 + 0.5 * gap;
+        let yf = y as f64;
+        let at = std::array::from_fn(|j| {
+            let (u, v) = tp.to_cell.apply(xf, yf + (j as f64 + 0.5) * gap);
+            (fix(u), fix(v))
+        });
+        Tiled { texels, size: tp.size, k, at, step, off: 0, alpha: tp.alpha }
+    }
+
+    #[inline(always)]
+    fn row_at(&self, at: usize) -> Row<'a> {
+        let go = ((self.off + at) * self.k) as u32;
+        let du = self.step.0.wrapping_mul(go);
+        let dv = self.step.1.wrapping_mul(go);
+        let shifted = self.at.map(|(u, v)| (u.wrapping_add(du), v.wrapping_add(dv)));
+        Row { texels: self.texels, size: self.size, k: self.k, at: shifted, step: self.step }
+    }
+}
+
+impl Ink for Tiled<'_> {
+    #[inline(always)]
+    fn at(&self, i: usize) -> u32 {
+        let (k, (tw, th)) = (self.k, self.size);
+        let n = (k * k) as u32;
+        let mut s = [n / 2; 4];
+        let go = ((self.off + i) * k) as u32;
+        for &(u, v) in &self.at[..k] {
+            for j in go..go + k as u32 {
+                let (u, v) = (u.wrapping_add(self.step.0.wrapping_mul(j)), v.wrapping_add(self.step.1.wrapping_mul(j)));
+                let t = (v as u64 * th as u64 >> 32) * tw as u64 + (u as u64 * tw as u64 >> 32);
+                let t = self.texels[t as usize];
+                for c in 0..4 {
+                    s[c] += t[c] as u32;
+                }
+            }
+        }
+        let c = u32::from_le_bytes(s.map(|v| (v / n) as u8));
+        if self.alpha == 255 { c } else { scale(c, self.alpha as u32) }
+    }
+
+    #[inline(always)]
+    fn opaque(&self) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn from(&self, i: usize) -> Self {
+        Tiled { off: self.off + i, ..*self }
+    }
+
+    #[inline]
+    fn colors(&self, i: usize) -> [u32; 16] {
+        let mut px = [[0u8; 4]; 16];
+        self.row_at(i).fill(&mut px);
+        if self.alpha == 255 {
+            px.map(u32::from_le_bytes)
+        } else {
+            px.map(|p| scale(u32::from_le_bytes(p), self.alpha as u32))
+        }
+    }
+
+    #[inline]
+    fn blend(&self, dst: &mut [u8], cov: Cov, mask: Option<&[u8]>) {
+        mix_colors(dst, cov, mask, self.alpha, |at, out| {
+            self.row_at(at).fill(out);
+        });
+    }
+}
 
 /// Places in a cell are fractions of it times 2^32, which wrap by themselves.
 fn fix(v: f64) -> u32 {

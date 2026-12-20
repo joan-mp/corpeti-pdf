@@ -2224,9 +2224,17 @@ impl<'a> Interp<'a> {
         if area.is_empty() || self.paint_cells(dp, rule, area) {
             return;
         }
-        let Some(buf) = self.pattern_pixels(area) else { return };
-        let sm = self.gs.smask.clone();
-        self.canvas.fill_pixels(&UPath::from_skia(dp), &Matrix::IDENTITY, area, rule == FillRule::EvenOdd, buf, self.gs.fill_alpha, self.gs.blend, sm.as_ref());
+        match self.pattern_paint(area) {
+            Some(Ok(buf)) => {
+                let sm = self.gs.smask.clone();
+                self.canvas.fill_pixels(&UPath::from_skia(dp), &Matrix::IDENTITY, area, rule == FillRule::EvenOdd, buf, self.gs.fill_alpha, self.gs.blend, sm.as_ref());
+            }
+            Some(Err((tile, size, inv, k))) => {
+                let sm = self.gs.smask.clone();
+                self.canvas.fill_tile(&UPath::from_skia(dp), &Matrix::IDENTITY, area, rule == FillRule::EvenOdd, tile, size, &inv, k, self.gs.fill_alpha, self.gs.blend, sm.as_ref());
+            }
+            None => {}
+        }
     }
 
     /// Paint a pattern of few cells right where they show, if that makes no
@@ -2302,6 +2310,20 @@ impl<'a> Interp<'a> {
 
     /// The current fill pattern over a part of the page.
     fn pattern_pixels(&mut self, area: IRect) -> Option<Arc<dyn Texels>> {
+        match self.pattern_paint(area)? {
+            Ok(px) => Some(px),
+            Err((tile, (tw, th), inv, k)) => {
+                let to_cell = Matrix::translate(area.x as f64, area.y as f64).then(&inv);
+                let mut out = vec![0u8; area.w as usize * area.h as usize * 4];
+                super::tile::repeat(tile.data().as_chunks().0, (tw, th), &to_cell, k as usize, area.w as usize, &mut out);
+                self.out_pixels(&mut out);
+                Some(Arc::new(out))
+            }
+        }
+    }
+
+    /// Either rendered pixels (`Ok`), or a repeated tile to sample on demand (`Err`).
+    fn pattern_paint(&mut self, area: IRect) -> Option<Result<Arc<dyn Texels>, (Arc<Pixmap>, (u32, u32), Matrix, u8)>> {
         if area.is_empty() {
             return None;
         }
@@ -2325,26 +2347,35 @@ impl<'a> Interp<'a> {
             let b = self.render_tiling(&po, pid, &m, area);
             self.forms.truncate(open);
             match b? {
-                Ok(px) => px,
+                Ok(Ok(px)) => px,
+                Ok(Err((tile, size, inv, k))) => {
+                    if self.gs.transfer.is_none() {
+                        return Some(Err((tile, size, inv, k)));
+                    }
+                    let to_cell = Matrix::translate(area.x as f64, area.y as f64).then(&inv);
+                    let mut out = vec![0u8; area.w as usize * area.h as usize * 4];
+                    super::tile::repeat(tile.data().as_chunks().0, size, &to_cell, k as usize, area.w as usize, &mut out);
+                    out
+                }
                 Err(canvas) => match &self.images {
                     // Nobody has to wait for it.
-                    Some(i) if self.gs.transfer.is_none() => return Some(Arc::new(canvas.into_coming(&i.cancel))),
+                    Some(i) if self.gs.transfer.is_none() => return Some(Ok(Arc::new(canvas.into_coming(&i.cancel)))),
                     _ => canvas.into_pixmap().take(),
                 },
             }
         };
         self.out_pixels(&mut buf);
-        Some(Arc::new(buf))
+        Some(Ok(Arc::new(buf)))
     }
 
-    /// The pixels, or what they still are to be drawn on.
-    fn render_tiling(&mut self, po: &Object, pid: Option<ObjRef>, m: &Matrix, area: IRect) -> Option<Result<Vec<u8>, Canvas>> {
+    /// The pixels, a tile to repeat on demand, or what they still are to be drawn on.
+    fn render_tiling(&mut self, po: &Object, pid: Option<ObjRef>, m: &Matrix, area: IRect) -> Option<Result<Result<Vec<u8>, (Arc<Pixmap>, (u32, u32), Matrix, u8)>, Canvas>> {
         let t = self.tiling(po)?;
         let (cw, ch) = t.size(m);
         if cw < 1.5 || ch < 1.5 {
             // Sub-pixel cells: the pattern is seen as its average color.
             let avg = self.pattern_average(&t, pid)?;
-            return Some(Ok(avg.repeat(area.w as usize * area.h as usize)));
+            return Some(Ok(Ok(avg.repeat(area.w as usize * area.h as usize))));
         }
         let few = self.few_cells(&t, pid, m, area);
         self.count_use(pid);
@@ -2386,10 +2417,7 @@ impl<'a> Interp<'a> {
         };
         // Device -> cells.
         let Some(inv) = Matrix::new(t.xstep, 0.0, 0.0, t.ystep, t.bbox.x0, t.bbox.y0).then(m).invert() else { return None };
-        let to_cell = Matrix::translate(area.x as f64, area.y as f64).then(&inv);
-        let mut out = vec![0u8; area.w as usize * area.h as usize * 4];
-        super::tile::repeat(tile.data().as_chunks().0, (tw, th), &to_cell, k, area.w as usize, &mut out);
-        Some(Ok(out))
+        Some(Ok(Err((tile, (tw, th), inv, k as u8))))
     }
 
     /// Rasterize one pattern cell into a `tw` x `th` pixmap (y up in pattern space).
@@ -2459,7 +2487,11 @@ impl<'a> Interp<'a> {
             return Some(v);
         }
         let n = 16u32;
-        let tile = self.render_cell(t, n, n)?;
+        let fine = self.fine;
+        self.fine = true;
+        let tile = self.render_cell(t, n, n);
+        self.fine = fine;
+        let tile = tile?;
         if self.cancelled || (self.cancel)() {
             self.cancelled = true;
             return None;
