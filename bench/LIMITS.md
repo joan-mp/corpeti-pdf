@@ -203,3 +203,20 @@ vaccination_sites       0.14    1.44    301       87.51  157   1.33
 geology_michie differs because Poppler shows a photo whose parent layer is
 switched off. With all layers on (`CORPETI_ALL_LAYERS=1`) the US Topo maps,
 photo included, took 0.35-0.41 s on 2026-12-19.
+
+## Nested clips and small pieces, evening of 2026-12-20
+
+- cebolla 1,569 -> 441 ms, 16.5 -> 5.3 s of CPU (one core: 7.1 -> 1.9 s).
+  Clips crossed once each way per sample line are kept as 16 borders a row;
+  a fill within the last one only paints the samples that stick out; chains
+  are listed once per batch instead of locked in every band; outlines are made
+  before the bands need them (all bands waited for the same one: 2 s in the
+  kernel). Not at a limit: the best reader needs 1.24 s of CPU for a rougher
+  picture.
+- guiones 5.2 -> 4.2 ms: coverage between two edges from a formula instead of
+  the grid, 99 -> 60 million cycles on one core. Painting is 2.3 ms of it,
+  reading 1.8, the canvas 0.5. Painting begins only when all is read: to send
+  a first batch early, by its cost, is not tried.
+- abismo: the main thread is busy from start to end (750 ms), the others
+  mostly not after 600 ms: reading operators one after the other is the limit
+  there, not drawing.

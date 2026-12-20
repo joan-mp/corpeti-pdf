@@ -405,6 +405,42 @@ endobj".to_vec()).unwrap();
         r.pixmap.data().as_chunks::<4>().0.to_vec()
     }
 
+    /// Files that claim to have far more than they do: soon over, and what
+    /// there is of them is there.
+    #[test]
+    fn claims_cost_nothing() {
+        let t = std::time::Instant::now();
+        let image = "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj
+3 0 obj << /Type /Page /MediaBox [0 0 8 8] /Resources << /XObject << /I 5 0 R >> >> /Contents 4 0 R >> endobj
+4 0 obj << /Length 46 >> stream
+q 8 0 0 8 0 0 cm /I Do Q 1 0 0 rg 0 0 4 8 re f
+endstream
+endobj
+5 0 obj << /Type /XObject /Subtype /Image /Width 2147483647 /Height 2147483647 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Length 6 >> stream
+abcdef
+endstream
+endobj
+";
+        let px = draw(image);
+        assert!(px.chunks(8).all(|r| r[0] == [255, 0, 0, 255] && r[7] == [255; 4]));
+        // The table says there are 2^32 - 1 objects, and has three.
+        let mut file = "%PDF-1.5\n".to_string();
+        let mut at = Vec::new();
+        for o in ["1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n", "2 0 obj << /Type /Pages /Count 0 /Kids [] >> endobj\n"] {
+            at.push(file.len());
+            file += o;
+        }
+        let start = file.len();
+        assert!(at[1] < 256);
+        let hex = format!("000000 01{:02x}00 01{:02x}00>", at[0], at[1]);
+        file += &format!("3 0 obj << /Type /XRef /Size 3 /W [1 1 1] /Index [0 4294967295] /Root 1 0 R /Filter /ASCIIHexDecode /Length {} >> stream\n{hex}\nendstream endobj\nstartxref\n{start}\n%%EOF", hex.len());
+        let doc = Document::from_bytes(file.into_bytes()).unwrap();
+        assert_eq!(doc.max_object_number(), 3);
+        assert!(doc.pages.page(&doc, 0).is_err());
+        assert!(t.elapsed().as_secs() < 5);
+    }
+
     /// A page with a form for `F` and one for `G`.
     fn draw_with(page: &str, f: &str, g: &str) -> Vec<[u8; 4]> {
         let form = |n: u32, more: &str, c: &str| format!("{n} 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 8 8] /Resources 9 0 R {more} /Length {} >> stream\n{c}\nendstream\nendobj\n", c.len());

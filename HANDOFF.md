@@ -559,3 +559,18 @@ They showed what neither the arena nor the pdf.js corpus did; see
   std threads to avoid deadlocking inside the rayon pool.
 - Tiny-work parallelism loses: fanning out xref-stream decoding over rayon
   was 8× slower than sequential at about 0.5 µs per item.
+
+## Arena version 2, evening of 2026-12-20
+
+The arena has conformance, stability and interactivity now: see
+`bench/ARENA.md` and `bench/arena_v2.py` (checkout in
+`~/projects/corpeti-bench/arena-v2`). All pass. Three hostile files were
+expensive and are not any more: tables count no more entries than there are
+(`xref_stream_section`, 8 s -> 1 ms), images over 2^26 pixels on a side without
+a codec are left out (18 GB), blank content is dropped as it comes and streams
+that swell a hundredfold are unpacked in small pieces (5.6 -> 0.3 GB).
+
+Clips: `State` in `render/clip.rs` has `spans` (16 borders a row) until a shape
+is crossed twice; `Fine::flood` holds fills back with their `Rim`; `Steps` is
+the list of clips of a batch. `Shape::between` in `fill.rs` is the direct way
+for rows between two edges. Next: abismo (the main thread), fractal.

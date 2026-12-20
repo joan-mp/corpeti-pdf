@@ -266,6 +266,8 @@ pub fn parse_table(file: &[u8], pos: usize) -> Option<(Vec<TableSub>, Dict)> {
         }
         let start = p.pos;
         let stride = detect_stride(file, start);
+        // As many as there is room for, whatever it says.
+        let count = count.min((file.len() - start) as u64 / stride.max(1) as u64 + 1);
         subs.push(TableSub { first: first as u32, count: count as u32, offset: start as u64, stride });
         p.pos = start + count as usize * stride as usize;
         if p.pos > file.len() {

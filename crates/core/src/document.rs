@@ -633,7 +633,9 @@ impl Document {
                         StreamData::Owned(v) => SharedBytes::Owned(v.clone()),
                     },
                 };
-                let r: Box<dyn Read + Send + 'a> = Box::new(crate::inflate::ParallelInflate::new(shared, 256 << 10));
+                // Pieces are kept unpacked: make less of them if they swell.
+                let swells = filters::swells(shared.as_ref());
+                let r: Box<dyn Read + Send + 'a> = Box::new(crate::inflate::ParallelInflate::new(shared, if swells { 16 << 10 } else { 256 << 10 }));
                 let r = filters::with_predictor(r, &first.params);
                 return apply_chain(r, &chain[1..]);
             }
@@ -815,13 +817,17 @@ fn xref_stream_section(data: &[u8], d: &Dict, s: usize, len: usize) -> Option<Se
         if pair.len() < 2 {
             break;
         }
-        let (first, count) = (pair[0].max(0) as u32, pair[1].max(0) as u32);
+        let (Ok(first), Ok(count)) = (u32::try_from(pair[0].max(0)), u32::try_from(pair[1].max(0))) else { break };
         subs.push(StreamSub { first, count, data_off: doff });
         doff = doff.checked_add((count as usize).checked_mul(esize)?)?;
     }
     subs.sort_by_key(|s| s.first);
     let raw = &data[s..s + len];
     let data = decode_xref(raw, &chain, doff);
+    // As many as there are, whatever it says.
+    for s in &mut subs {
+        s.count = s.count.min((data.len().saturating_sub(s.data_off) / esize.max(1)) as u32);
+    }
     Some(Section::Stream { w, subs, data })
 }
 

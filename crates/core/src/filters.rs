@@ -78,6 +78,14 @@ fn param_i(p: &Option<Dict>, k: &str, def: i64) -> i64 {
     p.as_ref().and_then(|d| d.get(k)).and_then(|o| o.as_i64()).unwrap_or(def)
 }
 
+/// Whether what is packed here begins as something a hundred times as long.
+pub fn swells(packed: &[u8]) -> bool {
+    let mut d = Decompress::new(true);
+    let mut out = vec![0; 400 << 10];
+    let _ = d.decompress(&packed[..packed.len().min(4 << 10)], &mut out, FlushDecompress::None);
+    d.total_out() as usize == out.len()
+}
+
 /// Wrap `src` with the non-image filters of `chain`. Returns the reader and,
 /// if the chain ends with an image codec, that codec's spec.
 pub fn apply_chain<'a>(

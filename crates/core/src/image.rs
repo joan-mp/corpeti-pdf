@@ -173,6 +173,10 @@ pub fn decode_image_cancellable(
     }
     let mut cut = WHOLE;
 
+    // Some say they are larger than anything can be, and have next to nothing.
+    if codec.is_none() && w.max(h) > MOST {
+        return None;
+    }
     // Decode the base image.
     let (tw, th) = target(w, h, max);
     let mut img = match codec.as_ref().map(|c| c.filter) {
@@ -936,6 +940,9 @@ fn flush_row(acc: &[u32], out: &mut [u8]) {
         (0..4).for_each(|c| o[c] = ((a[c] as u64 * last.1) >> 40) as u8);
     }
 }
+
+/// Pixels on a side.
+const MOST: usize = 1 << 26;
 
 /// Bytes of rows read before they are converted, while the next are read.
 const BATCH: usize = 4 << 20;

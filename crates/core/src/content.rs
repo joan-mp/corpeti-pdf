@@ -409,12 +409,19 @@ impl Lexed {
 pub type Pieces = std::sync::mpsc::Receiver<std::sync::mpsc::Receiver<Lexed>>;
 
 const PIECE: usize = 512 << 10;
+/// No more of it is read if there is nowhere to cut in so much.
+const ENDLESS: usize = 256 << 20;
 
 /// Where content can be cut near the end: after a line that ends with what
 /// looks like an operator. Whether that was right shows later.
 fn cut(text: &[u8]) -> Option<usize> {
     let from = text.len() - text.len() / 4;
     let after = |i: usize| (text[i - 1].is_ascii_alphabetic() || text[i - 1] == b'*').then_some(i + 1);
+    // Nothing but blanks there: cut before them.
+    let last = text.iter().rposition(|&c| !crate::parse::is_ws(c));
+    if let Some(i) = last.filter(|&i| i + 1 < from) {
+        return after(i + 1).filter(|_| !text.contains(&b'%'));
+    }
     let line = (from..text.len()).rev().filter(|&i| matches!(text[i], b'\n' | b'\r')).find_map(after);
     // All in one line. A comment would hide that its end was cut off.
     line.or_else(|| (from..text.len()).rev().filter(|&i| text[i] == b' ').find_map(after).filter(|_| !text.contains(&b'%')))
@@ -496,6 +503,9 @@ pub fn read_ahead<'s, 'e: 's>(sc: &'s std::thread::Scope<'s, 'e>, mut src: Box<d
             if full {
                 match cut(&text) {
                     Some(at) => rest = text.split_off(at),
+                    // Nothing can be made of blanks alone.
+                    None if text.iter().all(|&c| crate::parse::is_ws(c)) => continue,
+                    None if text.len() >= ENDLESS => return,
                     None => {
                         rest = text;
                         continue;
@@ -923,6 +933,20 @@ mod tests {
         assert_eq!(view.args[0].as_str_bytes().unwrap(), b"word");
         assert_eq!(stream.next_view(&mut args, &mut op).unwrap().op, b"Q");
         assert!(stream.next_view(&mut args, &mut op).is_none());
+    }
+
+    /// Blanks for longer than a piece, and what comes after them.
+    #[test]
+    fn blanks_are_let_go() {
+        let mut text = b"1 w\n".to_vec();
+        text.resize(5 * PIECE, 0);
+        text.extend_from_slice(b"\n2 w\n");
+        let pieces = std::thread::scope(|sc| {
+            let all = read_ahead(sc, Box::new(&text[..]), None);
+            all.iter().map(|p| p.recv().unwrap()).map(|l| (l.text.len(), l.batches.iter().map(|b| b.len()).sum::<usize>())).collect::<Vec<_>>()
+        });
+        assert_eq!(pieces.iter().map(|p| p.1).sum::<usize>(), 2);
+        assert!(pieces.iter().map(|p| p.0).sum::<usize>() < 3 * PIECE, "{pieces:?}");
     }
 
     /// Paths put together in batches are those of their operators one by one.
