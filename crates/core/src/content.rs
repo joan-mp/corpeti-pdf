@@ -607,7 +607,7 @@ pub enum Ask<'a> {
 }
 
 /// With more XObjects than this in a batch, nobody asks about each.
-pub const MANY: usize = 64;
+pub const MANY: usize = 256;
 
 /// About how much work to hand over at once, and how little is not worth it.
 const SEGMENT: u32 = 1024;
