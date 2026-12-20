@@ -14,21 +14,21 @@ Corpeti the median of five. "Best" is the fastest reader with a valid picture.
 
 | Page | Corpeti | Place | Best | Ratio | CPU s, ours / its | MB, ours / its | Off, ours / its |
 |---|---:|---:|---|---:|---:|---:|---:|
-| fractal  | 49.3 | 7 of 9 | kret-pdf-engine 18.8 | 2.62 | 0.34 / 0.06 | 42 / 24 | - / - |
-| gigapixel  | 1,550.5 | 1 of 18 | Quijote 2 1,641.1 | 0.94 | 26.63 / 10.55 | 341 / 103 | - / - |
-| abismo  | 784.0 | 5 of 18 | Galgo 369.7 | 2.12 | 5.87 / 2.28 | 538 / 365 | - / - |
-| malla  | 163.5 | 1 of 20 | kret-pdf-engine 188.3 | 0.87 | 2.11 / 0.99 | 137 / 108 | - / - |
-| infinito  | 44.1 | 4 of 17 | Quijote 2 29.6 | 1.49 | 0.28 / 0.13 | 113 / 85 | - / - |
-| infinito 982335 | 168.9 | 3 of 13 | Quijote 2 125.8 | 1.34 | 1.79 / 0.69 | 202 / 149 | - / - |
-| infinito 999999 | 180.4 | 4 of 13 | Quijote 2 120.6 | 1.50 | 1.75 / 0.69 | 201 / 148 | - / - |
-| babel  | 4.5 | 2 of 11 | Quijote 2 2.8 | 1.61 | 0.01 / 0.01 | 15 / 15 | 2.415 / 0.0 |
-| babel 2 | 18.8 | 3 of 10 | Galgo 12.8 | 1.47 | 0.13 / 0.07 | 91 / 22 | 2.151 / 1.798 |
-| oraculo  | 42.2 | 1 of 14 | Quijote 2 50.4 | 0.84 | 0.38 / 0.29 | 39 / 29 | 0.036 / 0.016 |
-| firmamento  | 96.8 | 1 of 8 | kret-pdf-engine 143.6 | 0.67 | 1.28 / 0.85 | 49 / 26 | 0.012 / 0.012 |
-| enigma  | 703.7 | 1 of 6 | kret-pdf-engine 1,797.7 | 0.39 | 11.83 / 10.60 | 126 / 89 | 0.000 / 0.0 |
-| guiones  | 5.5 | 5 of 12 | Quijote 2 1.7 | 3.24 | 0.03 / 0.01 | 17 / 11 | 2.780 / 0.0 |
-| ovillo  | 169.6 | 1 of 16 | Galgo 257.4 | 0.66 | 2.08 / 1.77 | 111 / 130 | 0.663 / 14.775 |
-| cebolla  | 1,631.1 | 2 of 11 | kret-pdf-engine 1,109.3 | 1.47 | 16.94 / 1.24 | 159 / 94 | 0.617 / 1.162 |
+| fractal  | 51.9 | 7 of 9 | kret-pdf-engine 18.8 | 2.76 | 0.36 / 0.06 | 45 / 24 | - / - |
+| gigapixel  | 1,546.1 | 1 of 18 | Quijote 2 1,641.1 | 0.94 | 26.48 / 10.55 | 409 / 103 | - / - |
+| abismo  | 775.4 | 5 of 18 | Galgo 369.7 | 2.10 | 5.25 / 2.28 | 417 / 365 | - / - |
+| malla  | 169.5 | 1 of 20 | kret-pdf-engine 188.3 | 0.90 | 2.19 / 0.99 | 184 / 108 | - / - |
+| infinito  | 39.9 | 4 of 17 | Quijote 2 29.6 | 1.35 | 0.26 / 0.13 | 156 / 85 | - / - |
+| infinito 982335 | 168.9 | 3 of 13 | Quijote 2 125.8 | 1.34 | 1.79 / 0.69 | 218 / 149 | - / - |
+| infinito 999999 | 167.6 | 4 of 13 | Quijote 2 120.6 | 1.39 | 1.70 / 0.69 | 217 / 148 | - / - |
+| babel  | 3.7 | 2 of 11 | Quijote 2 2.8 | 1.32 | 0.01 / 0.01 | 15 / 15 | 2.415 / 0.0 |
+| babel 2 | 19.5 | 3 of 10 | Galgo 12.8 | 1.52 | 0.16 / 0.07 | 92 / 22 | 2.151 / 1.798 |
+| oraculo  | 40.4 | 1 of 14 | Quijote 2 50.4 | 0.80 | 0.39 / 0.29 | 49 / 29 | 0.036 / 0.016 |
+| firmamento  | 94.5 | 1 of 8 | kret-pdf-engine 143.6 | 0.66 | 1.27 / 0.85 | 55 / 26 | 0.012 / 0.012 |
+| enigma  | 697.5 | 1 of 6 | kret-pdf-engine 1,797.7 | 0.39 | 12.08 / 10.60 | 127 / 89 | 0.000 / 0.0 |
+| guiones  | 5.4 | 5 of 12 | Quijote 2 1.7 | 3.18 | 0.04 / 0.01 | 16 / 11 | 2.780 / 0.0 |
+| ovillo  | 171.6 | 1 of 16 | Galgo 257.4 | 0.67 | 2.03 / 1.77 | 111 / 130 | 0.663 / 14.775 |
+| cebolla  | 1,561.9 | 2 of 11 | kret-pdf-engine 1,109.3 | 1.41 | 16.57 / 1.24 | 187 / 94 | 0.617 / 1.162 |
 
 Corpeti finishes all 15 pages, as do kret-pdf-engine, centollo, LaminaPDF and
 PDFinitivo. Seven pages have no computed answer: they look like those of the

@@ -4,7 +4,7 @@ The claim to prove: speed is limited by the processor, not by our code. A
 case counts as proven when its time is within about 1.5x of a floor worked out
 from measured hardware speeds. **As of 2026-12-20 that is shown for one
 calculation, the loop of enigma, and for no whole page of another kind.** Even
-there it holds for the method, not for every method there could be. Nine cases
+there it holds for the method, not for every method there could be. Twelve cases
 keep all cores busy, the second question below, which says nothing about how
 much of that work is needed.
 
@@ -69,33 +69,33 @@ than a 7.9th, but for what the second thread of each core adds.
 
 | Case | One core | All | A 7.9th | Ratio |
 |---|---|---|---|---|
-| gigapixel | 13.75 | 1.523 | 1.741 | 0.9 |
-| park_north_manitou | 0.13 | 0.018 | 0.016 | 1.1 |
-| scan_ankara_1924 | 0.25 | 0.038 | 0.032 | 1.2 |
-| enigma | 4.22 | 0.691 | 0.534 | 1.3 |
-| ovillo | 0.90 | 0.146 | 0.114 | 1.3 |
-| topo_scan_1984 | 0.23 | 0.040 | 0.029 | 1.4 |
-| firmamento | 0.57 | 0.099 | 0.073 | 1.4 |
-| geology_arkansas | 1.16 | 0.228 | 0.147 | 1.5 |
-| geology_deathvalley | 1.10 | 0.206 | 0.139 | 1.5 |
-| plan_mislata | 0.40 | 0.081 | 0.050 | 1.6 |
-| park_valley_forge | 0.31 | 0.068 | 0.039 | 1.7 |
-| oraculo | 0.17 | 0.036 | 0.022 | 1.7 |
-| cebolla | 7.13 | 1.594 | 0.902 | 1.8 |
-| malla | 0.74 | 0.168 | 0.093 | 1.8 |
-| geology_fraser | 1.70 | 0.381 | 0.215 | 1.8 |
-| topo_canyon | 0.28 | 0.069 | 0.036 | 1.9 |
-| topo_manhattan | 0.34 | 0.091 | 0.043 | 2.1 |
-| geology_michie | 0.19 | 0.051 | 0.025 | 2.1 |
-| abismo | 2.21 | 0.623 | 0.280 | 2.2 |
-| vaccination_sites | 0.64 | 0.186 | 0.082 | 2.3 |
-| topo_rockies | 0.23 | 0.070 | 0.029 | 2.4 |
-| infinito | 0.12 | 0.041 | 0.015 | 2.7 |
-| icemap | 0.06 | 0.022 | 0.007 | 3.0 |
-| topo_wetlands | 0.11 | 0.046 | 0.014 | 3.3 |
-| fractal | 0.07 | 0.035 | 0.009 | 3.7 |
+| gigapixel | 13.99 | 1.493 | 1.771 | 0.8 |
+| scan_ankara_1924 | 0.25 | 0.029 | 0.031 | 0.9 |
+| park_north_manitou | 0.12 | 0.015 | 0.015 | 1.0 |
+| topo_scan_1984 | 0.23 | 0.030 | 0.029 | 1.0 |
+| icemap | 0.05 | 0.007 | 0.006 | 1.1 |
+| geology_arkansas | 1.09 | 0.172 | 0.138 | 1.2 |
+| enigma | 4.20 | 0.677 | 0.532 | 1.3 |
+| geology_deathvalley | 1.03 | 0.169 | 0.131 | 1.3 |
+| firmamento | 0.57 | 0.094 | 0.072 | 1.3 |
+| plan_mislata | 0.39 | 0.064 | 0.049 | 1.3 |
+| ovillo | 0.89 | 0.157 | 0.112 | 1.4 |
+| park_valley_forge | 0.29 | 0.053 | 0.037 | 1.4 |
+| geology_fraser | 1.59 | 0.304 | 0.202 | 1.5 |
+| topo_rockies | 0.23 | 0.045 | 0.029 | 1.5 |
+| topo_manhattan | 0.33 | 0.065 | 0.042 | 1.5 |
+| topo_canyon | 0.27 | 0.056 | 0.035 | 1.6 |
+| geology_michie | 0.18 | 0.039 | 0.023 | 1.7 |
+| oraculo | 0.16 | 0.034 | 0.020 | 1.7 |
+| cebolla | 6.97 | 1.558 | 0.883 | 1.8 |
+| vaccination_sites | 0.59 | 0.134 | 0.074 | 1.8 |
+| malla | 0.74 | 0.169 | 0.093 | 1.8 |
+| abismo | 2.25 | 0.608 | 0.285 | 2.1 |
+| topo_wetlands | 0.11 | 0.037 | 0.014 | 2.6 |
+| infinito | 0.12 | 0.039 | 0.015 | 2.6 |
+| fractal | 0.07 | 0.037 | 0.009 | 4.0 |
 
-Within 1.5x: gigapixel, park_north_manitou, scan_ankara_1924, enigma, ovillo, topo_scan_1984, firmamento, geology_arkansas, geology_deathvalley.
+Within 1.5x: gigapixel, scan_ankara_1924, park_north_manitou, topo_scan_1984, icemap, geology_arkansas, enigma, geology_deathvalley, firmamento, plan_mislata, ovillo, park_valley_forge.
 Too short to tell (guiones, babel): most of it is
 starting the program.
 
@@ -114,8 +114,10 @@ starting the program.
   were 33 of 144 ms on the main thread of vaccination and 49 of 259 in fraser,
   but the page got only 4% and 1% faster: it then waits for other things.
 - **New memory.** The system hands out pages one at a time, under one lock.
-  Blocks from 1 MB on come in pages of 2 MB (`alloc.rs`); smaller ones don't.
-  Look at `sys` in `time` before anything else.
+  Blocks from 1 MB on come in pages of 2 MB, smaller ones don't. Blocks up to
+  1 KB no longer go through the system's allocator (`small.rs`): page after
+  page was read on one core and freed on another, and both queued for a lock.
+  Vaccination 163 -> 138 ms, fraser 356 -> 304. Look at `sys` in `time` first.
 - **scan_ankara_1924**: one JPEG of 32.7 MB, 2.39 million blocks of 109 bits
   or about 20 symbols each. Each symbol needs the place where the one before
   ends, a chain of some 7 cycles: 2.39 x 10^6 x 20 x 7 = 3.3 x 10^8 cycles on
@@ -125,7 +127,7 @@ starting the program.
   clips pass through each pixel, each worked out in 16 samples.
 - **Work on one core, all maps together** (10 s): decompression about 20%,
   reading operators 10%, colors of images 8%, JPEG 8%; the rest is spread thin.
-- **Memory on maps**: 70-700 MB, where Poppler takes 30-160 MB.
+- **Memory on maps**: 78-430 MB, where Poppler takes 30-160 MB.
 
 ## Tried, without gain
 
@@ -135,6 +137,8 @@ starting the program.
 - mimalloc for everything: 10-37% faster on large pages, 2 to 5 times the
   memory. Only for blocks up to 4 KB: fraser 1.25x, vaccination 1.13x, the
   rest the same or slower, 10-20% more memory.
+- Keeping 8 to 64 MB of freed large blocks to use again: no faster than giving
+  them back at once, and more memory.
 - Keeping large buffers and short clip paths out of the allocator: nothing.
 - Nested clips (cebolla): leaving out rows that a clip does not change, and
   opaque paint that the next one hides: 9% there, nothing anywhere else. Its
@@ -170,21 +174,21 @@ may the energy it takes: not measured.
 
 ```
                       ours s   CPU s     MB   poppler s   MB   mean difference
-geology_arkansas        0.24    3.15    421        5.76   55   2.84
-geology_deathvalley     0.23    2.46    621        3.25   53   3.13
-geology_fraser          0.37    4.19    339        5.94   41   2.22
-geology_michie          0.06    0.46    155        2.38   60   66.13
-icemap                  0.02    0.14     75        0.17   35   4.32
+geology_arkansas        0.18    2.47    401        5.76   55   2.84
+geology_deathvalley     0.18    2.23    428        3.25   53   3.13
+geology_fraser          0.31    3.88    324        5.94   41   2.22
+geology_michie          0.05    0.43    151        2.38   60   66.13
+icemap                  0.02    0.13     80        0.17   35   4.32
 park_north_manitou      0.03    0.28     78        0.56   30   2.31
-park_valley_forge       0.07    0.82    334        0.89   67   1.66
-plan_mislata            0.08    0.96    158        1.31   31   1.36
+park_valley_forge       0.06    0.75    278        0.89   67   1.66
+plan_mislata            0.07    0.97    177        1.31   31   1.36
 scan_ankara_1924        0.04    0.53     89        0.77   39   5.62
-topo_canyon             0.07    0.66    142        0.82   37   3.38
-topo_manhattan          0.08    0.86    154        0.89   48   1.95
-topo_rockies            0.06    0.58    129        0.71   37   2.27
-topo_scan_1984          0.04    0.49    135        1.00   31   3.28
-topo_wetlands           0.05    0.25    115        0.40   35   0.73
-vaccination_sites       0.17    1.69    336       87.51  157   1.33
+topo_canyon             0.06    0.61    166        0.82   37   3.38
+topo_manhattan          0.07    0.77    180        0.89   48   1.95
+topo_rockies            0.05    0.53    159        0.71   37   2.27
+topo_scan_1984          0.04    0.51    137        1.00   31   3.28
+topo_wetlands           0.04    0.28     97        0.40   35   0.73
+vaccination_sites       0.14    1.44    301       87.51  157   1.33
 ```
 
 geology_michie differs because Poppler shows a photo whose parent layer is

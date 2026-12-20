@@ -450,6 +450,28 @@ They showed what neither the arena nor the pdf.js corpus did; see
   main thread waits for them 86 ms in all; more readers or other sizes of
   pieces change nothing. Its 230 ms on the main thread are spread thin.
 
+### Memory, evening of 2026-12-20
+
+- `render/mod.rs`, `Glyphs`: the glyph cache is in 16 parts with locks of their
+  own. Rockies and Manhattan 5% faster.
+- `small.rs`: blocks up to 1 KB. A thread keeps what it frees and trades whole
+  batches. `trim` gives back runs of 64 KB that are free altogether.
+- `big.rs` (Linux): blocks from 2 MB on are mapped one by one where a large page
+  begins, and unmapped when freed. `alloc::start`, first thing in `main`, fixes
+  the thresholds of glibc, which no longer sees large blocks to learn from.
+- `document.rs`, `Kept`: objects that nobody asked for again while 32 MB of
+  others came are forgotten. They used to stay for good: 0.75 KB for each page
+  gone through, without end. `examples/walk.rs` shows it.
+- The viewer gives memory back 1.5 s after the last picture (`pool.rs`, `REST`).
+- Viewer, peak while scrolling: infinito 1060 -> 705 MB, vaccination 271 -> 223.
+  At rest: 435 -> 231 MB for vaccination, 107 -> 59 for Manhattan. Single pages
+  in the CLI went both ways: abismo 533 -> 418, but gigapixel 341 -> 409, malla
+  137 -> 184, infinito 198 -> 220.
+- Still open: scrolling fast through infinito holds 450-800 MB that is in use,
+  mostly layers of the size of the screen.
+- Measure memory of the viewer several times and interleaved: the same build
+  peaks anywhere between 870 and 1,390 MB on infinito.
+
 ## 6. Known failure points (by priority)
 
 1. **Corpus differences not yet explained or fixed** (§3e). Known real ones:
