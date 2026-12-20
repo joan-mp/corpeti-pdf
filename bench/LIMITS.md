@@ -99,6 +99,14 @@ starting the program.
   vaccination, wetlands. Forms and images are now decoded ahead on other
   cores and large parts of a page are gone through in parallel (`ahead.rs`,
   `plan.rs`, `fork.rs`), but one stream is still read from front to back.
+- **Operators** are read at 4.1 to 6.0 cycles a byte (`examples/lex.rs`, one
+  fast core: 1,350 MB/s for fraser, 880 for wetlands), where it was 10. Finding
+  the tokens and converting numbers has no loops or lookups any more
+  (`quick.rs`), but goes one number at a time, some 100 instructions each.
+  Several numbers at once would be less work. No floor worked out.
+- **Objects used in content** are loaded by those who read it in advance. They
+  were 33 of 144 ms on the main thread of vaccination and 49 of 259 in fraser,
+  but the page got only 4% and 1% faster: it then waits for other things.
 - **New memory.** The system hands out pages one at a time, under one lock.
   Blocks from 1 MB on come in pages of 2 MB (`alloc.rs`); smaller ones don't.
   Look at `sys` in `time` before anything else.
@@ -129,9 +137,6 @@ starting the program.
   of the 16 lines of samples would be less work, but only for convex clips.
 - A faster hash for tables: 0-2%. 4 to 14 readers of content instead of 6, and
   pieces of 128 or 256 KB instead of 512: nothing, or slower.
-- Objects loaded by those who read ahead: they were 33 of 144 ms on the main
-  thread of vaccination and 49 of 259 in fraser, but the page gets only 4% and
-  1% faster, as it then waits for other things.
 - Smaller buffers for small forms, and lists of operators used again: nothing
   to measure, kept for being less work.
 

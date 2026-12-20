@@ -170,6 +170,30 @@ impl<'a> ContentLexer<'a> {
         }
     }
 
+    /// Read operations, but for anything out of the ordinary. Those of the
+    /// path in `open` are put into `paths`, and a new one is begun as it
+    /// comes. Returns the first one that is not of a path.
+    #[inline(always)]
+    fn quick(&mut self, paths: &mut UPath, open: &mut Option<Piece>, left: &mut usize, args: &mut Vec<Object>, op: &mut [u8; 16]) -> Option<usize> {
+        let mut other = None;
+        let end = crate::quick::read(&self.buf, self.pos, |name, a| {
+            if open.is_none() && matches!(name, b"m" | b"re") {
+                *open = Some(paths.begin());
+            }
+            if open.is_some() && paths.op_with(name, |i| a.get(i)) {
+                *left -= 1;
+                return *left > 0;
+            }
+            args.extend(a.objects());
+            op[..name.len()].copy_from_slice(name);
+            other = Some(name.len());
+            false
+        });
+        self.consumed += (end - self.pos) as u64;
+        self.pos = end;
+        other
+    }
+
     /// After `BI`: parse the inline image dictionary, `ID`, data and `EI`.
     pub fn inline_image(&mut self) -> Option<InlineImage> {
         self.ensure(MIN_AHEAD * 4);
@@ -527,12 +551,18 @@ impl OpBatch {
         let mut open: Option<Piece> = None;
         // Not within a path, unless it is endless: what is left of it would
         // have to be put together one point at a time.
-        for i in 0..LONG_PATH {
-            if self.ops.len() >= BATCH_OPS || i >= BATCH_OPS * 4 && open.is_none() {
+        let mut left = LONG_PATH;
+        while left > 0 {
+            if self.ops.len() >= BATCH_OPS || left <= LONG_PATH - BATCH_OPS * 4 && open.is_none() {
                 break;
             }
             let start = self.args.len();
-            let Some(n) = lex.next_append(&mut self.args, &mut op) else {
+            let quick = lex.quick(&mut self.paths, &mut open, &mut left, &mut self.args, &mut op);
+            if left == 0 {
+                break;
+            }
+            left -= 1;
+            let Some(n) = quick.or_else(|| lex.next_append(&mut self.args, &mut op)) else {
                 self.close(open);
                 self.plan.end();
                 return true;
@@ -873,6 +903,7 @@ impl OpStream for PipedOps<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::Seg;
 
     #[test]
     fn borrowed_operands_and_inline_images_cross_batch_boundaries() {
@@ -919,6 +950,73 @@ mod tests {
         let one = run(&mut ContentLexer::from_bytes(text.clone().into_bytes()));
         assert_eq!(one.len(), 3 + 1 + 1800);
         assert!(one == run(&mut PipedOps::lexing(ContentLexer::from_bytes(text.into_bytes()))));
+    }
+
+    /// Whatever is written there, both ways to read it agree on every bit.
+    #[test]
+    fn reading_quickly_changes_nothing() {
+        let mut seed = 1u64;
+        let mut any = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let odd = [
+            "-0", "-0.0", "-.0", "0.", ".", "-", "+", "--5", "+3.5", "-+2", "1.2.3", "12-3", "1e5", "-.5", "00012.500", "5abc", "true", "null", "/N", "/N#20x",
+            "(a 1 l)", "[1 2 (x)]", "<41>", "<</A 1>>", "% 1 2 l\n", "999999999999999", "1234567890123456", "0.123456789012345", "0.1234567890123456",
+            "000000000000000000000001", "123456789012345678901234567890.5", "\u{b}", "\u{b}7", "]", ">", "}", "é", "7/N", "8[1]", "9(x)",
+        ];
+        let ops = ["m", "l", "c", "v", "y", "h", "re", "m", "l", "c", "S", "f*", "q", "Q", "cm", "w", "rg", "'", "\"", "d0", "BT", "scn", "BDC", "l/N", "long", "n"];
+        let spaces = [" ", " ", " ", " ", "\n", "\r\n", "\t", "  ", "\0", "\u{c}", "                                                                       "];
+        for round in 0..400 {
+            let mut text = String::new();
+            for _ in 0..600 {
+                for _ in 0..[0, 2, 2, 2, 6, 4, 9, 1][any(8)] {
+                    if round % 4 > 0 && any([1, 400, 40, 8][round % 4]) == 0 {
+                        text += odd[any(odd.len())];
+                    } else {
+                        let most = 10usize.pow(1 + any(7) as u32);
+                        let whole = any(most);
+                        let sign = ["", "-"][any(2)];
+                        match any(3) {
+                            0 => text += &format!("{sign}{whole}"),
+                            1 => text += &format!("{sign}{whole}.{:0w$}", any(1000), w = 1 + any(8)),
+                            _ => text += &format!("{sign}.{whole}"),
+                        }
+                    }
+                    text += spaces[any(spaces.len())];
+                }
+                text += ops[any(ops.len())];
+                text += spaces[any(spaces.len())];
+            }
+            let show = |a: &[Object]| a.iter().map(|o| match o {
+                Object::Real(r) => format!("{:x} ", r.to_bits()),
+                o => format!("{o:?} "),
+            }).collect::<String>();
+            let points = |p: &UPath| p.segments().map(|s| match s {
+                Seg::M(x, y) | Seg::L(x, y) => format!("{:x} {:x} ", x.to_bits(), y.to_bits()),
+                s => format!("{s:?} "),
+            }).collect::<String>();
+            let run = |stream: &mut dyn OpStream| {
+                let (mut args, mut op) = (Vec::new(), [0; 16]);
+                let (mut path, mut out) = (UPath::default(), Vec::new());
+                while let Some(v) = stream.next_view(&mut args, &mut op) {
+                    if let Some((all, p)) = v.path {
+                        path.append(all, p);
+                    } else if !path.op(v.op, v.args) {
+                        out.push(format!("{} {}| {}", String::from_utf8_lossy(v.op), show(v.args), points(&path)));
+                        path.clear();
+                    }
+                }
+                out
+            };
+            let slow = run(&mut ContentLexer::from_bytes(text.clone().into_bytes()));
+            let quick = run(&mut PipedOps::lexing(ContentLexer::from_bytes(text.clone().into_bytes())));
+            let part = run(&mut PipedOps::lexing(ContentLexer::new(Box::new(text.as_bytes()))));
+            for (i, s) in slow.iter().enumerate() {
+                assert_eq!(Some(s), quick.get(i), "round {round}, operation {i}");
+            }
+            assert!(slow.len() == quick.len() && quick == part, "round {round}");
+        }
     }
 
     /// Cut anywhere, content reads the same: in strings, images, comments.

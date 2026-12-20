@@ -78,6 +78,7 @@ The workspace `Cargo.toml` has three crates. `.cargo/config.toml` sets
 | `content.rs` | content-stream lexer; `OpStream` trait; `produce` / `PipedOps` lex on a producer thread for contents ≥ 256 KB |
 | `image.rs` | `decode_image` and `decode_image_cancellable`; `RowConv`; box-filter downsampling while decoding; `convert_parallel` (sink-mode parallel inflate plus parallel downsample for big Flate images); JPEG, JPX and JBIG2 |
 | `color.rs`, `function.rs` | colour spaces, PDF functions (types 0, 2, 3, 4) |
+| `quick.rs` | the fast way through numbers and operators of content, with AVX-512, SSE or neither |
 | `ps.rs`, `psc.rs` | PostScript calculator: interpreter, and `psc`, which compiles to SSA with loop rerolling and Brent cycle detection; `psc/narrow.rs` proves when a loop can run in 32 bits |
 | `shading.rs`, `mesh.rs` | shading types 1–3; types 4–7 with 16 samples per pixel, front to back, in parallel tiles |
 | `font/` | own CFF engine (`cff.rs`), Type 1, TrueType, Type 3, CMaps, encodings, std14 substitutes; `fallback.rs` takes codes of composite fonts that are not embedded to Unicode and finds a system font; `Font.uid` for glyph caching |
@@ -426,6 +427,12 @@ They showed what neither the arena nor the pdf.js corpus did; see
   levels, and the index of all pages is made instead.
 - `content.rs`, `Names`: who reads a piece of content in advance also loads the
   objects its names stand for. Too late is no harm: whoever draws does it then.
+- `quick.rs` reads plain numbers and operators 64 bytes at a time, and leaves
+  everything else to `ContentLexer::next_append`. Both have to agree on every
+  bit: `reading_quickly_changes_nothing` compares them on random content. 2.2
+  to 2.8 times as fast; maps take 4-9% less time and up to a third fewer
+  instructions. `examples/lex.rs` times it, `examples/dump.rs` writes out
+  content.
 - The CLI ends with `process::exit` and frees nothing; this makes the whole
   process shorter, not the drawing.
 - `geology_fraser` has 228 MB of operators. Unpacking them takes 93 ms and the

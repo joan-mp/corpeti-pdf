@@ -21,6 +21,8 @@ pub mod raster;
 
 pub(crate) use annots::text_string;
 pub(crate) use path::{Piece, UPath};
+#[cfg(test)]
+pub(crate) use path::Seg;
 
 use crate::document::Document;
 use crate::geom::Matrix;

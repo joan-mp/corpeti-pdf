@@ -94,7 +94,11 @@ impl UPath {
     /// Run a path operator; false if it isn't one.
     #[inline]
     pub fn op(&mut self, op: &[u8], a: &[Object]) -> bool {
-        let n = |i: usize| a.get(i).and_then(|o| o.as_f64()).unwrap_or(0.0);
+        self.op_with(op, |i| a.get(i).and_then(|o| o.as_f64()).unwrap_or(0.0))
+    }
+    /// The same with operands from elsewhere, 0 for those that are missing.
+    #[inline(always)]
+    pub fn op_with(&mut self, op: &[u8], n: impl Fn(usize) -> f64) -> bool {
         match op {
             b"l" => self.line_to(n(0), n(1)),
             b"m" => self.move_to(n(0), n(1)),

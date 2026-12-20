@@ -22,6 +22,7 @@ pub mod pages;
 pub mod parse;
 pub mod ps;
 pub mod psc;
+mod quick;
 pub mod render;
 mod mesh;
 pub mod shading;
