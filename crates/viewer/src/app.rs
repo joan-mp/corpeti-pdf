@@ -1,5 +1,6 @@
 //! The reader: everything it shows and how it answers, without the window.
 
+use crate::fling::Fling;
 use crate::paint::*;
 use crate::pinch::Pinch;
 use crate::pool::{Boxes, Key as Part, Pool, Shot};
@@ -126,9 +127,8 @@ struct Book {
 struct Motion {
     /// Pixels left to glide after a key or a wheel step.
     glide: f64,
-    /// Pixels per second after a flick.
-    speed: (f64, f64),
-    recent: Vec<(Instant, f64, f64)>,
+    /// What fingers on the touchpad do, and what goes on after it.
+    fling: Fling,
 }
 
 #[derive(PartialEq)]
@@ -324,6 +324,7 @@ impl App {
                     }
                 }
                 Pinch::End => {}
+                Pinch::Hold => self.motion.fling.hold(),
             },
         }
     }
@@ -362,6 +363,11 @@ impl App {
             let s = b.view.spot();
             self.recent.put(Seen { path: b.path.clone(), page: s.page, y: s.y, fit: b.view.fit, scale: b.view.scale / self.k as f64 });
         }
+    }
+
+    /// Pages above the top of the screen, for tests.
+    pub fn place(&self) -> f64 {
+        self.book.as_ref().map_or(0.0, |b| b.view.spot().page as f64 + b.view.spot().y)
     }
 
     pub fn title(&self) -> String {
@@ -521,7 +527,8 @@ impl App {
 
     // ---------------------------------------------------------------- input
 
-    fn halt(&mut self) {
+    /// Stop all that moves.
+    pub fn halt(&mut self) {
         self.motion = Motion::default();
     }
 
@@ -532,6 +539,12 @@ impl App {
     pub fn wheel(&mut self, dx: f64, dy: f64, touchpad: bool, ended: bool) {
         self.dirty = true;
         let k = self.k as f64;
+        // Whatever was moving, this is what counts now.
+        if touchpad {
+            self.motion.fling.hold();
+        } else {
+            self.motion.fling = Fling::default();
+        }
         // Steps of a wheel, or pixels.
         let (px, py) = if touchpad { (dx, dy) } else { (dx * 64.0 * k, dy * 64.0 * k) };
         if let Some((x, y)) = self.pointer {
@@ -547,7 +560,6 @@ impl App {
         let (px, py) = if self.shift && !touchpad { (py, px) } else { (px, py) };
         self.show_bar();
         if !touchpad {
-            self.motion.speed = (0.0, 0.0);
             self.motion.glide -= py;
             if let Some(b) = &mut self.book {
                 b.view.scroll(-px, 0.0);
@@ -555,29 +567,18 @@ impl App {
             return;
         }
         let now = Instant::now();
-        let m = &mut self.motion;
-        m.recent.retain(|r| now - r.0 < Duration::from_millis(80));
-        if ended {
-            // Go on at the speed the fingers had.
-            let fresh = m.recent.last().is_some_and(|r| now - r.0 < Duration::from_millis(40));
-            if let (Some(first), true) = (m.recent.first(), fresh && m.recent.len() > 2) {
-                let t = (now - first.0).as_secs_f64().max(0.01);
-                let sum = m.recent.iter().fold((0.0, 0.0), |a, r| (a.0 + r.1, a.1 + r.2));
-                m.speed = (sum.0 / t, sum.1 / t);
-            }
-            m.recent.clear();
-            return;
+        // One direction may end while the other goes on.
+        if ended && (px, py) == (0.0, 0.0) {
+            return self.motion.fling.lift(now);
         }
-        m.glide = 0.0;
-        m.speed = (0.0, 0.0);
-        m.recent.push((now, -px, -py));
+        self.motion.glide = 0.0;
+        self.motion.fling.drag(now, [-px, -py]);
         if let Some(b) = &mut self.book {
             b.view.scroll(-px, -py);
         }
     }
 
     fn glide(&mut self, dy: f64) {
-        self.motion.speed = (0.0, 0.0);
         self.motion.glide += dy;
         self.show_bar();
     }
@@ -1038,6 +1039,7 @@ impl App {
     pub fn key(&mut self, key: &Key, text: Option<&str>) {
         self.dirty = true;
         self.rest = None;
+        self.motion.fling = Fling::default();
         let named = if let Key::Named(n) = key { Some(*n) } else { None };
         let typed = text.filter(|_| !self.ctrl && !self.alt).unwrap_or("");
         match &mut self.mode {
@@ -1161,11 +1163,11 @@ impl App {
 
     /// Move what is moving. Returns whether it still is.
     fn tick(&mut self, now: Instant) -> bool {
-        let dt = self.last_tick.map_or(0.008, |t| (now - t).as_secs_f64().min(0.05));
+        let dt = self.last_tick.map_or(0.008, |t| (now - t).as_secs_f64());
+        self.last_tick = None;
         let m = &mut self.motion;
-        let moving = m.glide != 0.0 || m.speed != (0.0, 0.0);
-        self.last_tick = moving.then_some(now);
-        if !moving {
+        let flung = m.fling.step(now);
+        if m.glide == 0.0 && flung.is_none() {
             return false;
         }
         let Some(b) = &mut self.book else { return false };
@@ -1174,19 +1176,16 @@ impl App {
             step = m.glide;
         }
         m.glide -= step;
-        let before = b.view.spot();
-        b.view.scroll(m.speed.0 * dt, step + m.speed.1 * dt);
-        if b.view.spot() == before && (step + m.speed.1 * dt).abs() >= 1.0 {
-            m.glide = 0.0; // at the end
-            m.speed.1 = 0.0;
+        let [dx, dy] = flung.unwrap_or_default();
+        let hit = b.view.scroll(dx, dy + step);
+        if hit[1] {
+            m.glide = 0.0;
         }
-        let k = (-dt / 0.325).exp();
-        m.speed = (m.speed.0 * k, m.speed.1 * k);
-        if m.speed.0.hypot(m.speed.1) < 12.0 * self.k as f64 {
-            m.speed = (0.0, 0.0);
-        }
+        m.fling.block(hit);
+        let moving = m.glide != 0.0 || m.fling.moving();
+        self.last_tick = moving.then_some(now);
         self.show_bar();
-        self.motion.glide != 0.0 || self.motion.speed != (0.0, 0.0)
+        moving
     }
 
     fn wait(&mut self, until: Instant) {
@@ -1256,7 +1255,14 @@ impl App {
         }
         let in_sight = wants.len();
         if let (Some(first), Some(last)) = (seen.first(), seen.last()) {
-            for page in [last.page + 1, first.page.wrapping_sub(1)] {
+            // The next one the way it moves, where it will stop, and the other.
+            let left = self.motion.glide + self.motion.fling.left()[1];
+            let (mut next, mut other) = (last.page + 1, first.page.wrapping_sub(1));
+            if left < 0.0 {
+                (next, other) = (other, next);
+            }
+            let stop = Some(v.page_after(left)).filter(|p| ![next, other].contains(p) && !(first.page..=last.page).contains(p));
+            for page in [Some(next), stop, Some(other)].into_iter().flatten() {
                 if page < v.count {
                     let (w, h) = v.page_size(page);
                     if w as i64 * h as i64 <= WHOLE {

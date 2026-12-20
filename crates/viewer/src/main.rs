@@ -4,6 +4,7 @@
 //! corpeti-pdf --snapshot OUT.ppm WIDTHxHEIGHT@SCALE [FILE] [ACTION...]
 
 mod app;
+mod fling;
 mod paint;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 mod pinch;
@@ -18,6 +19,7 @@ mod pinch {
         Begin,
         Move { zoom: f64, dx: f64, dy: f64 },
         End,
+        Hold,
     }
 }
 
@@ -69,7 +71,7 @@ impl Shell {
         window.pre_present_notify();
         let _ = buf.present();
         if self.trace {
-            eprintln!("[frame] at {:.1} ms, {:.2} ms, {}", self.start.elapsed().as_secs_f64() * 1e3, spent.as_secs_f64() * 1e3, if self.app.settled() { "complete" } else { "waiting for pages" });
+            eprintln!("[frame] at {:.1} ms, {:.2} ms, place {:.4}, {}", self.start.elapsed().as_secs_f64() * 1e3, spent.as_secs_f64() * 1e3, self.app.place(), if self.app.settled() { "complete" } else { "waiting for pages" });
         }
         if let Some(e) = &mut self.exercise {
             if let Some(l) = e.last.replace(t) {
@@ -227,6 +229,7 @@ impl ApplicationHandler<Event> for Shell {
             WindowEvent::CursorMoved { position, .. } => self.app.point(Some((position.x, position.y))),
             WindowEvent::CursorLeft { .. } => self.app.point(None),
             WindowEvent::MouseInput { state, button: b @ (MouseButton::Left | MouseButton::Middle), .. } => self.app.press(state == ElementState::Pressed, b == MouseButton::Middle),
+            WindowEvent::MouseInput { state: ElementState::Pressed, .. } => self.app.halt(),
             WindowEvent::MouseWheel { delta, phase, .. } => match delta {
                 MouseScrollDelta::LineDelta(x, y) => self.app.wheel(x as f64, y as f64, false, false),
                 MouseScrollDelta::PixelDelta(p) => self.app.wheel(p.x, p.y, true, phase == TouchPhase::Ended),

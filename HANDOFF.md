@@ -132,7 +132,8 @@ header, sidebar, search box and scrollbar.
 | `pool.rs` | two threads that draw pages, with cancel and prefetch, and one for rough pictures of slow pages (over 1 s); which of those are better drawn in tiles is told by a small sample; one that reads text; search in four, told in page order; copying |
 | `app.rs` | input, modes, selection, search, drawing of everything |
 | `paint.rs` | fonts, shapes, icons, highlights |
-| `pinch.rs` | touchpad pinch, straight from the Wayland protocol |
+| `fling.rs` | pages go on after the fingers leave the touchpad; a function of time, no window in it |
+| `pinch.rs` | touchpad pinch and resting fingers, straight from the Wayland protocol |
 | `recent.rs` | recent files and their place, `~/.local/state/corpeti-pdf/recent` |
 | `main.rs` | window, clipboard, test modes |
 
@@ -149,10 +150,15 @@ header, sidebar, search box and scrollbar.
   [ACTION...]` with `point=X,Y`, `drag=X,Y`, `copy`, `find=TEXT`, `enter`,
   `scroll=`, `click=`, `wait=MS`... A `copy` that prints `None` may just mean
   that the drag began on blank paper: look at the picture.
+- Flings follow GTK 3, which Evince uses, but its distances do not: GTK 3
+  moves the page `H^(2/3) / 10` pixels for each one the compositor reports
+  (9 with 860 pixels of height; GTK 4: 2.5), fingers and fling alike. Here it
+  is 1. To change it, scale `(dx, dy)` at the top of `App::wheel`.
 - `--exercise FILE` scrolls and prints frame times; `CORPETI_TRACE=1` prints
-  every frame. `mutter --headless --virtual-monitor 2560x1600@120` under
-  `dbus-run-session` gives a real compositor, and its
-  `org.gnome.Mutter.RemoteDesktop` interface real input.
+  every frame, and the place (page and part of it) it shows. `mutter
+  --headless --virtual-monitor 2560x1600@120` under `dbus-run-session` gives
+  a real compositor, and its `org.gnome.Mutter.RemoteDesktop` interface real
+  input (`NotifyPointerAxis` with flag 1 is fingers leaving the touchpad).
 - Measured (2560x1600 at 120 Hz): page complete 25–29 ms after launch, 28 MB,
   no CPU while idle, 8.3 ms between frames (worst 9.8), 0.7 ms to draw one.
 
@@ -437,9 +443,9 @@ They showed what neither the arena nor the pdf.js corpus did; see
 - Faster deflate block finder (parallel inflate is about 1.7–2.8 GB/s now;
   sequential is about 300–414 MB/s).
 - Speed up infinito, abismo, ovillo and oraculo.
-- **Viewer**: pinch has not been tried with real fingers; two pages side by
-  side, printing, notes and forms are missing. Scrolling needs no GPU here;
-  it may pay on Android.
+- **Viewer**: pinch and flings have not been tried with real fingers; two
+  pages side by side, printing, notes and forms are missing. Scrolling needs
+  no GPU here; it may pay on Android.
 - **Portability:**
   - ARM NEON paths;
   - macOS and Windows (`Source::release` is unix-only; Windows needs

@@ -1,10 +1,12 @@
-//! Touchpad pinches on Wayland, which winit does not report: read from the
-//! compositor on a queue of our own, over winit's connection.
+//! Touchpad pinches and resting fingers on Wayland, which winit does not
+//! report: read from the compositor on a queue of our own, over winit's
+//! connection.
 
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{wl_pointer::WlPointer, wl_registry::WlRegistry, wl_seat::WlSeat};
-use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle, WEnum};
+use wayland_client::{delegate_noop, Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::pointer_gestures::zv1::client::{
+    zwp_pointer_gesture_hold_v1::{self, ZwpPointerGestureHoldV1},
     zwp_pointer_gesture_pinch_v1::{Event, ZwpPointerGesturePinchV1},
     zwp_pointer_gestures_v1::ZwpPointerGesturesV1,
 };
@@ -16,12 +18,14 @@ pub enum Pinch {
     /// Scale since the last event, and movement in logical pixels.
     Move { zoom: f64, dx: f64, dy: f64 },
     End,
+    /// One or two fingers rest on the touchpad, as to stop what moves.
+    Hold,
 }
 
 struct State {
     tell: Box<dyn Fn(Pinch) + Send>,
     gestures: ZwpPointerGesturesV1,
-    pinch: Option<(WlPointer, ZwpPointerGesturePinchV1)>,
+    pinch: Option<(WlPointer, ZwpPointerGesturePinchV1, Option<ZwpPointerGestureHoldV1>)>,
     scale: f64,
 }
 
@@ -51,7 +55,9 @@ impl Dispatch<WlSeat, ()> for State {
             } else if s.pinch.is_none() {
                 let p = seat.get_pointer(qh, ());
                 let g = s.gestures.get_pinch_gesture(&p, qh, ());
-                s.pinch = Some((p, g));
+                // Older compositors have no holds.
+                let hold = (s.gestures.version() >= 3).then(|| s.gestures.get_hold_gesture(&p, qh, ()));
+                s.pinch = Some((p, g, hold));
             }
         }
     }
@@ -71,6 +77,15 @@ impl Dispatch<ZwpPointerGesturePinchV1, ()> for State {
             }
             Event::End { .. } => (s.tell)(Pinch::End),
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpPointerGestureHoldV1, ()> for State {
+    fn event(s: &mut State, _: &ZwpPointerGestureHoldV1, e: zwp_pointer_gesture_hold_v1::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
+        // As GTK 4 does. With more fingers it is for the desktop.
+        if let zwp_pointer_gesture_hold_v1::Event::Begin { fingers: 1 | 2, .. } = e {
+            (s.tell)(Pinch::Hold);
         }
     }
 }

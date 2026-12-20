@@ -158,17 +158,38 @@ impl View {
         self.scale / self.dpi * 75.0
     }
 
-    pub fn scroll(&mut self, dx: f64, dy: f64) {
+    /// Returns whether it came to an end, to the sides and up or down.
+    pub fn scroll(&mut self, dx: f64, dy: f64) -> [bool; 2] {
         self.x += dx;
         self.y += dy;
-        self.settle();
+        self.settle()
     }
 
-    /// Bring the position back to where there is something to see.
-    fn settle(&mut self) {
-        if self.count == 0 {
-            return;
+    /// The page in the middle of the screen after scrolling down this far.
+    pub fn page_after(&self, dy: f64) -> usize {
+        let (mut page, mut y) = (self.page, self.y + self.h / 2.0 + dy);
+        for _ in 0..100 {
+            let h = self.size(page).1 + self.gap();
+            if y >= h && page + 1 < self.count {
+                y -= h;
+                page += 1;
+            } else if y < 0.0 && page > 0 {
+                page -= 1;
+                y += self.size(page).1 + self.gap();
+            } else {
+                break;
+            }
         }
+        page
+    }
+
+    /// Bring the position back to where there is something to see. Returns
+    /// whether it was past that, to the sides and up or down.
+    fn settle(&mut self) -> [bool; 2] {
+        if self.count == 0 {
+            return [true; 2];
+        }
+        let mut hit = [false; 2];
         let gap = self.gap();
         if self.y == f64::MIN {
             (self.page, self.y) = (0, -self.margin());
@@ -195,8 +216,10 @@ impl View {
                 if p == 0 && end < -self.margin() {
                     // All of it fits: center it.
                     (self.page, self.y) = (0, (end - self.margin()) / 2.0);
+                    hit[1] = true;
                 } else if (self.page, self.y) > (p, end) {
                     (self.page, self.y) = (p, end);
+                    hit[1] = true;
                 }
                 break;
             }
@@ -205,10 +228,14 @@ impl View {
         }
         if self.page == 0 && self.y < -self.margin() && !self.fits() {
             self.y = -self.margin();
+            hit[1] = true;
         }
         let widest = self.visible().iter().map(|p| p.w).max().unwrap_or(0) as f64;
         let room = ((widest - self.w) / 2.0 + self.margin()).max(0.0);
-        self.x = if widest <= self.w { 0.0 } else { self.x.clamp(-room, room) };
+        let x = if widest <= self.w { 0.0 } else { self.x.clamp(-room, room) };
+        hit[0] = x != self.x;
+        self.x = x;
+        hit
     }
 
     /// Whether the whole document fits in the height.
@@ -331,6 +358,35 @@ mod tests {
         let last = *v.visible().last().unwrap();
         assert_eq!((last.page, last.y + last.h), (999_999, 700 - 16));
         assert_eq!(v.current(), 999_999);
+    }
+
+    #[test]
+    fn scrolling_tells_the_ends() {
+        let mut v = view(50);
+        assert_eq!(v.scroll(0.0, 100.0), [false, false]);
+        assert_eq!(v.scroll(5.0, -50.0), [true, false]); // as wide as the screen
+        assert_eq!(v.scroll(0.0, -67.0), [false, true]);
+        v.go_progress(1.0);
+        assert_eq!(v.scroll(0.0, 1.0), [false, true]);
+        v.go_page(10);
+        v.zoom(3.0, 500.0, 350.0);
+        assert_eq!(v.scroll(20.0, 20.0), [false, false]);
+        assert_eq!(v.scroll(1e5, 0.0), [true, false]);
+    }
+
+    #[test]
+    fn tells_where_it_will_stop() {
+        let mut v = view(50);
+        v.go_page(10);
+        for dy in [0.0, 300.0, 5000.0, -5000.0, 1e9, -1e9] {
+            let page = v.page_after(dy);
+            let spot = v.spot();
+            if dy.abs() < 1e6 {
+                v.scroll(0.0, dy);
+                assert_eq!(v.nearest(500.0, 350.0).unwrap().0, page, "{dy}");
+            }
+            v.go(spot);
+        }
     }
 
     #[test]
