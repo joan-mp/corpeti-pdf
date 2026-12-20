@@ -22,6 +22,13 @@ const MOST: f64 = 6.0;
 /// slower than 0.1 pixels per second: seconds of frames that show nothing.
 const REST: f64 = 0.5;
 
+/// How far fingers move what is this large, for each pixel they are said to
+/// have moved: more in larger views (get_scroll_unit, and the tenth that
+/// gdkdevice-wayland.c makes of a pixel). Small ones are not slowed down.
+pub fn reach(size: f64) -> f64 {
+    (size.powf(2.0 / 3.0).min(size / 2.0) / 10.0).max(1.0)
+}
+
 #[derive(Default)]
 pub struct Fling {
     /// What the fingers did last, right and down.
@@ -146,6 +153,13 @@ mod tests {
             assert!(now < from + Duration::from_secs(10), "it never stops");
         }
         (far, (now - from).as_secs_f64())
+    }
+
+    #[test]
+    fn larger_views_move_further() {
+        // As measured with a GtkScrolledWindow of this height.
+        assert!((reach(860.0) - 9.04).abs() < 0.01);
+        assert!(reach(1300.0) > reach(860.0) && reach(10.0) == 1.0 && reach(0.0) == 1.0);
     }
 
     #[test]

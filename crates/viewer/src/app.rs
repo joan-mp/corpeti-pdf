@@ -1,6 +1,6 @@
 //! The reader: everything it shows and how it answers, without the window.
 
-use crate::fling::Fling;
+use crate::fling::{reach, Fling};
 use crate::paint::*;
 use crate::pinch::Pinch;
 use crate::pool::{Boxes, Key as Part, Pool, Shot};
@@ -550,7 +550,8 @@ impl App {
         if let Some((x, y)) = self.pointer {
             if x < self.side() && y > self.header() {
                 let most = (self.rows().len() as f32 * ROW + 12.0 - (self.logical().1 - self.header())).max(0.0);
-                self.side_scroll = (self.side_scroll - py as f32 / self.k).clamp(0.0, most);
+                let times = if touchpad { reach((self.logical().1 - self.header()) as f64) } else { 1.0 };
+                self.side_scroll = (self.side_scroll - (py * times) as f32 / self.k).clamp(0.0, most);
                 return;
             }
         }
@@ -572,8 +573,9 @@ impl App {
             return self.motion.fling.lift(now);
         }
         self.motion.glide = 0.0;
-        self.motion.fling.drag(now, [-px, -py]);
         if let Some(b) = &mut self.book {
+            let (px, py) = (px * reach(b.view.w / k), py * reach(b.view.h / k));
+            self.motion.fling.drag(now, [-px, -py]);
             b.view.scroll(-px, -py);
         }
     }

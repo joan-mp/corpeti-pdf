@@ -150,10 +150,9 @@ header, sidebar, search box and scrollbar.
   [ACTION...]` with `point=X,Y`, `drag=X,Y`, `copy`, `find=TEXT`, `enter`,
   `scroll=`, `click=`, `wait=MS`... A `copy` that prints `None` may just mean
   that the drag began on blank paper: look at the picture.
-- Flings follow GTK 3, which Evince uses, but its distances do not: GTK 3
-  moves the page `H^(2/3) / 10` pixels for each one the compositor reports
-  (9 with 860 pixels of height; GTK 4: 2.5), fingers and fling alike. Here it
-  is 1. To change it, scale `(dx, dy)` at the top of `App::wheel`.
+- Touchpads scroll as in GTK 3, which Evince uses, flings and distances: the
+  page moves `H^(2/3) / 10` pixels for each one the compositor reports (9 with
+  860 pixels of height; GTK 4: 2.5). See `reach` in `fling.rs`.
 - `--exercise FILE` scrolls and prints frame times; `CORPETI_TRACE=1` prints
   every frame, and the place (page and part of it) it shows. `mutter
   --headless --virtual-monitor 2560x1600@120` under `dbus-run-session` gives
