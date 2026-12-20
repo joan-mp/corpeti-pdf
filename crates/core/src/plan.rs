@@ -37,6 +37,147 @@ pub struct Atom {
     pub weight: u32,
     /// There is a path or text going on after it.
     pub open: bool,
+    pub role: Role,
+}
+
+/// What an operator does to the state, if that is all it does.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+#[repr(u8)]
+pub enum Role {
+    /// Not known: it has to be done, and may look at everything.
+    #[default]
+    Any,
+    /// Only adds to what there is, which nothing else here looks at.
+    Add,
+    Nothing,
+    Begin,
+    End,
+    Place,
+    Move,
+    MoveLead,
+    Line,
+    Lead,
+    Font,
+    CharSpace,
+    WordSpace,
+    Scale,
+    Rise,
+    Mode,
+    Fill,
+    FillValue,
+    Stroke,
+    StrokeValue,
+    Width,
+    Cap,
+    Join,
+    Miter,
+}
+
+const PLACE: u32 = 1;
+const LEAD: u32 = 2;
+const FILL: u32 = 4;
+const FILL_SPACE: u32 = 8;
+const STROKE: u32 = 16;
+const STROKE_SPACE: u32 = 32;
+const ALWAYS: u32 = 1 << 31;
+
+impl Role {
+    /// Of an operator and its operands.
+    pub fn of(op: &[u8], a: &[crate::object::Object]) -> Role {
+        let numbers = !a.is_empty() && a.iter().all(|o| o.as_f64().is_some());
+        match op {
+            b"cm" => Role::Add,
+            b"ET" | b"ri" | b"i" | b"MP" | b"DP" | b"BX" | b"EX" => Role::Nothing,
+            b"BMC" | b"BDC" => Role::Begin,
+            b"EMC" => Role::End,
+            b"BT" => Role::Place,
+            b"Tm" => if a.len() >= 6 { Role::Place } else { Role::Nothing },
+            b"Td" => Role::Move,
+            b"TD" => Role::MoveLead,
+            b"T*" => Role::Line,
+            b"TL" => Role::Lead,
+            b"Tf" if a.first().is_some_and(|o| o.as_name().is_some()) => Role::Font,
+            b"Tc" => Role::CharSpace,
+            b"Tw" => Role::WordSpace,
+            b"Tz" => Role::Scale,
+            b"Ts" => Role::Rise,
+            b"Tr" => Role::Mode,
+            b"g" | b"rg" | b"k" => Role::Fill,
+            b"cs" if !a.is_empty() => Role::Fill,
+            b"sc" | b"scn" if numbers => Role::FillValue,
+            b"G" | b"RG" | b"K" => Role::Stroke,
+            b"CS" if !a.is_empty() => Role::Stroke,
+            b"SC" | b"SCN" if numbers => Role::StrokeValue,
+            b"w" => Role::Width,
+            b"J" => Role::Cap,
+            b"j" => Role::Join,
+            b"M" => Role::Miter,
+            _ => Role::Any,
+        }
+    }
+
+    /// What it sets, whatever that was, and what it looks at.
+    const fn effect(self) -> (u32, u32) {
+        match self {
+            Role::Any => (ALWAYS, !0),
+            Role::Add | Role::Begin | Role::End => (ALWAYS, 0),
+            Role::Nothing => (0, 0),
+            Role::Place => (PLACE, 0),
+            Role::Move => (PLACE, PLACE),
+            Role::MoveLead => (PLACE | LEAD, PLACE),
+            Role::Line => (PLACE, PLACE | LEAD),
+            Role::Lead => (LEAD, 0),
+            Role::Fill => (FILL | FILL_SPACE, 0),
+            Role::FillValue => (FILL, FILL_SPACE),
+            Role::Stroke => (STROKE | STROKE_SPACE, 0),
+            Role::StrokeValue => (STROKE, STROKE_SPACE),
+            r => (1 << (r as u32 + 4), 0),
+        }
+    }
+}
+
+/// Which of these steps have to be gone through to know the state after them:
+/// not those that set what is set again before anybody looks at it. From the
+/// last to the first, though what ends a section begun before comes last.
+pub fn needed(atoms: &[Atom], from: usize, out: &mut Vec<u32>) {
+    const EFFECTS: [(u32, u32); Role::Miter as usize + 1] = {
+        // In the order they are declared in.
+        let all = [
+            Role::Any, Role::Add, Role::Nothing, Role::Begin, Role::End, Role::Place, Role::Move, Role::MoveLead, Role::Line, Role::Lead, Role::Font,
+            Role::CharSpace, Role::WordSpace, Role::Scale, Role::Rise, Role::Mode, Role::Fill, Role::FillValue, Role::Stroke, Role::StrokeValue,
+            Role::Width, Role::Cap, Role::Join, Role::Miter,
+        ];
+        let mut e = [(0, 0); Role::Miter as usize + 1];
+        let mut i = 0;
+        while i < e.len() {
+            assert!(all[i] as usize == i);
+            e[i] = all[i].effect();
+            i += 1;
+        }
+        e
+    };
+    out.clear();
+    // What is set again further on.
+    let mut again = 0;
+    let mut ends = Vec::new();
+    for (i, a) in atoms.iter().enumerate().rev() {
+        if !matches!(a.kind, Kind::State | Kind::Gs) {
+            continue;
+        }
+        match a.role {
+            // A section that is all here leaves nothing.
+            Role::End => ends.push((from + i) as u32),
+            Role::Begin if ends.pop().is_some() => {}
+            r => {
+                let (sets, sees) = EFFECTS[r as usize];
+                if sets & !again != 0 {
+                    again = (again | sets & !ALWAYS) & !sees;
+                    out.push((from + i) as u32);
+                }
+            }
+        }
+    }
+    out.append(&mut ends);
 }
 
 /// Groups of more operators than this are divided.
@@ -88,7 +229,7 @@ impl Planner {
 
     /// The next operator, which ends at `end`. `path` if it is not one but a
     /// path, `first` its first operand if that is a number.
-    pub fn add(&mut self, op: &[u8], path: bool, first: Option<f64>, weight: u32, end: Place) {
+    pub fn add(&mut self, op: &[u8], path: bool, role: Role, first: Option<f64>, weight: u32, end: Place) {
         let at = self.atoms.len();
         let mut kind = Kind::Direct;
         // The place for text is none of what `Q` brings back. In a text that
@@ -170,7 +311,7 @@ impl Planner {
             (self.shown, self.lines) = (None, false);
         }
         let open = kind != Kind::Direct && (self.path.is_some() || self.shown.is_some());
-        self.atoms.push(Atom { kind, end, weight, open });
+        self.atoms.push(Atom { kind, end, weight, open, role });
         match op {
             _ if path => {}
             b"q" => {
@@ -184,7 +325,7 @@ impl Planner {
                 if f.closed && !self.text && f.marks == self.marks && end.op - f.op <= GROUP {
                     let weight = self.atoms[f.atom..].iter().map(|a| a.weight).sum();
                     self.atoms.truncate(f.atom);
-                    self.atoms.push(Atom { kind: Kind::Skip, end, weight, open: false });
+                    self.atoms.push(Atom { kind: Kind::Skip, end, weight, open: false, role: Role::Any });
                 } else if let (false, Some(out)) = (f.closed, self.frames.last_mut()) {
                     out.closed = false;
                 }
@@ -213,7 +354,7 @@ mod tests {
     fn plan(text: &str) -> String {
         let mut p = Planner::default();
         for (i, op) in text.split(' ').enumerate() {
-            p.add(op.as_bytes(), op == "path", Some(if op == "Tr" { 7.0 } else { 0.0 }), 1, Place { op: i as u32 + 1, ..Default::default() });
+            p.add(op.as_bytes(), op == "path", Role::Any, Some(if op == "Tr" { 7.0 } else { 0.0 }), 1, Place { op: i as u32 + 1, ..Default::default() });
         }
         p.end();
         let mut from = 0;
@@ -256,6 +397,44 @@ mod tests {
         assert_eq!(plan("q q ET Q Q"), "D D t D D");
         // Text that clips.
         assert_eq!(plan("Tr BT Tj ET path f"), "");
+    }
+
+    /// The operators needed to know the state after all of `text`.
+    fn kept(text: &str) -> String {
+        use crate::object::Object;
+        let ops: Vec<_> = text.split(", ").map(|o| {
+            let mut v: Vec<_> = o.split(' ').collect();
+            let op = v.pop().unwrap();
+            (op, v.iter().map(|a| a.strip_prefix('/').map_or_else(|| Object::Real(a.parse().unwrap()), |n| Object::Name(crate::object::Name::new(n.as_bytes())))).collect::<Vec<_>>())
+        }).collect();
+        let mut p = Planner::default();
+        for (i, (op, a)) in ops.iter().enumerate() {
+            p.add(op.as_bytes(), *op == "path", Role::of(op.as_bytes(), a), None, 1, Place { op: i as u32 + 1, ..Default::default() });
+        }
+        p.end();
+        let mut v = Vec::new();
+        needed(&p.atoms, 0, &mut v);
+        v.iter().rev().map(|&i| text.split(", ").nth(i as usize).unwrap()).collect::<Vec<_>>().join(", ")
+    }
+
+    #[test]
+    fn what_is_set_again_is_not_needed() {
+        assert_eq!(kept("BT, /F 1 Tf, 1 2 Td, Tj, ET, BT, /G 2 Tf, 3 4 Td, 5 6 Td, Tj, ET"), "BT, /G 2 Tf, 3 4 Td, 5 6 Td");
+        // Without a name it sets the size alone.
+        assert_eq!(kept("/F 1 Tf, 3 Tf"), "/F 1 Tf, 3 Tf");
+        // What a line goes by.
+        assert_eq!(kept("BT, 9 TL, T*, 8 TL, T*, 7 TL"), "BT, 9 TL, T*, 8 TL, T*, 7 TL");
+        assert_eq!(kept("9 TL, 1 2 TD, 1 0 0 1 5 5 Tm, 7 TL"), "1 0 0 1 5 5 Tm, 7 TL");
+        assert_eq!(kept("1 2 TD, 1 0 0 1 5 5 Tm"), "1 2 TD, 1 0 0 1 5 5 Tm");
+        assert_eq!(kept("1 0 0 1 5 5 Tm, 1 2 3 Tm"), "1 0 0 1 5 5 Tm");
+        // Colors are of their space, and patterns keep what was under them.
+        assert_eq!(kept("/A cs, 1 sc, path, f, /B cs, 2 sc, 3 sc, 4 G"), "/B cs, 3 sc, 4 G");
+        assert_eq!(kept("1 g, /P scn"), "1 g, /P scn");
+        assert_eq!(kept("1 g, 2 g, /P scn, 0 0 1 rg"), "2 g, /P scn, 0 0 1 rg");
+        // Others may look at anything.
+        assert_eq!(kept("1 w, /E gs, 2 w, 3 w, cm, cm"), "1 w, /E gs, 3 w, cm, cm");
+        // Sections that are not all here.
+        assert_eq!(kept("EMC, /A BMC, /B BDC, EMC, EMC, /C BMC"), "EMC, /C BMC");
     }
 
     #[test]

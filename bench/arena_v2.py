@@ -3,7 +3,7 @@
 # `conforme.py todos`, `hostil.py todos` and `generar.py pergamino` run there,
 # and the page abismo in out/; BIN the reader.
 import sys,os,collections
-A=os.environ.get('ARENA','/home/joan/projects/corpeti-bench/arena-v2'); B=os.environ.get('BIN','/home/joan/projects/corpeti-pdf/target/release/corpeti')
+A=os.environ.get('ARENA',os.path.expanduser('~/projects/corpeti-bench/arena-v2')); B=os.environ.get('BIN',os.path.expanduser('~/projects/corpeti-pdf/target/release/corpeti'))
 sys.path[:0]=[A+'/medir',A]
 import arena
 def cmd(l,f,p,pags): return [B,'arena',f,str(arena.LADO),p,*map(str,pags)]

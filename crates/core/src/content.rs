@@ -412,11 +412,25 @@ const PIECE: usize = 512 << 10;
 /// No more of it is read if there is nowhere to cut in so much.
 const ENDLESS: usize = 256 << 20;
 
+fn is_operator(w: &[u8]) -> bool {
+    matches!(
+        w,
+        b"b" | b"B" | b"b*" | b"B*" | b"BMC" | b"BT" | b"BX" | b"c" | b"cm" | b"CS" | b"cs" | b"d" | b"d0" | b"d1" | b"Do" | b"DP" | b"EI" | b"EMC" | b"ET" | b"EX" | b"f" | b"F" | b"f*" | b"G" | b"g"
+            | b"gs" | b"h" | b"i" | b"j" | b"J" | b"K" | b"k" | b"l" | b"m" | b"M" | b"MP" | b"n" | b"q" | b"Q" | b"re" | b"RG" | b"rg" | b"ri" | b"s" | b"S" | b"SC" | b"sc" | b"SCN" | b"scn" | b"sh"
+            | b"T*" | b"Tc" | b"Td" | b"TD" | b"Tf" | b"Tj" | b"TJ" | b"TL" | b"Tm" | b"Tr" | b"Ts" | b"Tw" | b"Tz" | b"v" | b"w" | b"W" | b"W*" | b"y" | b"BDC"
+    )
+}
+
 /// Where content can be cut near the end: after a line that ends with what
 /// looks like an operator. Whether that was right shows later.
 fn cut(text: &[u8]) -> Option<usize> {
     let from = text.len() - text.len() / 4;
-    let after = |i: usize| (text[i - 1].is_ascii_alphabetic() || text[i - 1] == b'*').then_some(i + 1);
+    let after = |i: usize| {
+        let word = text[..i].iter().rev().take(4).take_while(|c| c.is_ascii_alphabetic() || matches!(c, b'*' | b'0' | b'1')).count();
+        // Not a name, or the end of something else.
+        let alone = i == word || crate::parse::is_ws(text[i - word - 1]) || matches!(text[i - word - 1], b')' | b']' | b'>');
+        (alone && is_operator(&text[i - word..i])).then_some(i + 1)
+    };
     // Nothing but blanks there: cut before them.
     let last = text.iter().rposition(|&c| !crate::parse::is_ws(c));
     if let Some(i) = last.filter(|&i| i + 1 < from) {
@@ -609,7 +623,8 @@ impl OpBatch {
                 _ => 1,
             };
             let first = self.args.get(start).and_then(|o| o.as_f64());
-            self.plan.add(name, false, first, weight, self.here());
+            let role = crate::plan::Role::of(name, &self.args[start..]);
+            self.plan.add(name, false, role, first, weight, self.here());
         }
         self.close(open);
         self.plan.end();
@@ -638,7 +653,7 @@ impl OpBatch {
             self.pieces.push(p);
             self.ops.push((PATH, [0; 16], 0));
             let arg = self.atoms().last().map_or(0, |a| a.end.arg);
-            self.plan.add(b"", true, None, weight, Place { arg, ..self.here() });
+            self.plan.add(b"", true, Default::default(), None, weight, Place { arg, ..self.here() });
         }
     }
 
@@ -680,6 +695,7 @@ pub struct PipedOps<'a> {
     end: u32,
     /// The step of its plan it is in, if it has got there.
     atom: usize,
+    needed: Vec<u32>,
 }
 
 /// Part of a batch that can be drawn elsewhere.
@@ -688,8 +704,8 @@ pub struct Segment {
     pub batch: Arc<OpBatch>,
     pub from: Place,
     pub to: Place,
-    /// Its steps.
-    atoms: std::ops::Range<usize>,
+    /// The steps that matter to the state after it, see `plan::needed`.
+    needed: Arc<[u32]>,
 }
 
 /// What has to be known of a step to hand it over.
@@ -708,11 +724,11 @@ const SEGMENT: u32 = 1024;
 const LEAST: u32 = 192;
 
 impl Segment {
-    /// What changes the state.
+    /// What has to be done to have the state there is after it.
     pub fn states(&self) -> impl Iterator<Item = Op<'_>> {
         let b = &self.batch;
-        self.atoms.clone().filter(|&i| matches!(b.atoms()[i].kind, Kind::State | Kind::Gs)).map(move |i| {
-            let e = b.atoms()[i].end;
+        self.needed.iter().rev().map(move |&i| {
+            let e = b.atoms()[i as usize].end;
             let n = b.ops[e.op as usize - 1].2;
             b.op(e.op as usize - 1, (e.arg - n) as usize..e.arg as usize, &mut 0)
         })
@@ -743,21 +759,21 @@ impl Segment {
 
 impl<'a> PipedOps<'a> {
     pub fn new(pieces: Pieces) -> Self {
-        PipedOps { from: Batches::Sent(pieces, Default::default()), cur: None, at: Place::default(), end: 0, atom: 0 }
+        PipedOps { from: Batches::Sent(pieces, Default::default()), cur: None, at: Place::default(), end: 0, atom: 0, needed: Vec::new() }
     }
 
     /// Being read on another thread.
     pub(crate) fn ahead(a: std::sync::Arc<crate::render::Ahead>) -> Self {
-        PipedOps { from: Batches::Ahead(a), cur: None, at: Place::default(), end: 0, atom: 0 }
+        PipedOps { from: Batches::Ahead(a), cur: None, at: Place::default(), end: 0, atom: 0, needed: Vec::new() }
     }
 
     /// Lex on this thread.
     pub fn lexing(lex: ContentLexer<'a>) -> Self {
-        PipedOps { from: Batches::Lexed(Some(lex)), cur: None, at: Place::default(), end: 0, atom: 0 }
+        PipedOps { from: Batches::Lexed(Some(lex)), cur: None, at: Place::default(), end: 0, atom: 0, needed: Vec::new() }
     }
 
     pub fn part(s: &Segment) -> Self {
-        PipedOps { from: Batches::Part, cur: Some(s.batch.clone()), at: s.from, end: s.to.op, atom: 0 }
+        PipedOps { from: Batches::Part, cur: Some(s.batch.clone()), at: s.from, end: s.to.op, atom: 0, needed: Vec::new() }
     }
 
     /// What comes next, if it can be drawn elsewhere and is enough for that.
@@ -775,7 +791,7 @@ impl<'a> PipedOps<'a> {
             return Err(atoms.iter().skip(self.atom).find(|a| !a.open).map_or(self.end, |a| a.end.op));
         }
         let few = b.dos.len() <= MANY;
-        let (mut weight, mut states, mut good) = (0, 0, None);
+        let (mut weight, mut good) = (0, None);
         let (mut from, mut upto) = (self.at.op, self.end);
         for (i, a) in atoms.iter().enumerate().skip(self.atom) {
             let here = std::mem::replace(&mut from, a.end.op);
@@ -789,18 +805,23 @@ impl<'a> PipedOps<'a> {
                 upto = a.end.op;
                 break;
             }
-            // Changes of state are gone through here as well.
-            if a.kind == Kind::Skip { weight += a.weight } else { states += a.weight }
+            weight += a.weight;
             if !a.open {
-                good = Some((i, weight, states));
-                if weight + states >= SEGMENT {
+                good = Some((i, weight));
+                if weight >= SEGMENT {
                     upto = a.end.op;
                     break;
                 }
             }
         }
-        let Some((last, ..)) = good.filter(|g| g.1 >= LEAST && g.1 >= 2 * g.2) else { return Err(upto) };
-        let s = Segment { batch: b.clone(), from: self.at, to: atoms[last].end, atoms: self.atom..last + 1 };
+        let Some((last, weight)) = good.filter(|g| g.1 >= LEAST) else { return Err(upto) };
+        // Those changes of state are gone through here as well.
+        crate::plan::needed(&atoms[self.atom..=last], self.atom, &mut self.needed);
+        let again = self.needed.len() as u32;
+        if weight - again < LEAST.max(2 * again) {
+            return Err(upto);
+        }
+        let s = Segment { batch: b.clone(), from: self.at, to: atoms[last].end, needed: self.needed[..].into() };
         (self.at, self.atom) = (s.to, last + 1);
         Ok(s)
     }
