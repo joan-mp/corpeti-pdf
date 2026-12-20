@@ -29,7 +29,7 @@ for p,s,n,q in P:
     if q:
         g=[x for x in glob.glob(S+f'{p}_{n}*.ppm')][0]; f=glob.glob(os.path.expanduser(f'~/projects/corpeti-bench/gen-round/**/referencia_{p}_p{n}.ppm'),recursive=True)[0]; d.append(abs(ppm(g)-ppm(f)).mean())
 print('our differences',[round(x,2) for x in d])
-F.append(('Corpeti (here)',1,sum(max(0,1-x/16) for x in d)/len(d),1,1,0.964661230025424))
+F.append(('Corpeti (here)',1,sum(max(0,1-x/16) for x in d)/len(d),1,1,0.9788974526279439))
 m=lambda f: np.mean([x for x in f[1:] if x is not None])
 print('%-42s overall  pages  fidelity stability conformance interactivity'%'')
 for f in sorted(F,key=m,reverse=True)[:12]: print(f'{f[0]:42} {100*m(f):5.1f}  ',' '.join('    - ' if x is None else f'{100*x:6.1f}  ' for x in f[1:]))

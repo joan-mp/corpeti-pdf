@@ -7,12 +7,12 @@ the original conversation.
 
 **Status.** Everything asked for so far works and is committed (local
 repository, branch master, no remote); the installed viewer
-(`~/.local/bin/corpeti-pdf`) is the build of commit `ce28587`. Nothing is half done.
+(`~/.local/bin/corpeti-pdf`) is the build of commit `85b3420`. Nothing is half done.
 
 | What | Now |
 |---|---|
-| PDF Arena v2, overall by its formula (our own measurement) | 97.9; next 89.3 |
-| Its 15 speed tests | 4.08 s in all; next 8.32 s; first on 7, typically 1.09x the best |
+| PDF Arena v2, overall by its formula (our own measurement) | 98.2; next 89.3 |
+| Its 15 speed tests | 3.57 s in all; next 8.32 s; first on 7, typically 1.05x the best |
 | Conformance / hostile files / broken at random | 33 of 33 / 18 of 18 / 150 of 150 |
 | pdf.js corpus, 1,132 files | 890 like poppler, 210 differ (many of them poppler's fault), 16 don't open (see 5. below), no panics in the engine, no hangs |
 | Tests | 91 core, 19 viewer |
@@ -30,15 +30,19 @@ possible methods cannot exist; say so plainly, and do not claim otherwise.
 
 **What to do next,** by what it would bring:
 
-1. abismo (519 ms, best 370): no thread is the only one in the way any more, but
-   just 10 of 20 are busy. Not found out yet: what the others wait for.
-   Known: more than 4 chunks unpacked at once (`inflate.rs`, `coordinate`)
-   changes nothing but memory, and the main thread waits two thirds of the time,
-   so look at the one thread in `content.rs`, `read_ahead` that copies and cuts
-   550 MB in order, and at how parts are put together at the end (500 ms on).
-   Also, 4% of all time is in `crossbeam_epoch`'s `with_handle` (threads looking
-   for work); maybe the parts are too small (`SEGMENT` in `content.rs`). Not
-   tried.
+1. abismo (420 ms, best 370; the only thing that keeps interactivity below full
+   marks, which need 300). Nearly all threads are busy now, so what counts is
+   less work, and these, found but not done:
+   - From 100 to 150 ms only 7 to 9 threads are busy, and the main thread does
+     something alone that it doesn't hand out (strokes: `stroke_with`,
+     `thin_stroke_coverage`). Find out which operators, and why `next_segment`
+     in `content.rs` refuses them.
+   - `next_segment` is a fifth of the main thread's time. Where to divide
+     depends on the content alone, so the threads that read it could work it out
+     (with `light` taken as true, and gone through again if it isn't).
+   - `SEGMENT` 4096 instead of 1024 saved 25 ms before the last two changes. Not
+     measured since. 6 or 8 chunks unpacked at once instead of 4 bring nothing.
+   - From 150 to 350 ms the 4 threads that unpack are 90% busy.
 2. babel page 2 (19 ms, best 9.9), fractal (26, 18.8), far pages of infinito
    (160, 121), guiones (4.0, 1.7: begin to paint while still reading, with a
    first batch sent by its cost, never by time).
@@ -285,6 +289,12 @@ python3 bench/tools/main_thread.py FILE SIZE RUNS       # the main thread by fun
 python3 bench/tools/lines.py FILE PAGE SIZE             # source lines, one core
 bench/tools/counts.sh BINARY FILE SIZE                  # cycles, instructions, stalls
 ```
+
+Who waits for whom: `bench/tools/probes/probe_*.py` each write time stamps into
+the sources (`time`: cutting, reading, parts; `paint`: that and each batch;
+`inf`: unpacking). Commit first, run one, build into another `--target-dir`, draw a
+page, and `git checkout crates` afterwards. They stop with an error if the code
+they look for has changed.
 
 `perf record --call-graph` is refused on this system; plain recording works.
 

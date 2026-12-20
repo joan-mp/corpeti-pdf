@@ -217,9 +217,17 @@ photo included, took 0.35-0.41 s on 2026-12-19.
   the grid, 99 -> 60 million cycles on one core. Painting is 2.3 ms of it,
   reading 1.8, the canvas 0.5. Painting begins only when all is read: to send
   a first batch early, by its cost, is not tried.
-- abismo 806 -> 519 ms. The main thread did 2,380 million cycles of 5 GHz and
-  was the limit; now 654. It went through every change of state, of which next
-  to none lasts (8.3 of 10 million operators stayed with it), and read again
-  what had been cut in wrong places (after names such as `/ph`). Still no limit
-  of the machine: 10 of 20 threads busy on average, and the best reader needs
-  2.3 s of CPU where we take 6.
+- abismo 806 -> 420 ms, in three steps, each where everything else waited:
+  1. The main thread went through every change of state, of which next to none
+     lasts (8.3 of 10 million operators stayed with it), and read again what had
+     been cut in wrong places. 2,380 -> 654 million cycles.
+  2. Marks of a stream unpacked in pieces (40% of its bytes) were looked up one
+     at a time with a jump nobody can foresee: 780 ms of CPU, more than
+     unpacking (600). Now about 220. Gigapixel went from 1,531 to 1,154 ms.
+  3. One band of 32 rows had nearly all of each batch (sum 9.1 ms, longest
+     6.5), as content comes in reading order: drawn by one core in effect. Such
+     bands are cut into 4 rows each.
+
+  15 to 19 of 20 threads are busy now, from 7 to 10 before, but for a dip
+  from 100 to 150 ms. What is left is mostly work, 5.8 s of CPU, where the best
+  reader takes 2.3: no limit of the machine either.
