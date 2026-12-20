@@ -415,6 +415,23 @@ They showed what neither the arena nor the pdf.js corpus did; see
   command plus 16 bytes per point, including cubic control points.
   Both path traversal and batched operator consumption use borrowed views.
 
+### Afternoon of 2026-12-20
+
+- `image.rs` converts images on all cores in batches of rows, while the next
+  batch is read; masks and enlarging too.
+- `hash.rs`: a fast hash for all tables of the core. Neutral to 2%.
+- `render/pen.rs`, `Pen::parts`: strokes of 4,096 segments or more are cut in
+  the middle of straight segments and outlined on several cores.
+- `pages.rs`: trees of pages that are really lists are given up on after 8
+  levels, and the index of all pages is made instead.
+- `content.rs`, `Names`: who reads a piece of content in advance also loads the
+  objects its names stand for. Too late is no harm: whoever draws does it then.
+- The CLI ends with `process::exit` and frees nothing; this makes the whole
+  process shorter, not the drawing.
+- `geology_fraser` has 228 MB of operators. Unpacking them takes 93 ms and the
+  main thread waits for them 86 ms in all; more readers or other sizes of
+  pieces change nothing. Its 230 ms on the main thread are spread thin.
+
 ## 6. Known failure points (by priority)
 
 1. **Corpus differences not yet explained or fixed** (§3e). Known real ones:

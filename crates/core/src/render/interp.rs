@@ -639,7 +639,8 @@ impl<'a> Interp<'a> {
             return self.run(&mut crate::content::PipedOps::lexing(ContentLexer::new(src)));
         }
         // Dropping the pieces stops the readers early on cancel.
-        std::thread::scope(|sc| self.run(&mut crate::content::PipedOps::new(crate::content::read_ahead(sc, src))));
+        let names = crate::content::Names { doc: self.doc, res: self.res.clone() };
+        std::thread::scope(|sc| self.run(&mut crate::content::PipedOps::new(crate::content::read_ahead(sc, src, Some(&names)))));
     }
 
     /// Back to the initial state, for drawing on top of the page.

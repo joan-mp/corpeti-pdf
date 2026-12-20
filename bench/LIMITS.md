@@ -127,6 +127,11 @@ starting the program.
   circles are a tenth of a pixel apart, so most of them do cut something. What
   is left is 16 samples for each of some 100 slivers per pixel; spans for each
   of the 16 lines of samples would be less work, but only for convex clips.
+- A faster hash for tables: 0-2%. 4 to 14 readers of content instead of 6, and
+  pieces of 128 or 256 KB instead of 512: nothing, or slower.
+- Objects loaded by those who read ahead: they were 33 of 144 ms on the main
+  thread of vaccination and 49 of 259 in fraser, but the page gets only 4% and
+  1% faster, as it then waits for other things.
 - Smaller buffers for small forms, and lists of operators used again: nothing
   to measure, kept for being less work.
 

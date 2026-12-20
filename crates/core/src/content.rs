@@ -337,6 +337,8 @@ pub struct OpBatch {
     /// Where XObjects are drawn: how many operators there are up to there, and
     /// where the name is in `args`.
     dos: Vec<(u32, u32)>,
+    /// Where the names of graphics states are in `args`.
+    states: Vec<u32>,
     /// Whether colors are set by name, as patterns are.
     patterns: bool,
     plan: Planner,
@@ -394,9 +396,52 @@ fn cut(text: &[u8]) -> Option<usize> {
     line.or_else(|| (from..text.len()).rev().filter(|&i| text[i] == b' ').find_map(after).filter(|_| !text.contains(&b'%')))
 }
 
+/// What the names in some content stand for.
+pub struct Names<'a> {
+    pub doc: &'a crate::document::Document,
+    /// Looked at from the last to the first.
+    pub res: Vec<Arc<crate::object::Dict>>,
+}
+
+impl Names<'_> {
+    /// XObjects and graphics states that are used, each once.
+    fn used(&self, l: &Lexed) -> Vec<crate::object::ObjRef> {
+        let mut all = Vec::new();
+        for (kind, xobjects) in [("XObject", true), ("ExtGState", false)] {
+            let dicts: Vec<_> = self.res.iter().rev().filter_map(|r| Some(self.doc.resolve(r.get(kind)?))).collect();
+            let find = |n: &[u8]| {
+                let n = std::str::from_utf8(n).ok()?;
+                dicts.iter().find_map(|d| d.as_dict()?.get(n))?.as_ref()
+            };
+            for b in &l.batches {
+                match xobjects {
+                    true => all.extend(b.xobjects_in(0, u32::MAX).filter_map(find)),
+                    false => all.extend(b.states.iter().filter_map(|&i| find(b.args[i as usize].as_name()?))),
+                }
+            }
+        }
+        all.sort_unstable_by_key(|r| (r.num, r.gen));
+        all.dedup();
+        all
+    }
+
+    /// Have it at hand, with what is asked of every form.
+    fn load(&self, r: crate::object::ObjRef) {
+        let o = self.doc.get(r);
+        if let Some(s) = o.as_stream() {
+            for k in ["Resources", "Group", "OC"] {
+                if let Some(Object::Ref(r)) = s.dict.get(k) {
+                    self.doc.get(*r);
+                }
+            }
+        }
+    }
+}
+
 /// Read content on other threads: one decodes it and cuts it up, the rest
-/// read the pieces. They stop when the receiver is dropped.
-pub fn read_ahead<'s, 'e: 's>(sc: &'s std::thread::Scope<'s, 'e>, mut src: Box<dyn Read + Send + 'e>) -> Pieces {
+/// read the pieces, and then the objects used there: if they are late, whoever
+/// draws reads those too. They stop when the receiver is dropped.
+pub fn read_ahead<'s, 'e: 's>(sc: &'s std::thread::Scope<'s, 'e>, mut src: Box<dyn Read + Send + 'e>, names: Option<&'e Names<'e>>) -> Pieces {
     use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
     let readers = (std::thread::available_parallelism().map_or(2, |n| n.get()) / 3).clamp(1, 6);
     let (tx, pieces) = sync_channel(readers + 2);
@@ -406,7 +451,14 @@ pub fn read_ahead<'s, 'e: 's>(sc: &'s std::thread::Scope<'s, 'e>, mut src: Box<d
         let work = work.clone();
         sc.spawn(move || loop {
             let Ok((text, done)) = work.lock().unwrap().recv() else { return };
-            let _ = done.send(Lexed::new(text));
+            let l = Lexed::new(text);
+            let used = names.map(|n| n.used(&l));
+            if done.send(l).is_err() {
+                continue;
+            }
+            for (n, used) in names.zip(used) {
+                used.into_iter().for_each(|r| n.load(r));
+            }
         });
     }
     sc.spawn(move || {
@@ -464,6 +516,7 @@ impl OpBatch {
         self.paths.clear();
         self.pieces.clear();
         self.dos.clear();
+        self.states.clear();
         self.patterns = false;
         self.fonts.clear();
         self.images.clear();
@@ -499,6 +552,7 @@ impl OpBatch {
             match name {
                 b"BI" => self.images.push(lex.inline_image().map(Arc::new)),
                 b"Do" if self.args.len() > start => self.dos.push((self.ops.len() as u32, start as u32)),
+                b"gs" if self.args.len() > start => self.states.push(start as u32),
                 b"scn" | b"SCN" => self.patterns |= matches!(self.args.last(), Some(Object::Name(_))),
                 b"Tf" if start < self.args.len() => {
                     let known = |&i: &u32| self.args[i as usize].as_name() == self.args[start].as_name();
@@ -915,7 +969,7 @@ mod tests {
                 out
             };
             let one = all(&mut PipedOps::lexing(ContentLexer::from_bytes(text.clone().into_bytes())));
-            let many = std::thread::scope(|sc| all(&mut PipedOps::new(read_ahead(sc, Box::new(text.as_bytes())))));
+            let many = std::thread::scope(|sc| all(&mut PipedOps::new(read_ahead(sc, Box::new(text.as_bytes()), None))));
             if let Some(i) = (0..one.len().max(many.len())).find(|&i| one.get(i) != many.get(i)) {
                 let short = |v: &Vec<String>| v.get(i).map(|s| s.chars().take(200).collect::<String>());
                 panic!("mix {mix}, operation {i} of {}: {:?} in one go, {:?} in pieces", one.len(), short(&one), short(&many));
