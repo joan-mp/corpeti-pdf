@@ -70,6 +70,8 @@ The workspace `Cargo.toml` has three crates. `.cargo/config.toml` sets
 | `pages.rs` | lazy page tree, O(log n) page lookup without walking everything |
 | `filters.rs` | Flate (zlib-rs one-shot for ≥ 64 KB, own `inflate_small` below), LZW, ASCII85/Hex, RunLength, predictors; `decode_bytes`; `apply_chain` |
 | `inflate.rs` | own deflate decoder plus **parallel inflate** (block-boundary finder, u16 marker windows, in-order validation, sequential fallback). Reader mode is `ParallelInflate` (implements `Read`). Sink mode is `inflate_parallel_each(data, chunk, sink, release, stop)` |
+| `jpeg.rs`, `jpeg/` | own decoder for baseline JPEGs, on all cores: parts between restart markers, or found by guessing where a block begins and checking; at 1/8 to 4/8 of the size if that is enough. Exact at full size against zune-jpeg, which does progressive and odd ones |
+| `render/plan.rs`, `ahead.rs`, `fork.rs` | several cores on one page: forms, fonts and images that will be needed are made ready, and large parts of a page are gone through at once and put together in order. Nothing may depend on who was faster |
 | `crypt.rs` | RC4 / AES-128 / AES-256 (R6), with passwords (`Document::open_with`) |
 | `nav.rs` | outline, links and where they lead |
 | `text.rs`, `font/text.rs` | text of a page with the place of each character (`Renderer::text`): the interpreter runs the page with `Interp.text` set and draws nothing. `PageText` has words, lines, carets and `find` (ignores case, accents and line breaks). Hovering a page reads its text, so it must stay fast: forms found to have none are remembered (`ResourceCache::wordless`), text under 0.3 pt is left out |
@@ -184,8 +186,8 @@ Build with `cargo build --release`. Run `cargo test --release` for regression co
 
 ### a) pdf-arena (external)
 
-See [the December comparison](bench/ARENA.md) for all 12 individual
-sessions against the 14 measured Arena readers. Use the same hardware and
+See [the comparison](bench/ARENA.md) with the last round, 15 pages and 23
+readers. Use the same hardware and
 files for measuring changes between builds. The new `bench/ab.py` alternates
 two binaries, reports median wall time, CPU, peak RSS and per-page times,
 and fails on page count or pixel differences.
@@ -231,7 +233,7 @@ Reference diffs (mean, lower is better) must not regress:
 | babel_p2 | 2.148 |
 | oraculo_p1 | 0.036 |
 | guiones_p1 | 2.780 |
-| ovillo_p1 | 0.782 |
+| ovillo_p1 | 0.663 |
 
 ### b) Real-document regression vs poppler
 
@@ -425,8 +427,9 @@ They showed what neither the arena nor the pdf.js corpus did; see
    in a full-screen window (1.5 GB and 5 s at 2560x1600: nested group layers, each
    the size of what is drawn). Use the latest measurements in
    [the Arena comparison](bench/ARENA.md) for the first two.
-3. **Patterns are put together for the whole bounding box** before they are
-   drawn, while reading the page waits (babel p2).
+3. **Patterns of many cells, or that blend,** are put together for the whole
+   bounding box before they are drawn, while reading the page waits. Those of
+   few cells go straight to the page (`paint_cells`).
 4. **Non-isolated groups** with alpha or blend are rendered as isolated
    layers, which is an approximation.
 5. **Fallback fonts, CMaps and CID tables come from fixed system paths.** On a
@@ -441,10 +444,13 @@ They showed what neither the arena nor the pdf.js corpus did; see
 - Corpus gaps (§6.1), then pages past the first; memory work (§6.2).
 - Faster deflate block finder (parallel inflate is about 1.7–2.8 GB/s now;
   sequential is about 300–414 MB/s).
-- Speed up infinito, abismo, ovillo and oraculo.
+- Speed up fractal, guiones, abismo and infinito: where others are faster.
+- Bookmarks: 100,000 of them scattered over object streams (infinito) keep a
+  core busy for 14 s after opening. Read those that show.
+- The GPU pays only for long calculations per pixel (trial in LIMITS.md).
 - **Viewer**: pinch and flings have not been tried with real fingers; two
-  pages side by side, printing, notes and forms are missing. Scrolling needs
-  no GPU here; it may pay on Android.
+  pages side by side, printing, notes and forms are missing. A GPU may pay
+  on Android.
 - **Portability:**
   - ARM NEON paths;
   - macOS and Windows (`Source::release` is unix-only; Windows needs
