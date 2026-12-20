@@ -20,6 +20,12 @@ pub struct OutlineItem {
     pub level: usize,
     /// Whether its children are shown at first.
     pub open: bool,
+    /// Whether it has any.
+    pub parent: bool,
+    /// The entry itself, if it has a number.
+    pub id: Option<ObjRef>,
+    /// The first of them if they are not in the list: see [`below`].
+    rest: Option<Object>,
     link: Dict,
 }
 
@@ -32,15 +38,26 @@ pub struct Link {
 
 const MAX_OUTLINE: usize = 100_000;
 
-/// Outline entries in reading order.
+/// Outline entries in reading order, but for those that are not shown at
+/// first: there may be very many.
 pub fn outline(doc: &Document) -> Vec<OutlineItem> {
-    let mut out = Vec::new();
     let root = doc.catalog().and_then(|c| c.get("Outlines").map(|o| doc.resolve(o)));
-    let Some(root) = root.as_ref().and_then(|o| o.as_dict()) else { return out };
+    let first = root.as_ref().and_then(|o| o.as_dict()).and_then(|r| r.get("First").cloned());
+    first.map_or(Vec::new(), |f| entries(doc, f, 0))
+}
+
+/// What is right below an entry, if it was left out of the list.
+pub fn below(doc: &Document, item: &OutlineItem) -> Vec<OutlineItem> {
+    item.rest.clone().map_or(Vec::new(), |f| entries(doc, f, item.level + 1))
+}
+
+fn entries(doc: &Document, first: Object, level: usize) -> Vec<OutlineItem> {
+    let mut out = Vec::new();
     let mut seen: HashSet<ObjRef> = HashSet::new();
     // Entries still to visit, the next one last.
-    let mut todo: Vec<(Object, usize)> = root.get("First").map(|f| (f.clone(), 0)).into_iter().collect();
+    let mut todo: Vec<(Object, usize)> = vec![(first, level)];
     while let Some((o, level)) = todo.pop() {
+        let id = o.as_ref();
         if out.len() >= MAX_OUTLINE || o.as_ref().is_some_and(|r| !seen.insert(r)) {
             continue;
         }
@@ -49,12 +66,10 @@ pub fn outline(doc: &Document) -> Vec<OutlineItem> {
         let title = d.get("Title").map(|t| doc.resolve(t)).and_then(|t| t.as_str_bytes().map(text_string)).unwrap_or_default();
         let open = d.get("Count").map(|c| doc.resolve(c)).and_then(|c| c.as_i64()).is_some_and(|c| c > 0);
         let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
-        out.push(OutlineItem { title, level, open, link: link_part(d) });
-        for (key, level) in [("Next", level), ("First", level + 1)] {
-            if let Some(n) = d.get(key) {
-                todo.push((n.clone(), level));
-            }
-        }
+        let child = d.get("First").cloned();
+        todo.extend(d.get("Next").map(|n| (n.clone(), level)));
+        todo.extend(child.clone().filter(|_| open).map(|c| (c, level + 1)));
+        out.push(OutlineItem { title, level, open, parent: child.is_some(), id, rest: child.filter(|_| !open), link: link_part(d) });
     }
     out
 }
@@ -220,7 +235,9 @@ mod tests {
 12 0 obj << /Title <FEFF00D1> /Next 11 0 R /A << /S /GoTo /D (alpha) >> >> endobj
 13 0 obj << /Limits [(alpha) (beta)] /Names [(alpha) [4 0 R /FitH 3]] >> endobj
 14 0 obj << /Limits [(gamma) (zeta)] /Names [(zeta) << /D [5 0 R /Fit] >>] >> endobj
-15 0 obj << /Title (Last) /Dest [99 0 R /Fit] >> endobj";
+15 0 obj << /Title (Last) /Dest [99 0 R /Fit] /First 16 0 R /Count -2 >> endobj
+16 0 obj << /Title (Under) /Next 17 0 R >> endobj
+17 0 obj << /Title (it) /Next 16 0 R >> endobj";
 
     #[test]
     fn outline_and_links_lead_to_pages() {
@@ -228,6 +245,9 @@ mod tests {
         let o = outline(&doc);
         let shape: Vec<_> = o.iter().map(|i| (i.title.as_str(), i.level, i.open)).collect();
         assert_eq!(shape, [("One", 0, true), ("Ñ", 1, false), ("Last", 0, false)]);
+        assert!(below(&doc, &o[0]).is_empty());
+        let under: Vec<_> = below(&doc, &o[2]).into_iter().map(|i| (i.title, i.level, i.parent)).collect();
+        assert_eq!(under, [("Under".into(), 1, false), ("it".into(), 1, false)]);
         assert_eq!(o[0].target(&doc), Some(Target::Page { index: 1, x: Some(1.0), y: Some(7.0) }));
         assert_eq!(o[1].target(&doc), Some(Target::Page { index: 2, x: None, y: Some(3.0) }));
         assert_eq!(o[2].target(&doc), None);

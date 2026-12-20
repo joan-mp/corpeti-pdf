@@ -8,6 +8,7 @@ use crate::recent::{Recent, Seen};
 use crate::view::{Fit, Placed, Spot, View};
 use corpeti_core::nav::{self, Link, OutlineItem, Target};
 use corpeti_core::render::{page_matrix, Cancel};
+use corpeti_core::object::ObjRef;
 use corpeti_core::{Document, Error};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -22,6 +23,8 @@ pub enum Event {
     Wake,
     Opened { seq: u64, path: PathBuf, result: Opened },
     Outline { seq: u64, items: Vec<OutlineItem> },
+    /// What is below an entry of it.
+    Below { seq: u64, id: ObjRef, items: Vec<OutlineItem> },
     /// A file picked in the dialog.
     Chosen(PathBuf),
     Pinch(Pinch),
@@ -140,6 +143,7 @@ struct BarLook {
     percent: String,
     typing: bool,
     hover: Option<Button>,
+    contents: bool,
     sidebar: bool,
     maximized: bool,
 }
@@ -283,7 +287,7 @@ impl App {
         match e {
             Event::Wake => {}
             Event::Chosen(p) => self.open(&p, ""),
-            Event::Opened { seq, .. } | Event::Outline { seq, .. } if seq != self.seq => {}
+            Event::Opened { seq, .. } | Event::Outline { seq, .. } | Event::Below { seq, .. } if seq != self.seq => {}
             Event::Opened { path, result, .. } => {
                 self.opening = None;
                 match result {
@@ -299,6 +303,11 @@ impl App {
                 if let Some(b) = &mut self.book {
                     b.open = items.iter().enumerate().filter(|(_, i)| i.open).map(|(n, _)| n).collect();
                     b.outline = items;
+                }
+            }
+            Event::Below { id, items, .. } => {
+                if let Some(b) = &mut self.book {
+                    insert(&mut b.outline, &mut b.open, id, items);
                 }
             }
             Event::Copied { text, primary } => self.copied = Some((text, primary)).filter(|t| !t.0.is_empty()),
@@ -970,12 +979,20 @@ impl App {
             if let Some(i) = self.row_at(x, y).map(|r| self.rows()[r]) {
                 let Some(b) = &mut self.book else { return };
                 let item = &b.outline[i];
-                let parent = b.outline.get(i + 1).is_some_and(|n| n.level > item.level);
+                let parent = item.parent;
                 let target = item.target(&b.doc);
                 let fold = 10.0 + indent(item.level) + 18.0;
                 if parent && (x < fold || target.is_none()) {
                     if !b.open.remove(&i) {
                         b.open.insert(i);
+                        // Read when it is opened for the first time.
+                        if let (Some(id), false) = (item.id, b.outline.get(i + 1).is_some_and(|n| n.level > item.level)) {
+                            let (seq, tell, doc, item) = (self.seq, self.tell.clone(), b.doc.clone(), item.clone());
+                            let _ = std::thread::Builder::new().name("outline".into()).stack_size(64 << 20).spawn(move || {
+                                let items = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nav::below(&doc, &item)));
+                                tell(Event::Below { seq, id, items: items.unwrap_or_default() });
+                            });
+                        }
                     }
                 } else if let Some(t) = target {
                     self.follow(t);
@@ -1502,6 +1519,8 @@ impl App {
             percent: self.book.as_ref().map_or(String::new(), |b| format!("{:.0}%", b.view.percent())),
             typing,
             hover,
+            // They may come after the page.
+            contents: self.book.as_ref().is_some_and(|b| !b.outline.is_empty()),
             sidebar: self.side() > 0.0,
             maximized: self.maximized,
         };
@@ -1622,7 +1641,7 @@ impl App {
                     p.rect(Area::new(6.0, y, w - 12.0, ROW), 6.0, RAISED, 1.0);
                 }
                 let x = 10.0 + indent(item.level);
-                if b.outline.get(i + 1).is_some_and(|n| n.level > item.level) {
+                if item.parent {
                     p.icon(if b.open.contains(&i) { Icon::Down } else { Icon::Right }, Area::new(x, y, 18.0, ROW), DIM);
                 }
                 let t = self.fonts.elide(&item.title, 13.0, w - x - 34.0);
@@ -1844,10 +1863,46 @@ fn picture(f: &mut Frame, s: &Shot, at: &Placed, on: [i32; 4], scale: f64) {
     }
 }
 
+/// Put `items` below the entry `id`; `open` are places in the list.
+fn insert(list: &mut Vec<OutlineItem>, open: &mut HashSet<usize>, id: ObjRef, items: Vec<OutlineItem>) {
+    let Some(at) = list.iter().position(|i| i.id == Some(id)) else { return };
+    if list.get(at + 1).is_some_and(|n| n.level > list[at].level) {
+        return; // opened twice before they were there
+    }
+    let n = items.len();
+    *open = open.iter().map(|&i| if i > at { i + n } else { i }).collect();
+    open.extend(items.iter().enumerate().filter(|(_, i)| i.open).map(|(k, _)| at + 1 + k));
+    list.splice(at + 1..at + 1, items);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn entries_go_below_theirs() {
+        let doc = Document::from_bytes(b"%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R /Outlines 3 0 R >> endobj
+2 0 obj << /Type /Pages /Count 1 /Kids [9 0 R] >> endobj
+9 0 obj << /Type /Page /MediaBox [0 0 8 8] >> endobj
+3 0 obj << /First 4 0 R >> endobj
+4 0 obj << /Title (A) /First 5 0 R /Count -2 /Next 7 0 R >> endobj
+5 0 obj << /Title (A1) /First 8 0 R /Count 1 /Next 6 0 R >> endobj
+6 0 obj << /Title (A2) >> endobj
+7 0 obj << /Title (B) /Count 1 /First 10 0 R >> endobj
+8 0 obj << /Title (A11) >> endobj
+10 0 obj << /Title (B1) >> endobj".to_vec()).unwrap();
+        let mut list = nav::outline(&doc);
+        let mut open: HashSet<usize> = list.iter().enumerate().filter(|(_, i)| i.open).map(|(n, _)| n).collect();
+        let items = nav::below(&doc, &list[0]);
+        for _ in 0..2 {
+            insert(&mut list, &mut open, ObjRef::new(4, 0), items.clone());
+        }
+        let names: Vec<_> = list.iter().map(|i| (i.title.as_str(), i.level)).collect();
+        assert_eq!(names, [("A", 0), ("A1", 1), ("A11", 2), ("A2", 1), ("B", 0), ("B1", 1)]);
+        assert_eq!(open, HashSet::from([1, 4]));
+    }
 
     /// Zooming and scrolling go on however much there is to draw.
     #[test]

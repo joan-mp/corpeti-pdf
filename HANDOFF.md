@@ -155,6 +155,12 @@ header, sidebar, search box and scrollbar.
 - Touchpads scroll as in GTK 3, which Evince uses, flings and distances: the
   page moves `H^(2/3) / 10` pixels for each one the compositor reports (9 with
   860 pixels of height; GTK 4: 2.5). See `reach` in `fling.rs`.
+- Bookmarks below closed chapters are read when those are opened
+  (`nav::below`): there may be millions. They arrive after the page is shown,
+  so whatever is kept drawn (`BarLook`, `SideLook`) has to know of them.
+- CPU seconds go up when work is spread over the slow cores and over both
+  threads of a core, though it is the same work: count instructions
+  (`perf stat -e instructions:u`) before looking for what got worse.
 - `--exercise FILE` scrolls and prints frame times; `CORPETI_TRACE=1` prints
   every frame, and the place (page and part of it) it shows. `mutter
   --headless --virtual-monitor 2560x1600@120` under `dbus-run-session` gives
@@ -445,8 +451,6 @@ They showed what neither the arena nor the pdf.js corpus did; see
 - Faster deflate block finder (parallel inflate is about 1.7–2.8 GB/s now;
   sequential is about 300–414 MB/s).
 - Speed up fractal, guiones, abismo and infinito: where others are faster.
-- Bookmarks: 100,000 of them scattered over object streams (infinito) keep a
-  core busy for 14 s after opening. Read those that show.
 - The GPU pays only for long calculations per pixel (trial in LIMITS.md).
 - **Viewer**: pinch and flings have not been tried with real fingers; two
   pages side by side, printing, notes and forms are missing. A GPU may pay
