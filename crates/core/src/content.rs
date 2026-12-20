@@ -467,7 +467,7 @@ impl Names<'_> {
 /// draws reads those too. They stop when the receiver is dropped.
 pub fn read_ahead<'s, 'e: 's>(sc: &'s std::thread::Scope<'s, 'e>, mut src: Box<dyn Read + Send + 'e>, names: Option<&'e Names<'e>>) -> Pieces {
     use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-    let readers = (std::thread::available_parallelism().map_or(2, |n| n.get()) / 3).clamp(1, 6);
+    let readers = (std::thread::available_parallelism().map_or(2, |n| n.get()) * 3 / 5).clamp(1, 12);
     let (tx, pieces) = sync_channel(readers + 2);
     let (work_tx, work) = sync_channel::<(Vec<u8>, SyncSender<Lexed>)>(1);
     let work: std::sync::Arc<std::sync::Mutex<Receiver<_>>> = Arc::new(work.into());

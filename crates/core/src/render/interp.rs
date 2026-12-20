@@ -24,14 +24,21 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use tiny_skia::{BlendMode, FillRule, Paint, PathBuilder, Pixmap, Transform};
 
-/// Open just one decoder at a time. Eagerly chaining a /Contents array
-/// creates a worker pool per large stream and recurses on every read.
+/// The streams of a page, one after another. Large ones are opened when it is
+/// their turn, as each has several cores to itself. Of the others some are
+/// unpacked in advance: a page is often cut into eight.
 struct PageContents<'a> {
     doc: &'a Document,
-    streams: std::slice::Iter<'a, Arc<Stream>>,
+    streams: &'a [Arc<Stream>],
+    /// The one that is next.
+    next: usize,
     current: Option<Box<dyn std::io::Read + Send + 'a>>,
     /// What is read is used faster than one core can decode it.
     fast: bool,
+    /// To unpack with elsewhere, if that is worth it.
+    with: Option<Arc<super::later::Decoder>>,
+    /// Those that follow, as far as somebody is at it.
+    ahead: std::collections::VecDeque<Option<Unpacked>>,
 }
 
 impl std::io::Read for PageContents<'_> {
@@ -46,15 +53,77 @@ impl std::io::Read for PageContents<'_> {
             }
             self.current = None;
         }
-        let Some(stream) = self.streams.next() else { return Ok(0) };
-        self.current = Some(if self.fast { self.doc.stream_reader_eager(stream) } else { self.doc.stream_reader(stream).0 });
+        let Some(stream) = self.streams.get(self.next) else { return Ok(0) };
+        self.next += 1;
+        self.current = Some(match self.ahead.pop_front().flatten() {
+            Some(u) => Box::new(u),
+            None if self.fast => self.doc.stream_reader_eager(stream),
+            None => self.doc.stream_reader(stream).0,
+        });
+        if let Some(with) = &self.with {
+            while self.ahead.len() < AHEAD {
+                let Some(s) = self.streams.get(self.next + self.ahead.len()) else { break };
+                let fits = UNPACKED.contains(&self.doc.stream_raw(s).len());
+                self.ahead.push_back(fits.then(|| Unpacked::start(with.clone(), s.clone())));
+            }
+        }
         buf[0] = b'\n'; // separate tokens across streams
         Ok(1)
     }
 }
 
+/// Streams of a page unpacked in advance, and how large they can be: larger
+/// ones are unpacked by several cores each.
+const AHEAD: usize = 7;
+const UNPACKED: std::ops::Range<usize> = 16 << 10..1 << 20;
+/// Bytes in a block, and blocks that may lie waiting, of each stream.
+const BLOCK: usize = 256 << 10;
+const BLOCKS: usize = 16;
+
+/// A stream that is unpacked on a thread of its own. Not as a task: it waits
+/// for whoever reads if that takes too long, and tasks must not.
+struct Unpacked {
+    blocks: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    block: std::io::Cursor<Vec<u8>>,
+}
+
+impl Unpacked {
+    fn start(with: Arc<super::later::Decoder>, s: Arc<Stream>) -> Unpacked {
+        use std::io::Read;
+        let (tx, blocks) = std::sync::mpsc::sync_channel(BLOCKS);
+        std::thread::spawn(move || {
+            let mut src = with.doc.stream_reader(&s).0;
+            while !with.cancel.is_set() {
+                let mut b = Vec::with_capacity(BLOCK);
+                let r = (&mut src).take(BLOCK as u64).read_to_end(&mut b);
+                let last = r.is_err() || b.len() < BLOCK;
+                // What came before an error counts. Nobody may be there any more.
+                if !b.is_empty() && tx.send(Ok(b)).is_err() || r.is_err_and(|e| tx.send(Err(e)).is_err()) || last {
+                    return;
+                }
+            }
+        });
+        Unpacked { blocks, block: Default::default() }
+    }
+}
+
+impl std::io::Read for Unpacked {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let n = self.block.read(buf)?;
+            if n > 0 || buf.is_empty() {
+                return Ok(n);
+            }
+            let Ok(next) = self.blocks.recv() else { return Ok(0) };
+            self.block = std::io::Cursor::new(next?);
+        }
+    }
+}
+
 const MAX_DEPTH: u32 = 64;
 const GLYPHS: usize = 256;
+/// Encoded bytes of content from which on others read it.
+const LARGE: usize = 256 << 10;
 /// Encoded bytes of forms too large for a part of a page.
 const HEAVY: usize = 16 << 10;
 
@@ -456,8 +525,16 @@ impl<'a> Interp<'a> {
             self.enter(r);
         }
         // Page-level transparency group: treated as the page itself.
-        let contents = PageContents { doc: self.doc, streams: streams.iter(), current: None, fast: self.text.is_none() };
         let size = streams.iter().map(|s| self.encoded_len(s)).sum();
+        let contents = PageContents {
+            doc: self.doc,
+            streams: &streams,
+            next: 0,
+            current: None,
+            fast: self.text.is_none(),
+            with: self.images.clone().filter(|_| size >= LARGE && self.text.is_none()),
+            ahead: Default::default(),
+        };
         self.run_stream(Box::new(contents), size);
     }
 
@@ -635,7 +712,7 @@ impl<'a> Interp<'a> {
 
     /// Run content. Large ones are decoded and read on other cores meanwhile.
     fn run_stream(&mut self, src: Box<dyn std::io::Read + Send + '_>, size: usize) {
-        if size < 256 << 10 {
+        if size < LARGE {
             return self.run(&mut crate::content::PipedOps::lexing(ContentLexer::new(src)));
         }
         // Dropping the pieces stops the readers early on cancel.
@@ -2531,4 +2608,52 @@ pub(super) fn blends(doc: &Document, res: &Dict, seen: &mut crate::hash::HashSet
 
 fn group_knockout(doc: &Document, group: Option<&Object>) -> bool {
     group.and_then(|g| g.as_dict()).and_then(|g| g.get("K")).map(|o| doc.resolve(o).as_bool().unwrap_or(false)).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// Streams unpacked in advance are read as if each had waited its turn.
+    #[test]
+    fn unpacked_in_advance_is_the_same() {
+        let mut pdf = b"%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Count 0 /Kids [] >> endobj\n".to_vec();
+        let mut v = 5u32;
+        for i in 0..24usize {
+            // Some small, some large, one longer than may lie waiting.
+            let n = [300, 60_000, 700_000, 90_000, 6_000_000, 40_000][i % 6];
+            let text: Vec<u8> = (0..n).map(|_| { v = v.wrapping_mul(1664525).wrapping_add(1013904223); b"0123456789 .lm\n"[(v >> 24) as usize % if n > 1_000_000 { 2 } else { 15 }] }).collect();
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            z.write_all(&text).unwrap();
+            let mut z = z.finish().unwrap();
+            if i == 9 {
+                z.truncate(z.len() / 2);
+            } else if i == 13 {
+                let at = z.len() / 3;
+                z[at..at + 40].fill(0xff);
+            }
+            pdf.extend(format!("{} 0 obj << /Filter /FlateDecode /Length {} >> stream\n", i + 3, z.len()).bytes());
+            pdf.extend(z);
+            pdf.extend(b"\nendstream endobj\n");
+        }
+        let doc = Document::from_bytes(pdf).unwrap();
+        let streams: Vec<_> = (3..27).map(|n| doc.get(ObjRef::new(n, 0)).as_stream().unwrap().clone()).collect();
+        let with = super::super::later::Decoder::new(doc.clone(), Default::default(), Default::default());
+        let open = |with| PageContents { doc: &doc, streams: &streams, next: 0, current: None, fast: true, with, ahead: Default::default() };
+        let read = |with| {
+            let mut all = Vec::new();
+            let good = open(with).read_to_end(&mut all).is_ok();
+            (good, all)
+        };
+        let (one, many) = (read(None), read(Some(with.clone())));
+        assert!(one.1.len() > 20_000_000 && one.0 == many.0 && one.1 == many.1, "{} {} bytes, {} {}", one.0, one.1.len(), many.0, many.1.len());
+        // Nobody reads on: those that unpack must not wait for ever.
+        let mut some = open(Some(with.clone()));
+        some.read_exact(&mut [0; 1000]).unwrap();
+        drop(some);
+        while Arc::strong_count(&with) > 1 {
+            std::thread::yield_now();
+        }
+    }
 }

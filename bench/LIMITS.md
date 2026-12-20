@@ -141,8 +141,8 @@ starting the program.
   circles are a tenth of a pixel apart, so most of them do cut something. What
   is left is 16 samples for each of some 100 slivers per pixel; spans for each
   of the 16 lines of samples would be less work, but only for convex clips.
-- A faster hash for tables: 0-2%. 4 to 14 readers of content instead of 6, and
-  pieces of 128 or 256 KB instead of 512: nothing, or slower.
+- A faster hash for tables: 0-2%. Pieces of
+  content of 128 or 256 KB instead of 512: faster for some, slower for others.
 - Adding up whole pixels of shrunk images, two channels in a number, instead
   of one channel at a time: 4% fewer instructions, no time.
 - Smaller buffers for small forms, and lists of operators used again: nothing

@@ -432,6 +432,12 @@ They showed what neither the arena nor the pdf.js corpus did; see
   and added up one channel after another, equal channels once. Neither makes
   pixels of four bytes first. `geology_arkansas` 278 -> 215 ms with half the
   instructions, `plan_mislata` 85 -> 74, `geology_deathvalley` 212 -> 200.
+- `plan.rs`: a text can be handed out in parts. Showing text only moves the
+  place for what is shown right after it; `Td`, `Tm` and the like set it anew.
+- `PageContents`: pages are often cut into eight streams; the next ones, up to
+  1 MB packed, are unpacked in advance on threads of their own. Twelve readers
+  of content instead of six are worth it since then. `topo_wetlands` 44 -> 36
+  ms, `topo_rockies` 57 -> 50. Pieces of 256 KB make vaccination 9% slower.
 - `quick.rs` reads plain numbers and operators 64 bytes at a time, and leaves
   everything else to `ContentLexer::next_append`. Both have to agree on every
   bit: `reading_quickly_changes_nothing` compares them on random content. 2.2
