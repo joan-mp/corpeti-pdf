@@ -304,6 +304,12 @@ impl Renderer {
         Renderer { doc, cache: Default::default() }
     }
 
+    /// Bytes kept of groups, images and glyphs, for looking into it.
+    pub fn held(&self) -> [usize; 3] {
+        let c = &self.cache;
+        [c.impostors.lock().bytes, c.images.lock().bytes, c.glyphs.0.iter().map(|g| g.read().bytes).sum()]
+    }
+
     /// Render a page so that it fits `w` x `h` pixels exactly.
     pub fn render(&self, page: &Page, w: u32, h: u32, cancel: &Cancel) -> Option<RenderedPage> {
         let (pw, ph) = page.size();

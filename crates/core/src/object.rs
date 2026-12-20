@@ -205,6 +205,19 @@ pub enum Object {
 }
 
 impl Object {
+    /// About how many bytes it takes, with all that is in it.
+    pub fn memory(&self) -> usize {
+        let dict = |d: &Dict| d.entries.iter().map(|(_, o)| size_of::<Name>() + o.memory()).sum::<usize>();
+        size_of::<Object>()
+            + match self {
+                Object::String(s) => s.as_bytes().len(),
+                Object::Array(a) => a.iter().map(|o| o.memory()).sum(),
+                Object::Dict(d) => size_of::<Dict>() + dict(d),
+                Object::Stream(s) => size_of::<Stream>() + dict(&s.dict) + if let StreamData::Owned(b) = &s.data { b.len() } else { 0 },
+                _ => 0,
+            }
+    }
+
     #[inline]
     pub fn as_f64(&self) -> Option<f64> {
         match *self {

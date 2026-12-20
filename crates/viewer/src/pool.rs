@@ -7,7 +7,7 @@ use corpeti_core::text::PageText;
 use corpeti_core::{Document, Matrix};
 use parking_lot::{Condvar, Mutex};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -71,6 +71,8 @@ struct Shared {
     aside: OnceLock<Option<rayon::ThreadPool>>,
     /// Copies begun: to the clipboard and to the middle button.
     copies: [AtomicUsize; 2],
+    /// Something was drawn since memory was last given back.
+    drew: AtomicBool,
 }
 
 /// Boxes around something found, in points from the top left of its page.
@@ -85,6 +87,8 @@ const SEARCHERS: usize = 4;
 const TEXTS: usize = 64;
 /// Pages kept after they go out of sight.
 const SPARE: usize = 64 << 20;
+/// After that long with nothing to draw, memory is given back.
+const REST: Duration = Duration::from_millis(1500);
 /// What takes longer is slow: a rough picture comes first, only what is in
 /// sight is drawn, and nothing ahead of time.
 const SLOW: Duration = Duration::from_millis(1000);
@@ -95,7 +99,7 @@ const LARGER: f64 = 4.0;
 
 impl Pool {
     pub fn new(doc: Arc<Document>, wake: Box<dyn Fn() + Send + Sync>) -> Pool {
-        let s = Arc::new(Shared { state: Default::default(), work: Condvar::new(), renderer: Renderer::new(doc), wake, aside: OnceLock::new(), copies: Default::default() });
+        let s = Arc::new(Shared { state: Default::default(), work: Condvar::new(), renderer: Renderer::new(doc), wake, aside: OnceLock::new(), copies: Default::default(), drew: Default::default() });
         for _ in 0..WORKERS {
             let s = s.clone();
             // Deeply nested forms need the stack; it costs nothing unused.
@@ -404,12 +408,21 @@ impl Shared {
                 }
                 match s.next(Instant::now()) {
                     Ok(Some(job)) => break job,
+                    Ok(None) if self.drew.load(Ordering::Relaxed) => {
+                        // Nothing to do for a while: give back memory.
+                        if self.work.wait_for(&mut s, REST).timed_out() && s.running.is_empty() && self.drew.swap(false, Ordering::Relaxed) {
+                            drop(s);
+                            corpeti_core::alloc::trim();
+                            s = self.state.lock();
+                        }
+                    }
                     Ok(None) => self.work.wait(&mut s),
                     Err(then) => drop(self.work.wait_until(&mut s, then)),
                 }
             };
             s.running.push(job.clone());
             drop(s);
+            self.drew.store(true, Ordering::Relaxed);
             // Another one may have to look at how long this takes.
             self.work.notify_all();
             let Job { key, full, rough, since, cancel } = job;

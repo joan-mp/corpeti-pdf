@@ -129,6 +129,38 @@ impl ObjStmCache {
 
 const SHARDS: usize = 16;
 
+/// Objects that were asked for. Those that nobody asked for again while
+/// `KEPT` bytes of others came are forgotten, so going through all pages of a
+/// long document does not keep all of it.
+#[derive(Default)]
+struct Kept {
+    new: HashMap<u32, Object>,
+    old: HashMap<u32, Object>,
+    /// About what the new ones take.
+    bytes: usize,
+}
+
+/// For all shards together; as much again may be old.
+const KEPT: usize = 32 << 20;
+
+impl Kept {
+    fn put(shard: &RwLock<Kept>, num: u32, o: &Object) {
+        let size = o.memory() + 64;
+        let mut k = shard.write();
+        if k.new.insert(num, o.clone()).is_none() {
+            k.bytes += size;
+        }
+        if k.bytes > KEPT / SHARDS {
+            let gone = std::mem::take(&mut k.new);
+            let gone = std::mem::replace(&mut k.old, gone);
+            k.bytes = 0;
+            // Freeing them takes a while.
+            drop(k);
+            drop(gone);
+        }
+    }
+}
+
 thread_local! {
     static LOAD_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
@@ -168,7 +200,7 @@ pub struct Document {
     src: Arc<Source>,
     xref: RwLock<Xref>,
     pub trailer: Dict,
-    cache: [RwLock<HashMap<u32, Object>>; SHARDS],
+    cache: [RwLock<Kept>; SHARDS],
     objstms: Mutex<ObjStmCache>,
     crypt: Option<Decryptor>,
     repaired: AtomicBool,
@@ -218,7 +250,7 @@ impl Document {
             src: src.clone(),
             xref: RwLock::new(xref),
             trailer,
-            cache: std::array::from_fn(|_| RwLock::new(HashMap::default())),
+            cache: Default::default(),
             objstms: Mutex::new(ObjStmCache { map: HashMap::default(), bytes: 0, tick: 0, budget: 64 << 20 }),
             crypt: None,
             repaired: AtomicBool::new(repaired),
@@ -244,7 +276,7 @@ impl Document {
                         doc.crypt = Some(d);
                         // Objects loaded before decryption was set up hold ciphertext.
                         for s in &doc.cache {
-                            s.write().clear();
+                            *s.write() = Kept::default();
                         }
                     }
                     Err(e) => return Err(Error::Encrypted(e)),
@@ -317,8 +349,16 @@ impl Document {
 
     pub fn get(&self, r: ObjRef) -> Object {
         let shard = &self.cache[r.num as usize % SHARDS];
-        if let Some(o) = shard.read().get(&r.num) {
-            return o.clone();
+        {
+            let kept = shard.read();
+            if let Some(o) = kept.new.get(&r.num) {
+                return o.clone();
+            }
+            if let Some(o) = kept.old.get(&r.num).cloned() {
+                drop(kept);
+                Kept::put(shard, r.num, &o);
+                return o;
+            }
         }
         let depth = LOAD_DEPTH.with(|d| {
             d.set(d.get() + 1);
@@ -329,7 +369,7 @@ impl Document {
         // Chains of references are collapsed here.
         let o = if let Object::Ref(r2) = o { if r2 != r { self.get(r2) } else { Object::Null } } else { o };
         if depth <= 64 {
-            shard.write().insert(r.num, o.clone());
+            Kept::put(shard, r.num, &o);
         }
         o
     }
@@ -471,7 +511,7 @@ impl Document {
         xr.sections = secs;
         drop(xr);
         for s in &self.cache {
-            s.write().clear();
+            *s.write() = Kept::default();
         }
         true
     }
