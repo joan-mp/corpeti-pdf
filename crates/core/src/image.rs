@@ -183,13 +183,15 @@ pub fn decode_image_cancellable(
                 ImageSource::Stream(s) if chain[0].filter.is_image_codec() => doc.stream_raw(s),
                 _ => read_codec_input(doc, &src, &chain)?.into(),
             };
-            let strips = Some(&data).filter(|_| codec.filter == Filter::Dct).and_then(|d| crate::jpeg::Strips::new(d, crate::jpeg::out_colors(d)?));
+            // Windows are cut where their mask is, from samples as they are.
+            let small = max.filter(|_| part.is_none());
+            let strips = Some(&data).filter(|_| codec.filter == Filter::Dct).and_then(|d| crate::jpeg::Strips::new(d, crate::jpeg::way(d, small)?));
             // Given up on in the middle, if one turns out to be broken.
             let broken = AtomicBool::new(false);
             let (cw, ch, comps, mut samples) = match &strips {
                 Some(s) => (s.w, s.h, s.comps, Samples::Strips(s, &broken)),
                 None => {
-                    let (w, h, n, all) = decode_codec(doc, &codec, &data, &p, max)?;
+                    let (w, h, n, all) = decode_codec(doc, &codec, &data, &p, if codec.filter == Filter::Dct { small } else { max })?;
                     (w, h, n, Samples::All(all))
                 }
             };
@@ -212,7 +214,7 @@ pub fn decode_image_cancellable(
                 }
             }
             p.bpc = 8;
-            let whole = |p: &Params| decode_codec(doc, &codec, &data, p, max).map(|d| Samples::All(d.3));
+            let whole = |p: &Params| decode_codec(doc, &codec, &data, p, small).map(|d| Samples::All(d.3));
             if let Some(part) = part {
                 let mut win = window(cw, ch, part);
                 cut = win.fractions(cw, ch);
@@ -423,9 +425,9 @@ fn read_codec_input(doc: &Document, src: &ImageSource, chain: &[FilterSpec]) -> 
 fn decode_codec(doc: &Document, codec: &FilterSpec, data: &[u8], p: &Params, max: Option<(u32, u32)>) -> Option<(usize, usize, usize, Vec<u8>)> {
     match codec.filter {
         Filter::Dct => {
-            let colors = crate::jpeg::out_colors(data)?;
-            let (w, h, px) = crate::jpeg::decode(data, colors.0)?;
-            Some((w, h, colors.1, px))
+            let way = crate::jpeg::way(data, max)?;
+            let (w, h, px) = crate::jpeg::decode(data, way)?;
+            Some((w, h, way.comps, px))
         }
         Filter::Jpx => {
             // A palette in the PDF is for the indices as they are.
@@ -1135,8 +1137,8 @@ mod tests {
             (include_bytes!("../tests/data/rst_gray.jpg"), "/DeviceGray"),
         ];
         for (jpg, cs) in files {
-            let colors = crate::jpeg::out_colors(jpg).unwrap();
-            let (w, h, samples) = crate::jpeg::decode(jpg, colors.0).unwrap();
+            let colors = crate::jpeg::way(jpg, None).unwrap();
+            let (w, h, samples) = crate::jpeg::decode(jpg, colors).unwrap();
             let make = |jpg: &[u8]| {
                 let mut f = format!("%PDF-1.7\n1 0 obj << /Width {w} /Height {h} /BitsPerComponent 8 /ColorSpace {cs} /Filter /DCTDecode /Length {} >> stream\n", jpg.len()).into_bytes();
                 f.extend(jpg);
@@ -1148,11 +1150,14 @@ mod tests {
             let (doc, s) = make(jpg);
             let get = |max, part, stop: &(dyn Fn() -> bool + Sync)| decode_image_cancellable(&doc, ImageSource::Stream(&s), None, Some(max), part, stop);
             let all = get((2000, 2000), None, &|| false).unwrap();
-            let ncomp = colors.1;
+            let ncomp = colors.comps;
             let space = match ncomp { 1 => ColorSpace::Gray, 3 => ColorSpace::Rgb, _ => ColorSpace::Cmyk };
             let p = Params { w, h, bpc: 8, decode: space.default_decode(8), cs: Some(space), stencil: false, color_key: None };
             assert!(all.rgba == convert_rows(&p, &mut &samples[..], w, h, ncomp).unwrap().rgba, "{cs}");
-            assert!(get((200, 150), None, &|| false).unwrap().rgba == convert_rows(&p, &mut &samples[..], 200, 150, ncomp).unwrap().rgba, "{cs}, smaller");
+            let (sw, sh, small) = crate::jpeg::decode(jpg, crate::jpeg::way(jpg, Some((200, 150))).unwrap()).unwrap();
+            let (tw, th) = target(sw, sh, Some((200, 150)));
+            let less = Params { w: sw, h: sh, cs: p.cs.clone(), decode: p.decode.clone(), color_key: None, ..p };
+            assert!(get((200, 150), None, &|| false).unwrap().rgba == convert_rows(&less, &mut &small[..], tw, th, ncomp).unwrap().rgba, "{cs}, smaller");
             for part in [[0.3, 0.4, 0.5, 0.6], [0.0, 0.0, 0.1, 0.1], [0.95, 0.9, 1.0, 1.0], [0.0, 0.02, 1.0, 0.98]] {
                 let win = get((2000, 2000), Some(part), &|| false).unwrap();
                 let (x, y) = ((win.part[0] * w as f64).round() as usize, (win.part[1] * h as f64).round() as usize);
@@ -1175,7 +1180,7 @@ mod tests {
             let at = jpg.windows(2).position(|b| b == [0xff, 0xd3]).unwrap();
             let mut bad = jpg.to_vec();
             bad.drain(at..at + 2);
-            if let Some((_, _, v)) = crate::jpeg::decode(&bad, colors.0) {
+            if let Some((_, _, v)) = crate::jpeg::decode(&bad, colors) {
                 let (doc, s) = make(&bad);
                 let got = decode_image(&doc, ImageSource::Stream(&s), None, Some((2000, 2000))).unwrap();
                 assert!(got.rgba == convert_rows(&p, &mut &v[..], w, h, ncomp).unwrap().rgba, "{cs}, broken");

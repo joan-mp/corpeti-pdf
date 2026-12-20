@@ -7,14 +7,17 @@ use rayon::prelude::*;
 use std::ops::Range;
 use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace as ZC;
-use zune_core::options::DecoderOptions;
+use zune_core::options::{DecoderOptions, JpegScale};
 
 pub struct Strips<'a> {
     data: &'a [u8],
+    /// As decoded.
     pub w: usize,
     pub h: usize,
     pub comps: usize,
-    out: ZC,
+    way: Way,
+    /// Rows of pixels in the file.
+    full: usize,
     /// What has to be in front of each strip, and where the height goes in it.
     head: Vec<u8>,
     height_at: usize,
@@ -24,7 +27,8 @@ pub struct Strips<'a> {
     /// Parts to a row of blocks, or rows of blocks to a part: one is 1.
     per_row: usize,
     rows_each: usize,
-    /// Pixel rows in a row of blocks.
+    /// Pixel rows in a row of blocks: in the file and as decoded.
+    coded: usize,
     high: usize,
     /// Whether colors are spread over neighbouring rows.
     blends: bool,
@@ -34,29 +38,62 @@ fn options(out: ZC) -> DecoderOptions {
     DecoderOptions::default().set_max_width(1 << 17).set_max_height(1 << 17).set_strict_mode(false).jpeg_set_out_colorspace(out)
 }
 
-/// What samples are given as: CMYK as it is stored, as files that hold it
-/// inverted say so with a Decode array.
-pub fn out_colors(data: &[u8]) -> Option<(ZC, usize)> {
+/// How one is to be decoded.
+#[derive(Clone, Copy, Debug)]
+pub struct Way {
+    /// What samples are given as: CMYK as it is stored, as files that hold it
+    /// inverted say so with a Decode array.
+    out: ZC,
+    pub comps: usize,
+    scale: Option<JpegScale>,
+}
+
+impl Way {
+    /// Width or height once decoded.
+    fn scaled(&self, n: usize) -> usize {
+        self.scale.map_or(n, |s| (n * s.numerator()).div_ceil(s.denominator()))
+    }
+}
+
+/// How to decode it to be seen with about `max` samples. A smaller picture
+/// can be had straight from the frequencies: most of them needn't be worked
+/// out just to be averaged away.
+pub fn way(data: &[u8], max: Option<(u32, u32)>) -> Option<Way> {
     let mut dec = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), options(ZC::RGB));
     dec.decode_headers().ok()?;
-    Some(match dec.input_colorspace()? {
+    let (out, comps) = match dec.input_colorspace()? {
         ZC::Luma => (ZC::Luma, 1),
         ZC::CMYK | ZC::YCCK => (ZC::CMYK, 4),
         _ => (ZC::RGB, 3),
-    })
+    };
+    // Samples made so are left as they are, or so many that it doesn't show
+    // that some groups to average have one more than others.
+    let fits = |n: usize, max: u32| (max as usize..=max as usize * 3 / 2).contains(&n) || n >= max as usize * 4;
+    let scale = max.and_then(|(w, h)| {
+        use JpegScale::*;
+        [Eighth, Quarter, ThreeEighths, Half].into_iter().find(|&s| dec.scaled_dimensions(s).is_some_and(|d| fits(d.0, w) && fits(d.1, h)))
+    });
+    Some(Way { out, comps, scale })
 }
 
 /// All of it: width, height and samples.
-pub fn decode(data: &[u8], out: ZC) -> Option<(usize, usize, Vec<u8>)> {
-    let mut dec = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), options(out));
-    let px = dec.decode().ok()?;
-    let info = dec.info()?;
-    Some((info.width as usize, info.height as usize, px))
+pub fn decode(data: &[u8], way: Way) -> Option<(usize, usize, Vec<u8>)> {
+    let mut dec = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), options(way.out));
+    let Some(scale) = way.scale else {
+        let px = dec.decode().ok()?;
+        let info = dec.info()?;
+        return Some((info.width as usize, info.height as usize, px));
+    };
+    dec.decode_headers().ok()?;
+    let (w, h) = dec.scaled_dimensions(scale)?;
+    let mut px = vec![0; dec.scaled_output_buffer_size(scale)?];
+    dec.decode_scaled_into(scale, &mut px).ok()?;
+    Some((w, h, px))
 }
 
 impl<'a> Strips<'a> {
     /// None if it can't be read in parts, or is too small to bother.
-    pub fn new(data: &'a [u8], (out, comps): (ZC, usize)) -> Option<Strips<'a>> {
+    pub fn new(data: &'a [u8], way: Way) -> Option<Strips<'a>> {
         if data.len() < 128 << 10 || !data.starts_with(&[0xff, 0xd8]) {
             return None;
         }
@@ -151,7 +188,23 @@ impl<'a> Strips<'a> {
             }
             at + 5
         };
-        Some(Strips { data, w, h, comps, out, head, height_at, parts, end, per_row, rows_each, high, blends: high > 8 })
+        Some(Strips {
+            data,
+            w: way.scaled(w),
+            h: way.scaled(h),
+            comps: way.comps,
+            way,
+            full: h,
+            head,
+            height_at,
+            parts,
+            end,
+            per_row,
+            rows_each,
+            coded: high,
+            high: way.scaled(high),
+            blends: high > 8,
+        })
     }
 
     /// Rows that are best read together, or a multiple of that.
@@ -190,8 +243,9 @@ impl<'a> Strips<'a> {
         let to = if q < self.parts.len() { self.parts[q] - 2 } else { self.end };
         let mut one = Vec::with_capacity(self.head.len() + to - self.parts[p] + 2);
         one.extend_from_slice(&self.head);
-        let high = (b * each).min(self.h) - a * each;
-        one[self.height_at..self.height_at + 2].copy_from_slice(&(high as u16).to_be_bytes());
+        let rows = self.coded * self.rows_each;
+        let rows = (b * rows).min(self.full) - a * rows;
+        one[self.height_at..self.height_at + 2].copy_from_slice(&(rows as u16).to_be_bytes());
         let base = one.len();
         one.extend_from_slice(self.data.get(self.parts[p]..to)?);
         // Markers count from zero again.
@@ -199,8 +253,8 @@ impl<'a> Strips<'a> {
             one[base + at - self.parts[p] - 1] = 0xd0 | (i % 8) as u8;
         }
         one.extend_from_slice(&[0xff, 0xd9]);
-        let (w, h, px) = decode(&one, self.out)?;
-        (w == self.w && h == high && px.len() == w * h * self.comps).then_some((a * each, px))
+        let (w, h, px) = decode(&one, self.way)?;
+        (w == self.w && h == self.way.scaled(rows) && px.len() == w * h * self.comps).then_some((a * each, px))
     }
 }
 
@@ -217,19 +271,52 @@ mod tests {
             include_bytes!("../tests/data/rst_gray.jpg"),
             include_bytes!("../tests/data/rst_blocks.jpg"),
         ];
+        use JpegScale::*;
         for (i, f) in files.iter().enumerate() {
-            let colors = out_colors(f).unwrap();
-            let s = Strips::new(f, colors).unwrap_or_else(|| panic!("{i} is not read in strips"));
-            let (w, h, all) = decode(f, colors.0).unwrap();
-            assert_eq!((w, h, all.len()), (s.w, s.h, w * h * s.comps));
-            let rb = w * s.comps;
-            for want in [0..1, 0..h, 5..40, 100..228, h - 3..h, h / 2..h / 2 + 130] {
-                let (first, px) = s.rows(want.clone()).unwrap();
-                assert!(first <= want.start);
-                let got = &px[(want.start - first) * rb..(want.end - first) * rb];
-                assert!(got == &all[want.start * rb..want.end * rb], "file {i}, rows {want:?}");
-                assert!(s.many(want.clone(), &|| false).unwrap() == got, "file {i}, rows {want:?} together");
+            for scale in [None, Some(Half), Some(ThreeEighths), Some(Quarter), Some(Eighth)] {
+                let way = Way { scale, ..way(f, None).unwrap() };
+                let s = Strips::new(f, way).unwrap_or_else(|| panic!("{i} is not read in strips"));
+                let (w, h, all) = decode(f, way).unwrap();
+                assert_eq!((w, h, all.len()), (s.w, s.h, w * h * s.comps));
+                let rb = w * s.comps;
+                for want in [0..1, 0..h, h / 50..h / 9, h / 7..h / 3, h - 3..h, h / 2..h / 2 + h / 5] {
+                    let (first, px) = s.rows(want.clone()).unwrap();
+                    assert!(first <= want.start);
+                    let got = &px[(want.start - first) * rb..(want.end - first) * rb];
+                    assert!(got == &all[want.start * rb..want.end * rb], "file {i}, {scale:?}, rows {want:?}");
+                    assert!(s.many(want.clone(), &|| false).unwrap() == got, "file {i}, {scale:?}, rows {want:?} together");
+                }
             }
+        }
+    }
+
+    /// A size made by the decoder is as good as wanted, and looks the same as
+    /// averaging what was decoded in full.
+    #[test]
+    fn smaller_from_the_start() {
+        let f = include_bytes!("../tests/data/rst_gray.jpg");
+        let full = way(f, None).unwrap();
+        let (w, h, all) = decode(f, full).unwrap();
+        let of = |a: usize, b: usize| way(f, Some((a as u32, b as u32))).unwrap().scale;
+        assert_eq!(of(w, h), None);
+        assert_eq!(of(w / 2, h / 2), Some(JpegScale::Half));
+        assert_eq!(of(w / 8, h / 8), Some(JpegScale::Eighth));
+        // Enough samples one way, too few the other.
+        assert_eq!(of(w / 8, h), None);
+        // An eighth is 1.8 times this, a quarter 3.6: groups would be uneven.
+        assert_eq!(of(w * 10 / 144, h * 10 / 144), Some(JpegScale::ThreeEighths));
+        for (n, scale) in [(2, JpegScale::Half), (4, JpegScale::Quarter), (8, JpegScale::Eighth)] {
+            let (sw, sh, small) = decode(f, Way { scale: Some(scale), ..full }).unwrap();
+            assert_eq!((sw, sh), (w.div_ceil(n), h.div_ceil(n)));
+            let mut off = 0;
+            for y in 0..h / n {
+                for x in 0..w / n {
+                    let sum: usize = (0..n * n).map(|i| all[(y * n + i / n) * w + x * n + i % n] as usize).sum();
+                    off += (sum / (n * n)).abs_diff(small[y * sw + x] as usize);
+                }
+            }
+            let off = off as f64 / ((w / n) * (h / n)) as f64;
+            assert!(off < 3.0, "{scale:?} is off by {off}");
         }
     }
 }
