@@ -10,7 +10,7 @@ use super::canvas::IRect;
 use super::fill::{scale, Cov, Crossings, Ink, Line, Scratch, Shape, Wide, SX};
 use super::path::UPath;
 use crate::geom::Matrix;
-use crate::simd::{bits16, mask16, F16};
+use crate::simd::{bits16, mask16, F16, M16};
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -97,6 +97,14 @@ impl Clip {
             let (p, m, eo) = self.path.as_ref().unwrap();
             (Shape::new(p.segments(), m, self.rect, *eo, &mut lines), lines)
         })
+    }
+
+    /// Make its lines now: bands that all come to it at the same time would
+    /// wait for the one that does.
+    pub fn prepare(&self) {
+        if self.path.is_some() && !self.is_whole() {
+            self.shape();
+        }
     }
 
     /// It took much to get here.
@@ -264,6 +272,34 @@ struct State {
     made: Vec<bool>,
 }
 
+/// The first pixel of each line whose sample is at or right of `x`. Where an
+/// edge goes through a pixel there is a sample on either side of it: if it
+/// has none, the nearest counts. Unless so little is there that it makes no
+/// difference to [`area`].
+#[inline(always)]
+fn firsts(x: F16) -> F16 {
+    let v = F16::splat;
+    let at = (x - F16::load(&SX)).ceil();
+    let (lo, hi) = (x.least(), x.most());
+    let one = |m: M16, to: f32, at: F16| {
+        let m = bits16(m);
+        F16::pick(mask16(m & m.wrapping_neg()), v(to), at)
+    };
+    const LITTLE: f32 = 8.0 / 255.0;
+    let (a, b) = (lo.floor(), hi.ceil());
+    let at = if a < at.least() && (v(a + 1.0) - x).max(v(0.0)).sum() >= LITTLE { one(x.same(v(lo)), a, at) } else { at };
+    if b > at.most() && (x - v(b - 1.0)).max(v(0.0)).sum() >= LITTLE { one(x.same(v(hi)), b, at) } else { at }
+}
+
+/// How much of pixel `x` lies between, of 255.
+#[inline(always)]
+fn area(x: u32, l: F16, r: F16) -> u8 {
+    let v = F16::splat;
+    let p = v(x as f32);
+    let a = (r.min(p + v(1.0)) - l.max(p)).max(v(0.0)).sum();
+    (a * (255.0 / 16.0) + 0.5) as u8
+}
+
 const NOWHERE: [Wide; 2] = [Wide([f32::INFINITY; 16]), Wide([f32::NEG_INFINITY; 16])];
 
 impl State {
@@ -301,13 +337,11 @@ impl State {
         let (l, r) = (F16::load(&self.ends[y][0].0), F16::load(&self.ends[y][1].0));
         let ((a, b), (c, d)) = (self.reach[y], self.core[y]);
         let (c, d) = if c < d { (c, d) } else { (b, b) };
+        let (from, to) = (firsts(l), firsts(r));
         for x in (a..c).chain(d..b) {
-            let p = v(x as f32);
-            let area = (r.min(p + v(1.0)) - l.max(p)).max(v(0.0)).sum();
-            let at = p + F16::load(&SX);
-            let i = y * w + x as usize;
-            self.cov[i] = (area * (255.0 / 16.0) + 0.5) as u8;
-            self.samples[i] = bits16(l.le(at) & at.lt(r));
+            let (i, at) = (y * w + x as usize, v(x as f32));
+            self.cov[i] = area(x, l, r);
+            self.samples[i] = bits16(from.le(at) & at.lt(to));
         }
     }
 
@@ -682,6 +716,18 @@ impl Walk {
         }
     }
 
+    /// Fill x0..x1 of row `y` with one opaque color, if there is a quick way.
+    #[inline]
+    pub fn flood(&mut self, color: u32, px: &mut [u8], x0: usize, x1: usize, y: usize) -> bool {
+        let s = &self.stack.last().unwrap().1;
+        let y = y - self.top;
+        if !s.spans || s.core[y].0 >= s.core[y].1 || (s.reach[y].0 as usize) < x0 || s.reach[y].1 as usize > x1 {
+            return false;
+        }
+        self.fine.flood(color, px, y, &s.ends[y]);
+        true
+    }
+
     /// What there is, for the whole width.
     pub fn write(&mut self, Part { cov, samples, ends, spans }: Part<'_>) {
         let s = &mut self.stack.last_mut().unwrap().1;
@@ -757,6 +803,9 @@ pub struct Fine {
     w: usize,
     /// Of each row, a run that is not written yet, and its color.
     late: Vec<(u32, u32, u32)>,
+    /// The edges around it, if they are to be painted with it.
+    rims: Vec<Rim>,
+    rimmed: Vec<bool>,
     /// Where the samples of each pixel of the band are, plus one.
     place: Vec<u32>,
     /// Pixels that are in samples now, a bit for each.
@@ -779,6 +828,15 @@ struct Pixel {
 /// Runs shorter than this are written at once.
 const SHORT: usize = 32;
 
+/// What a run is the core of: see [`State`].
+#[derive(Clone, Copy)]
+struct Rim {
+    ends: [Wide; 2],
+    /// First pixels inside and after that, of each line.
+    at: [Wide; 2],
+    reach: (u32, u32),
+}
+
 impl Fine {
     pub fn begin(&mut self, w: usize, rows: usize) {
         for p in self.pixels.drain(..) {
@@ -792,6 +850,163 @@ impl Fine {
         self.w = w;
         self.late.clear();
         self.late.resize(rows, (0, 0, 0));
+        self.rims.resize(rows, Rim { ends: NOWHERE, at: NOWHERE, reach: (0, 0) });
+        self.rimmed.clear();
+        self.rimmed.resize(rows, false);
+    }
+
+    /// Be ready for pixels in samples.
+    #[inline(always)]
+    fn ready(&mut self, n: usize) {
+        if self.place.len() < n {
+            self.place.resize(n, 0);
+            self.live.resize(n.div_ceil(64), 0);
+        }
+        self.any = true;
+    }
+
+    /// The samples of pixel `at`.
+    #[inline(always)]
+    fn pixel(&mut self, px: &[[u8; 4]], at: usize) -> &mut Pixel {
+        let place = self.place[at];
+        if place != 0 {
+            return &mut self.pixels[place as usize - 1];
+        }
+        let new = Pixel { c: [u32::from_le_bytes(px[at]); 16], at: at as u32, cov: 0, inside: 0 };
+        let to = match self.free.pop() {
+            Some(to) => {
+                self.pixels[to as usize] = new;
+                to
+            }
+            None => {
+                self.pixels.push(new);
+                self.pixels.len() as u32 - 1
+            }
+        };
+        self.place[at] = to + 1;
+        self.live[at / 64] |= 1 << (at % 64);
+        &mut self.pixels[to as usize]
+    }
+
+    /// Paint pixels from..to of a rim.
+    fn edge(&mut self, px: &mut [[u8; 4]], row: usize, from: u32, to: u32, color: u32) {
+        let Rim { ends, at, .. } = self.rims[row];
+        let load = |w: &Wide| F16::load(&w.0);
+        let (l, r, first, end) = (load(&ends[0]), load(&ends[1]), load(&at[0]), load(&at[1]));
+        for x in from..to {
+            let i = row * self.w + x as usize;
+            match area(x, l, r) {
+                // Where there are samples, one was left to this: it must not
+                // count.
+                0 if self.place[i] == 0 => {}
+                255 => {
+                    let place = std::mem::take(&mut self.place[i]);
+                    if place != 0 {
+                        self.live[i / 64] &= !(1u64 << (i % 64));
+                        self.free.push(place - 1);
+                    }
+                    px[i] = color.to_le_bytes();
+                }
+                cov => {
+                    let v = F16::splat(x as f32);
+                    let m = some(bits16(first.le(v) & v.lt(end)));
+                    let p = self.pixel(px, i);
+                    p.paint(color, 255, m);
+                    (p.cov, p.inside) = (cov, m);
+                }
+            }
+        }
+    }
+
+    /// Paint what is around the run that is late in a row, if anything in
+    /// x..x + n is to change.
+    #[inline]
+    fn unrim(&mut self, px: &mut [u8], row: usize, x: usize, n: usize) {
+        if self.rimmed[row] && x + n > self.rims[row].reach.0 as usize && x < self.rims[row].reach.1 as usize {
+            self.unrim_now(px, row);
+        }
+    }
+
+    fn unrim_now(&mut self, px: &mut [u8], row: usize) {
+        let ((a, b), (c, d, color)) = (self.rims[row].reach, self.late[row]);
+        self.rimmed[row] = false;
+        let px = px.as_chunks_mut::<4>().0;
+        self.edge(px, row, a, c, color);
+        self.edge(px, row, d, b, color);
+    }
+
+    /// Another run is going to be the late one, x..x + n: write what there is
+    /// outside of that.
+    #[inline]
+    fn give_way(&mut self, px: &mut [u8], row: usize, x: usize, n: usize) {
+        if self.rimmed[row] {
+            let (a, b) = self.rims[row].reach;
+            if x <= a as usize && x + n >= b as usize {
+                self.rimmed[row] = false;
+                return;
+            }
+            self.unrim_now(px, row);
+        }
+        let (a, b, c) = self.late[row];
+        self.write(px, row, a as usize, (b as usize).min(x), c);
+        self.write(px, row, (a as usize).max(x + n), b as usize, c);
+    }
+
+    /// Fill a row within `ends`. If that lies within the last such fill, only
+    /// what sticks out of that one is painted.
+    fn flood(&mut self, color: u32, px: &mut [u8], row: usize, ends: &[Wide; 2]) {
+        self.ready(px.len() / 4);
+        let (l, r) = (F16::load(&ends[0].0), F16::load(&ends[1].0));
+        let (first, end) = (firsts(l), firsts(r));
+        let reach = (first.least() as u32, end.most() as u32);
+        let core = (first.most() as u32, end.least() as u32);
+        let old = self.rims[row];
+        let (a, b, under) = self.late[row];
+        let load = |w: &Wide| F16::load(&w.0);
+        let nested = self.rimmed[row] && bits16(load(&old.ends[0]).le(l) & r.le(load(&old.ends[1]))) == 0xffff;
+        let line = row * self.w;
+        if nested {
+            let px = px.as_chunks_mut::<4>().0;
+            let (x0, x1) = reach;
+            if old.reach.0 < x0 {
+                self.edge(px, row, old.reach.0, x0.min(a), under);
+                if a < x0 {
+                    px[line + a as usize..line + x0 as usize].fill(under.to_le_bytes());
+                }
+            }
+            if x1 < old.reach.1 {
+                if x1 < b {
+                    px[line + x1 as usize..line + b as usize].fill(under.to_le_bytes());
+                }
+                self.edge(px, row, x1.max(b), old.reach.1, under);
+            }
+            // In pixels of both, the samples that only the old one has.
+            let mut only = |mut m: u16, from: &Wide, to: &Wide| {
+                while m != 0 {
+                    let k = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    for x in (from.0[k] as u32).max(x0)..(to.0[k] as u32).min(x1) {
+                        self.pixel(px, line + x as usize).c[k] = under;
+                    }
+                }
+            };
+            let mut at = [Wide::default(); 2];
+            first.store(&mut at[0].0);
+            end.store(&mut at[1].0);
+            only(bits16(load(&old.at[0]).lt(first)), &old.at[0], &at[0]);
+            only(bits16(end.lt(load(&old.at[1]))), &at[1], &old.at[1]);
+            self.rims[row] = Rim { ends: *ends, at, reach };
+        } else {
+            let (x, to) = (core.0 as usize, core.1 as usize);
+            self.give_way(px, row, x, to - x);
+            self.each(line + x, to - x, |_| {});
+            let rim = &mut self.rims[row];
+            (rim.ends, rim.reach) = (*ends, reach);
+            first.store(&mut rim.at[0].0);
+            end.store(&mut rim.at[1].0);
+            self.rimmed[row] = true;
+        }
+        self.late[row] = (core.0, core.1, color);
     }
 
     fn each(&mut self, from: usize, n: usize, mut f: impl FnMut(&Pixel)) {
@@ -821,6 +1036,7 @@ impl Fine {
     /// Put all pixels together.
     pub fn settle(&mut self, px: &mut [u8]) {
         for row in 0..self.late.len() {
+            self.unrim(px, row, 0, self.w);
             let (a, b, c) = std::mem::take(&mut self.late[row]);
             self.write(px, row, a as usize, b as usize, c);
         }
@@ -840,6 +1056,7 @@ impl Fine {
     /// Something else is to happen to x..x + n: write what is late there.
     #[inline]
     fn make_way(&mut self, px: &mut [u8], row: usize, x: usize, n: usize) {
+        self.unrim(px, row, x, n);
         let (a, b, c) = self.late[row];
         let (a, b, end) = (a as usize, b as usize, x + n);
         if end <= a || x >= b {
@@ -860,18 +1077,18 @@ impl Fine {
     pub fn paint(&mut self, b: &impl Ink, px: &mut [u8], row: usize, x: usize, n: usize, cov: Cov) {
         let from = row * self.w + x;
         if b.opaque() && matches!(cov, Cov::Run(_, 255)) {
+            if n >= SHORT {
+                self.give_way(px, row, x, n);
+            } else {
+                self.make_way(px, row, x, n);
+            }
             if self.any {
                 self.each(from, n, |_| {});
             }
             if n >= SHORT {
-                let (la, lb, c) = self.late[row];
-                let (la, lb) = (la as usize, lb as usize);
-                self.write(px, row, la, lb.min(x), c);
-                self.write(px, row, la.max(x + n), lb, c);
                 self.late[row] = (x as u32, (x + n) as u32, b.at(0));
                 return;
             }
-            self.make_way(px, row, x, n);
         } else {
             self.make_way(px, row, x, n);
             if self.any {
@@ -945,11 +1162,7 @@ impl Fine {
         self.make_way(px, row, x, n);
         let from = row * self.w + x;
         let px = px.as_chunks_mut::<4>().0;
-        if self.place.len() < px.len() {
-            self.place.resize(px.len(), 0);
-            self.live.resize(px.len().div_ceil(64), 0);
-        }
-        self.any = true;
+        self.ready(px.len());
         for i in 0..n {
             let k = match cov {
                 Cov::Run(_, k) => k,
@@ -969,38 +1182,25 @@ impl Fine {
                 px[at] = b.at(i).to_le_bytes();
                 continue;
             }
-            let p = if place != 0 {
-                &mut self.pixels[place as usize - 1]
-            } else {
-                let old = u32::from_le_bytes(px[at]);
-                let new = Pixel { c: [old; 16], at: at as u32, cov: 0, inside: 0 };
-                let to = match self.free.pop() {
-                    Some(to) => {
-                        self.pixels[to as usize] = new;
-                        to
-                    }
-                    None => {
-                        self.pixels.push(new);
-                        self.pixels.len() as u32 - 1
-                    }
-                };
-                self.place[at] = to + 1;
-                self.live[at / 64] |= 1 << (at % 64);
-                &mut self.pixels[to as usize]
-            };
+            let p = self.pixel(px, at);
             if c == 255 {
                 p.paint(b.at(i), k, !0);
             } else {
-                // An edge between the samples has one on its small side.
-                let m = match m {
-                    0 => 1,
-                    0xffff => !1,
-                    m => m,
-                };
+                let m = some(m);
                 p.paint(b.at(i), k, m);
                 (p.cov, p.inside) = (c, m);
             }
         }
+    }
+}
+
+/// An edge between the samples has one on its small side.
+#[inline(always)]
+fn some(m: u16) -> u16 {
+    match m {
+        0 => 1,
+        0xffff => !1,
+        m => m,
     }
 }
 
@@ -1117,6 +1317,49 @@ mod tests {
             }
             for (i, c) in got {
                 assert!(all[i].mask().data()[BAND * 90..(BAND + 32) * 90] == c[..], "clip {i}");
+            }
+        }
+    }
+
+    /// Fills within fills, of which only what sticks out is painted, look like
+    /// all of them one after the other.
+    #[test]
+    fn held_back_fills() {
+        let mut seed = 5u64;
+        let mut rnd = |a: f32, b: f32| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            a + (b - a) * (seed >> 33) as f32 / (1u64 << 31) as f32
+        };
+        let (w, n) = (200, 400);
+        for round in 0..40 {
+            let step = [0.02, 0.3, 4.0][round % 3];
+            let (mut a, mut b) = (Fine::default(), Fine::default());
+            a.begin(w, 1);
+            b.begin(w, 1);
+            let (mut pa, mut pb) = (vec![255u8; w * 4], vec![255u8; w * 4]);
+            let slope = rnd(-3.0, 3.0);
+            let (mut l, mut r) = (rnd(5.0, 60.0), rnd(120.0, 150.0));
+            for i in 0..n {
+                // Further in, and now and then somewhere else.
+                if i % 97 == 96 {
+                    (l, r) = (rnd(5.0, 60.0), rnd(120.0, 150.0));
+                }
+                (l, r) = (l + rnd(0.0, step), r - rnd(0.0, step));
+                if r - l < 60.0 {
+                    (l, r) = (rnd(5.0, 60.0), rnd(130.0, 150.0));
+                }
+                let left: [f32; 16] = std::array::from_fn(|k| l + slope * k as f32 / 16.0);
+                let right: [f32; 16] = std::array::from_fn(|k| r + slope * k as f32 / 16.0);
+                let ends = [Wide(left), Wide(right)];
+                let color = rnd(0.0, 1e7) as u32 | 0xff000000;
+                a.flood(color, &mut pa, 0, &ends);
+                b.flood(color, &mut pb, 0, &ends);
+                b.unrim(&mut pb, 0, 0, w);
+            }
+            a.settle(&mut pa);
+            b.settle(&mut pb);
+            for (x, (a, b)) in pa.iter().zip(&pb).enumerate() {
+                assert!(a.abs_diff(*b) <= 4, "round {round}, byte {x}: {a} {b}");
             }
         }
     }

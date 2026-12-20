@@ -192,6 +192,11 @@ mod imp {
             unsafe { _mm512_reduce_max_ps(self.0) }
         }
         #[inline(always)]
+        pub fn ceil(self) -> F16 {
+            // SAFETY: as above.
+            F16(unsafe { _mm512_roundscale_ps::<{ _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC }>(self.0) })
+        }
+        #[inline(always)]
         pub fn sum(self) -> f32 {
             // SAFETY: as above.
             unsafe { _mm512_reduce_add_ps(self.0) }
@@ -379,6 +384,10 @@ mod imp {
             self.0.into_iter().fold(f32::NEG_INFINITY, |a, b| if b > a { b } else { a })
         }
         #[inline(always)]
+        pub fn ceil(self) -> F16 {
+            F16(self.0.map(f32::ceil))
+        }
+        #[inline(always)]
         pub fn sum(self) -> f32 {
             self.0.iter().sum()
         }
@@ -393,7 +402,7 @@ mod imp {
     }
 }
 
-pub use imp::{all8, bits, bits16, bytes, mask16, stretch, unbytes, D8, F16, M8};
+pub use imp::{M16, all8, bits, bits16, bytes, mask16, stretch, unbytes, D8, F16, M8};
 
 impl F16 {
     #[inline(always)]

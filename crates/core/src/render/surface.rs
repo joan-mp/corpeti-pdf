@@ -689,6 +689,7 @@ impl Waiting {
         if small {
             self.items.chunks_mut(SHARE).enumerate().map(flatten).collect()
         } else {
+            self.clips.par_iter().with_min_len(16).for_each(|c| c.prepare());
             let mut shares = Vec::new();
             let mut left = &mut self.items[..];
             while !left.is_empty() {
@@ -974,6 +975,19 @@ impl Item {
         let (clip, blend) = (self.through.clip != NONE, self.through.blend);
         if clip {
             k.go(q.steps, self.through.clip as usize);
+        }
+        // All there is to see of it is the clip.
+        let all = match &self.what {
+            What::Rect => true,
+            What::Shape(shape, _) => shape.full,
+            _ => false,
+        };
+        let solid = self.solid().filter(|b| b.opaque() && all && clip && blend == BlendMode::SourceOver && self.through.mask == NONE);
+        let mut ya = ya;
+        if let Some(b) = solid {
+            while ya < yb && k.flood(b.at(0), px, r.x as usize, (r.x + r.w) as usize, ya) {
+                ya += 1;
+            }
         }
         let mut fine = std::mem::take(&mut k.fine);
         let mask = (self.through.mask != NONE).then(|| &q.masks[self.through.mask as usize]);
