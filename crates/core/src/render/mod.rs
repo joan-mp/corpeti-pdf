@@ -6,6 +6,8 @@ mod clip;
 mod interp;
 pub mod path;
 mod pen;
+mod ahead;
+pub(crate) use ahead::Ahead;
 mod annots;
 mod fill;
 mod layers;
@@ -20,7 +22,6 @@ pub(crate) use annots::text_string;
 pub(crate) use path::{Piece, UPath};
 
 use crate::document::Document;
-use crate::font::Font;
 use crate::geom::Matrix;
 use crate::image::DecodedImage;
 use crate::object::ObjRef;
@@ -33,7 +34,7 @@ use std::sync::Arc;
 /// Caches shared by all renders of one document.
 #[derive(Default)]
 pub struct ResourceCache {
-    pub(crate) fonts: Mutex<HashMap<ObjRef, Option<Arc<Font>>>>,
+    pub(crate) fonts: Arc<ahead::Fonts>,
     pub(crate) images: Arc<Mutex<ImageCache>>,
     pub(crate) impostors: Mutex<ImpostorCache>,
     /// Forms that are known to have no text, when drawn at this depth of
@@ -309,7 +310,7 @@ impl Renderer {
         {
             let check = || cancel.is_set();
             let mut it = interp::Interp::new(&self.doc, &self.cache, &mut canvas, m, &check);
-            it.images = Some(later::Decoder::new(self.doc.clone(), self.cache.images.clone(), cancel.clone()));
+            it.images = Some(later::Decoder::new(self.doc.clone(), self.cache.images.clone(), self.cache.fonts.clone(), cancel.clone()));
             it.run_page(page);
             it.draw_annotations(page);
         }

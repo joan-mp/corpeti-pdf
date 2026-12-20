@@ -296,6 +296,12 @@ pub trait OpStream {
 
     /// Called right after a `BI` operator.
     fn inline_image(&mut self) -> Option<InlineImage>;
+
+    /// What comes next, as far as it is known: once for each batch, before
+    /// anything in it.
+    fn coming(&mut self) -> Option<&OpBatch> {
+        None
+    }
 }
 
 impl OpStream for ContentLexer<'_> {
@@ -317,6 +323,10 @@ pub struct OpBatch {
     /// Paths, whose places among the operators are marked with `PATH`.
     paths: UPath,
     pieces: Vec<Piece>,
+    /// How many XObjects are drawn.
+    pub xobjects: usize,
+    /// Where the names of its fonts are in `args`, each once or a few times.
+    fonts: Vec<u32>,
 }
 
 const PATH: u8 = 0;
@@ -410,13 +420,24 @@ pub fn read_ahead<'s, 'e: 's>(sc: &'s std::thread::Scope<'s, 'e>, mut src: Box<d
 }
 
 impl OpBatch {
+    /// The names of the fonts it uses.
+    pub fn fonts(&self) -> impl Iterator<Item = &[u8]> {
+        self.fonts.iter().filter_map(|&i| self.args[i as usize].as_name())
+    }
+
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+
     /// Read operations into it, in place of what it had. True if those are
     /// the last.
-    fn fill(&mut self, lex: &mut ContentLexer<'_>) -> bool {
+    pub fn fill(&mut self, lex: &mut ContentLexer<'_>) -> bool {
         self.ops.clear();
         self.args.clear();
         self.paths.clear();
         self.pieces.clear();
+        self.xobjects = 0;
+        self.fonts.clear();
         let mut op = [0u8; 16];
         // Path being put together. It has to start with a point: what goes
         // on from before is left to whoever knows what that was.
@@ -439,8 +460,16 @@ impl OpBatch {
                 self.close(open.take());
             }
             self.ops.push((n as u8, op, (self.args.len() - start) as u32));
-            if name == b"BI" {
-                self.images.push_back(lex.inline_image());
+            match name {
+                b"BI" => self.images.push_back(lex.inline_image()),
+                b"Do" => self.xobjects += 1,
+                b"Tf" if start < self.args.len() => {
+                    let known = |&i: &u32| self.args[i as usize].as_name() == self.args[start].as_name();
+                    if !self.fonts.iter().rev().take(4).any(known) {
+                        self.fonts.push(start as u32);
+                    }
+                }
+                _ => {}
             }
         }
         self.close(open);
@@ -481,31 +510,44 @@ enum Batches<'a> {
     /// Read on other threads, see [`read_ahead`].
     Sent(Pieces, std::collections::VecDeque<OpBatch>),
     Lexed(Option<ContentLexer<'a>>),
+    Ahead(std::sync::Arc<crate::render::Ahead>),
 }
 
 /// Operations read a batch at a time, so that what comes next can be seen.
 pub struct PipedOps<'a> {
     from: Batches<'a>,
     cur: Option<OpBatch>,
+    /// How far it is through that batch, and where that ends.
     i: usize,
+    end: usize,
     a: usize,
     piece: usize,
 }
 
 impl<'a> PipedOps<'a> {
     pub fn new(pieces: Pieces) -> Self {
-        PipedOps { from: Batches::Sent(pieces, Default::default()), cur: None, i: 0, a: 0, piece: 0 }
+        PipedOps { from: Batches::Sent(pieces, Default::default()), cur: None, i: 0, end: 0, a: 0, piece: 0 }
+    }
+
+    /// Being read on another thread.
+    pub(crate) fn ahead(a: std::sync::Arc<crate::render::Ahead>) -> Self {
+        PipedOps { from: Batches::Ahead(a), cur: None, i: 0, end: 0, a: 0, piece: 0 }
     }
 
     /// Lex on this thread.
     pub fn lexing(lex: ContentLexer<'a>) -> Self {
-        PipedOps { from: Batches::Lexed(Some(lex)), cur: None, i: 0, a: 0, piece: 0 }
+        PipedOps { from: Batches::Lexed(Some(lex)), cur: None, i: 0, end: 0, a: 0, piece: 0 }
     }
 
     /// Get another batch if this one is over.
-    #[inline]
+    #[inline(always)]
     fn load(&mut self) -> Option<()> {
-        while self.cur.as_ref().is_none_or(|b| self.i >= b.ops.len()) {
+        if self.i < self.end { Some(()) } else { self.load_next() }
+    }
+
+    #[cold]
+    fn load_next(&mut self) -> Option<()> {
+        while self.i >= self.end {
             self.cur = Some(match &mut self.from {
                 Batches::Sent(rx, ready) => {
                     let mut next = || rx.recv().ok()?.recv().ok();
@@ -527,6 +569,7 @@ impl<'a> PipedOps<'a> {
                     }
                     ready.pop_front()?
                 }
+                Batches::Ahead(a) => a.next()?,
                 Batches::Lexed(lex) => {
                     let mut b = self.cur.take().or_else(|| SPARE.with_borrow_mut(|s| s.pop())).unwrap_or_default();
                     if b.fill(lex.as_mut()?) {
@@ -535,6 +578,7 @@ impl<'a> PipedOps<'a> {
                     b
                 }
             });
+            self.end = self.cur.as_ref().map_or(0, |b| b.ops.len());
             self.i = 0;
             self.a = 0;
             self.piece = 0;
@@ -575,6 +619,15 @@ impl OpStream for PipedOps<'_> {
 
     fn inline_image(&mut self) -> Option<InlineImage> {
         self.cur.as_mut()?.images.pop_front().flatten()
+    }
+
+    #[inline(always)]
+    fn coming(&mut self) -> Option<&OpBatch> {
+        if self.i != 0 && self.i < self.end {
+            return None;
+        }
+        self.load()?;
+        self.cur.as_ref()
     }
 }
 

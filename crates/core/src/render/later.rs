@@ -17,6 +17,7 @@ pub struct Decoder {
     pub doc: Arc<Document>,
     pub cancel: Cancel,
     pub images: Arc<Mutex<ImageCache>>,
+    pub fonts: Arc<super::ahead::Fonts>,
     /// Those being decoded, or waiting to be drawn.
     now: Mutex<HashMap<ImageKey, Weak<Later>>>,
 }
@@ -151,8 +152,8 @@ pub fn after(these: &[Arc<dyn Due>], f: impl FnOnce() + Send + 'static) {
 }
 
 impl Decoder {
-    pub fn new(doc: Arc<Document>, images: Arc<Mutex<ImageCache>>, cancel: Cancel) -> Arc<Decoder> {
-        Arc::new(Decoder { doc, cancel, images, now: Default::default() })
+    pub fn new(doc: Arc<Document>, images: Arc<Mutex<ImageCache>>, fonts: Arc<super::ahead::Fonts>, cancel: Cancel) -> Arc<Decoder> {
+        Arc::new(Decoder { doc, cancel, images, fonts, now: Default::default() })
     }
 
     /// The image of a stream, for at most `max` pixels.

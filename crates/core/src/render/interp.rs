@@ -1,5 +1,6 @@
 //! Content stream interpreter: graphics state machine driving the canvas.
 
+use super::ahead::Ahead;
 use super::canvas::{Canvas, IRect, LayerKind, SoftMask};
 use super::pen::Pen;
 use super::path::{Seg, UPath};
@@ -191,6 +192,9 @@ pub struct Interp<'a> {
     drawn: std::collections::HashSet<ObjRef>,
     /// Decodes images; None where none are drawn.
     pub(super) images: Option<Arc<super::later::Decoder>>,
+    /// Forms being read for when they are drawn, and how much that is.
+    ahead: HashMap<ObjRef, Arc<Ahead>>,
+    so_far: Arc<super::ahead::SoFar>,
 }
 
 fn blend_mode(o: &Object) -> BlendMode {
@@ -265,6 +269,8 @@ impl<'a> Interp<'a> {
             used: Default::default(),
             drawn: Default::default(),
             images: None,
+            ahead: Default::default(),
+            so_far: Default::default(),
         }
     }
 
@@ -293,7 +299,60 @@ impl<'a> Interp<'a> {
         s.dict.get("Length").and_then(|o| self.doc.resolve(o).as_f64()).unwrap_or(0.0) as usize
     }
 
-    fn run_form_stream(&mut self, s: &Stream) {
+    /// Have the forms drawn by some operators read. Returns those this began
+    /// with.
+    fn read_ahead(&mut self, b: &crate::content::OpBatch) -> Vec<ObjRef> {
+        let Some(with) = self.images.clone().filter(|_| self.hidden == 0 && self.depth < MAX_DEPTH) else { return Vec::new() };
+        super::ahead::Fonts::start(&with, b, |n| {
+            if self.named.fonts.contains_key(n) { None } else { self.lookup("Font", n)?.as_ref() }
+        });
+        // One alone is needed about now.
+        let most = if b.xobjects < 2 { 0 } else { self.so_far.worth(b.xobjects) };
+        if most < 2 {
+            return Vec::new();
+        }
+        let mut ids: Vec<ObjRef> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        // Sections that are open, and how many of them hide what is in them.
+        let (mut open, mut hidden) = (Vec::new(), 0);
+        for op in b.iter() {
+            if ids.len() == most {
+                break;
+            }
+            match op.op {
+                b"Do" if hidden == 0 => {
+                    let x = op.args.first().and_then(|o| o.as_name()).and_then(|n| self.lookup("XObject", n));
+                    if let Some(r) = x.and_then(|x| x.as_ref()).filter(|r| !self.forms.contains(r) && !self.ahead.contains_key(r)) {
+                        if seen.insert(r) {
+                            ids.push(r);
+                        }
+                    }
+                }
+                b"BDC" | b"BMC" => {
+                    let oc = match op.args {
+                        [tag, Object::Name(n), ..] if tag.as_name() == Some(b"OC") => self.lookup("Properties", n.as_bytes()),
+                        _ => None,
+                    };
+                    let hide = oc.is_some_and(|oc| !self.shows(&oc));
+                    open.push(hide);
+                    hidden += hide as u32;
+                }
+                b"EMC" if open.pop() == Some(true) => hidden -= 1,
+                _ => {}
+            }
+        }
+        if ids.len() < 2 {
+            return Vec::new();
+        }
+        let all = Ahead::start(&with, ids.clone(), &self.so_far);
+        self.ahead.extend(ids.iter().copied().zip(all));
+        ids
+    }
+
+    fn run_form_stream(&mut self, s: &Stream, id: Option<ObjRef>) {
+        if let Some(a) = id.and_then(|id| self.ahead.remove(&id)).filter(|a| a.take()) {
+            return self.run(&mut crate::content::PipedOps::ahead(a));
+        }
         let size = self.encoded_len(s);
         if size < 64 << 10 {
             return self.run(&mut crate::content::PipedOps::lexing(self.doc.content(s)));
@@ -396,7 +455,13 @@ impl<'a> Interp<'a> {
         let begun = (std::mem::take(&mut self.path), self.pending_clip.take(), self.text_clip.take());
         let mut prof: Option<std::collections::HashMap<Vec<u8>, (u64, f64)>> =
             if self.depth == 0 && std::env::var_os("CORPETI_OPPROF").is_some() { Some(Default::default()) } else { None };
+        let mut begun_with = Vec::new();
         loop {
+            if let Some(b) = lex.coming() {
+                // What was not drawn after all is not needed.
+                begun_with.drain(..).for_each(|id| drop(self.ahead.remove(&id)));
+                begun_with = self.read_ahead(b);
+            }
             let Some(view) = lex.next_view(&mut args, &mut opb) else { break };
             self.ops += 1;
             if self.check_cancel() {
@@ -430,6 +495,7 @@ impl<'a> Interp<'a> {
                 eprintln!("[op] {:>6} {:>10} {:>9.3} ms", String::from_utf8_lossy(k), n, t * 1e3);
             }
         }
+        begun_with.iter().for_each(|id| drop(self.ahead.remove(id)));
         // Unbalanced q: restore.
         while self.stack.len() > base_stack {
             let (g, d) = self.stack.pop().unwrap();
@@ -1002,13 +1068,7 @@ impl<'a> Interp<'a> {
     // ------------------------------------------------------------------ text
 
     fn load_font_ref(&mut self, r: ObjRef) -> Option<Arc<Font>> {
-        if let Some(f) = self.cache.fonts.lock().get(&r) {
-            return f.clone();
-        }
-        let o = self.doc.get(r);
-        let f = o.as_dict().and_then(|d| Font::load(self.doc, d)).map(Arc::new);
-        self.cache.fonts.lock().insert(r, f.clone());
-        f
+        self.cache.fonts.get(self.doc, r)
     }
 
     fn load_font(&mut self, name: &[u8]) -> Option<Arc<Font>> {
@@ -1361,7 +1421,7 @@ impl<'a> Interp<'a> {
         }
         self.depth += 1;
         let marked = std::mem::take(&mut self.marked);
-        self.run_form_stream(s);
+        self.run_form_stream(s, id);
         // Sections cannot outlive the form.
         self.marked = marked;
         self.hidden = 0;
@@ -1991,7 +2051,7 @@ impl<'a> Interp<'a> {
             self.forms.push(r);
         }
         self.depth += 1;
-        self.run_form_stream(s);
+        self.run_form_stream(s, id);
         self.depth -= 1;
         if id.is_some() {
             self.forms.pop();
