@@ -55,9 +55,15 @@ struct Frame {
 pub struct Planner {
     pub atoms: Vec<Atom>,
     frames: Vec<Frame>,
-    /// The first atom of the path, or text, that is open.
+    /// The first atom of the path that is open.
     path: Option<usize>,
-    text: Option<usize>,
+    /// There was a `BT`, and no `ET` yet.
+    text: bool,
+    /// The first atom that showed text since the place for it was set. What
+    /// comes next may be put behind that text.
+    shown: Option<usize>,
+    /// Text since then went on to other lines.
+    lines: bool,
     /// A path that is open was begun here, but has to be gone through.
     known: bool,
     /// Marked sections begun here and not ended.
@@ -70,7 +76,7 @@ impl Planner {
     pub fn clear(&mut self) {
         self.atoms.clear();
         self.frames.clear();
-        (self.path, self.text, self.known, self.marks, self.off) = (None, None, false, 0, false);
+        *self = Planner { atoms: std::mem::take(&mut self.atoms), frames: std::mem::take(&mut self.frames), ..Default::default() };
     }
 
     /// All atoms from `i` on have to be gone through.
@@ -85,7 +91,11 @@ impl Planner {
     pub fn add(&mut self, op: &[u8], path: bool, first: Option<f64>, weight: u32, end: Place) {
         let at = self.atoms.len();
         let mut kind = Kind::Direct;
-        let text = self.text;
+        // The place for text is none of what `Q` brings back. In a text that
+        // began before the group it matters afterwards.
+        if !self.text && matches!(op, b"Tj" | b"TJ" | b"'" | b"\"" | b"Td" | b"TD" | b"Tm" | b"T*") {
+            self.frames.iter_mut().for_each(|f| f.closed = false);
+        }
         if path {
             // Two in a row are one, which was cut.
             if self.path.is_none() {
@@ -121,49 +131,57 @@ impl Planner {
                     self.marks = self.marks.saturating_sub(1);
                 }
                 b"Do" | b"sh" | b"BI" if self.path.is_none() => kind = Kind::Skip,
-                b"Tj" | b"TJ" | b"'" if self.text.is_some() && self.path.is_none() => kind = Kind::Skip,
-                b"BT" if self.text.is_none() && self.path.is_none() => {
+                // Of a text begun before all this, or in it.
+                b"Tj" | b"TJ" | b"'" if (self.text || self.frames.is_empty()) && self.path.is_none() => {
+                    kind = Kind::Skip;
+                    self.shown.get_or_insert(at);
+                    self.lines |= op == b"'";
+                }
+                b"BT" if !self.text && self.path.is_none() => {
                     kind = Kind::State;
-                    self.text = Some(at);
+                    self.text = true;
                 }
                 b"ET" => {
-                    if self.text.take().is_some() && self.path.is_none() {
-                        kind = Kind::State;
-                    } else {
+                    if !std::mem::take(&mut self.text) {
                         self.frames.iter_mut().for_each(|f| f.closed = false);
+                    }
+                    if self.path.is_none() {
+                        kind = Kind::State;
                     }
                 }
                 _ => {}
             }
         }
-        // Whatever is done in the middle of a path or text has to be done by
-        // who does the rest of it.
+        // Whatever is done in the middle of a path, or goes on behind text, has
+        // to be done by who does the rest of it.
         if kind == Kind::Direct {
             if let Some(i) = self.path.take() {
                 self.known = true;
                 self.direct(i);
             }
-            if let Some(i) = self.text {
+            if let Some(i) = self.shown.take() {
                 self.direct(i);
             }
+            self.lines = false;
         }
-        let in_text = text.is_some_and(|i| i < at && self.atoms[i].kind == Kind::Direct);
-        if in_text {
-            kind = Kind::Direct;
+        // These set the place for text anew, the latter from where the line
+        // began.
+        if !path && (matches!(op, b"Tm" | b"BT" | b"ET") || !self.lines && matches!(op, b"Td" | b"TD" | b"T*")) {
+            (self.shown, self.lines) = (None, false);
         }
-        let open = kind != Kind::Direct && (self.path.is_some() || self.text.is_some());
+        let open = kind != Kind::Direct && (self.path.is_some() || self.shown.is_some());
         self.atoms.push(Atom { kind, end, weight, open });
         match op {
             _ if path => {}
             b"q" => {
-                if self.text.is_some() {
+                if self.text {
                     self.frames.iter_mut().for_each(|f| f.closed = false);
                 }
-                self.frames.push(Frame { atom: at, op: end.op - 1, marks: self.marks, closed: self.text.is_none() });
+                self.frames.push(Frame { atom: at, op: end.op - 1, marks: self.marks, closed: !self.text });
             }
             b"Q" => {
                 let Some(f) = self.frames.pop() else { return };
-                if f.closed && self.text.is_none() && f.marks == self.marks && end.op - f.op <= GROUP {
+                if f.closed && !self.text && f.marks == self.marks && end.op - f.op <= GROUP {
                     let weight = self.atoms[f.atom..].iter().map(|a| a.weight).sum();
                     self.atoms.truncate(f.atom);
                     self.atoms.push(Atom { kind: Kind::Skip, end, weight, open: false });
@@ -179,7 +197,7 @@ impl Planner {
 
     /// No more operators.
     pub fn end(&mut self) {
-        if let Some(i) = self.path.into_iter().chain(self.text).min() {
+        if let Some(i) = self.path.into_iter().chain(self.shown).min() {
             self.direct(i);
         }
         if self.off {
@@ -214,21 +232,28 @@ mod tests {
         assert_eq!(plan("q q path W n q Do Q Q BT Tf Tj ET Q"), "S14");
         // Clips stay, so whoever keeps the state needs them.
         assert_eq!(plan("path W n path f"), "D D D S+ S");
-        // Text, with what it leaves.
-        assert_eq!(plan("BT Tf Td Tj ET"), "t+ t+ t+ S+ t");
-        assert_eq!(plan("BT Tj foo Tj ET w"), "D D D D D t");
-        assert_eq!(plan("Tj ET BT Tj ET"), "D D t+ S+ t");
+        // Text, up to where the next has a place of its own.
+        assert_eq!(plan("BT Tf Td Tj ET"), "t t t S+ t");
+        assert_eq!(plan("BT Tj foo Tj ET w"), "t D D S+ t t");
+        assert_eq!(plan("Tj ET BT Tj ET"), "S+ t t S+ t");
+        assert_eq!(plan("Td Tj Tf Tj Td Tj"), "t S+ t+ S+ t D");
+        // Lines that begin by themselves.
+        assert_eq!(plan("BT Tj ' Td Tj Tm Tj T* Tj"), "t S+ S+ t+ S+ t S+ t D");
+        // Within a group that is in a text, or may be.
+        assert_eq!(plan("BT Tj q Tj Q Tj ET"), "t D D D D S+ t");
+        assert_eq!(plan("q Tj Q path f"), "D D D S+ S");
+        assert_eq!(plan("q Td Q path f"), "D t D S+ S");
         // Not all of it is here.
         assert_eq!(plan("Q path f q path S"), "D S+ S D S+ S");
         assert_eq!(plan("l f q path f Q"), "D D S4");
         assert_eq!(plan("path f path"), "S+ S D");
-        assert_eq!(plan("path f BT Tj"), "S+ S D D");
+        assert_eq!(plan("path f BT Tj"), "S+ S t D");
         // Sections that only end, or begin, within a group.
         assert_eq!(plan("BDC q EMC path f Q"), "t D t S+ S D");
         assert_eq!(plan("q BDC path f Q EMC"), "D t S+ S D t");
         assert_eq!(plan("q BDC path f EMC Q"), "S6");
         // What reaches out of an inner group reaches out of the outer one.
-        assert_eq!(plan("q q ET Q Q"), "D D D D D");
+        assert_eq!(plan("q q ET Q Q"), "D D t D D");
         // Text that clips.
         assert_eq!(plan("Tr BT Tj ET path f"), "");
     }
