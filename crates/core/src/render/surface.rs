@@ -492,7 +492,12 @@ impl Surface {
         let from = paths.begin();
         paths.append_all(path);
         let piece = paths.piece(from);
-        let cost = 100 + path.len() * 20 + r.h as usize * (20 + r.w as usize / if matches!(ink, Paint::Solid(_)) { 32 } else { 4 });
+        let pixels = match &ink {
+            Paint::Solid(_) => 32,
+            Paint::Pixels(_) => 4,
+            Paint::Image(_) | Paint::Later(..) => 2,
+        };
+        let cost = 100 + path.len() * 20 + r.h as usize * (20 + r.w as usize / pixels);
         self.push(Item { what: What::Path(piece, *m, even_odd), r, origin: (r.x, r.y), ink, through: Within::ALL }, through, cost);
     }
 
@@ -518,7 +523,10 @@ impl Surface {
         self.push(Item { what: What::Rect, r, origin: (r.x, r.y), ink: Paint::Pixels(p), through: Within::ALL }, through, cost);
     }
 
-    fn push(&mut self, mut item: Item, through: Through, cost: usize) {
+    fn push(&mut self, mut item: Item, through: Through, mut cost: usize) {
+        if through.blend != BlendMode::SourceOver {
+            cost += item.r.w as usize * item.r.h as usize;
+        }
         self.part = self.part.unite(&item.r);
         item.through.blend = through.blend;
         let w = Self::now(&mut self.parts, &mut self.waiting, self.parted);

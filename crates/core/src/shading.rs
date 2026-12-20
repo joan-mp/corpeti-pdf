@@ -34,6 +34,52 @@ pub struct IRect {
     pub h: i32,
 }
 
+#[inline(always)]
+fn pick(c: bool, a: f64, b: f64) -> f64 {
+    if c {
+        a
+    } else {
+        b
+    }
+}
+
+/// Colors that change along one number, as `f` gives it for a point of the
+/// shading, and whether there is any color there. Eight pixels at a time and
+/// without branches: the compiler makes vectors of it.
+fn along(rect: IRect, inv: &Matrix, bbox: Option<Rect>, lut: &[[u8; 4]], out: &mut [u8], cancel: &(dyn Fn() -> bool + Sync), f: impl Fn(f64, f64) -> (f64, bool) + Sync) {
+    const N: usize = 8;
+    let lut: &[[u8; 4]; 1024] = lut.try_into().unwrap();
+    let b = bbox.unwrap_or(Rect { x0: f64::NEG_INFINITY, y0: f64::NEG_INFINITY, x1: f64::INFINITY, y1: f64::INFINITY });
+    let w = rect.w as usize;
+    // Short rows are not worth a task each.
+    let rows = (4096 / w.max(1)).max(1);
+    out.par_chunks_mut(w * 4 * rows).enumerate().for_each(|(task, part)| {
+        if cancel() {
+            return;
+        }
+        for (row, line) in part.as_chunks_mut::<4>().0.chunks_mut(w).enumerate() {
+            let py = rect.y as f64 + (task * rows + row) as f64 + 0.5;
+            for (i, px) in line.chunks_mut(N).enumerate() {
+                let (mut at, mut any) = ([0i32; N], [false; N]);
+                for k in 0..N {
+                    let (x, y) = inv.apply((rect.x + (i * N + k) as i32) as f64 + 0.5, py);
+                    let (s, ok) = f(x, y);
+                    let s = pick(s > 0.0, s, 0.0);
+                    let s = pick(s < 1.0, s, 1.0);
+                    // SAFETY: between 0.5 and 1023.5.
+                    at[k] = unsafe { (s * 1023.0 + 0.5).to_int_unchecked() };
+                    any[k] = ok & (x >= b.x0) & (x <= b.x1) & (y >= b.y0) & (y <= b.y1);
+                }
+                for (k, px) in px.iter_mut().enumerate() {
+                    if any[k] {
+                        *px = lut[at[k] as usize & 1023];
+                    }
+                }
+            }
+        }
+    });
+}
+
 impl Shading {
     pub fn parse(doc: &Document, obj: &Object, resources: Option<&Dict>) -> Option<Shading> {
         let obj = doc.resolve(obj);
@@ -186,29 +232,10 @@ impl Shading {
                 let (dx, dy) = (x1 - x0, y1 - y0);
                 let den = dx * dx + dy * dy;
                 let lut = self.lut(domain[0], domain[1], 1024);
-                out.par_chunks_mut(w * 4).enumerate().for_each(|(row, line)| {
-                    let py = rect.y as f64 + row as f64 + 0.5;
-                    for col in 0..w {
-                        let px = rect.x as f64 + col as f64 + 0.5;
-                        let (sx, sy) = inv.apply(px, py);
-                        if !inside_bbox(sx, sy) {
-                            continue;
-                        }
-                        let mut s = if den == 0.0 { 0.0 } else { ((sx - x0) * dx + (sy - y0) * dy) / den };
-                        if s < 0.0 {
-                            if !extend[0] {
-                                continue;
-                            }
-                            s = 0.0;
-                        } else if s > 1.0 {
-                            if !extend[1] {
-                                continue;
-                            }
-                            s = 1.0;
-                        }
-                        let c = lut[(s * 1023.0 + 0.5) as usize];
-                        line[col * 4..col * 4 + 4].copy_from_slice(&c);
-                    }
+                let [before, after] = *extend;
+                along(rect, &inv, bbox, &lut, out, cancel, |x, y| {
+                    let s = if den == 0.0 { 0.0 } else { ((x - x0) * dx + (y - y0) * dy) / den };
+                    (s, !(s < 0.0) & !(s > 1.0) | (s < 0.0) & before | (s > 1.0) & after)
                 });
                 true
             }
@@ -217,53 +244,29 @@ impl Shading {
                 let lut = self.lut(domain[0], domain[1], 1024);
                 let (cdx, cdy, dr) = (x1 - x0, y1 - y0, r1 - r0);
                 let a = cdx * cdx + cdy * cdy - dr * dr;
-                out.par_chunks_mut(w * 4).enumerate().for_each(|(row, line)| {
-                    let py = rect.y as f64 + row as f64 + 0.5;
-                    for col in 0..w {
-                        let px = rect.x as f64 + col as f64 + 0.5;
-                        let (sx, sy) = inv.apply(px, py);
-                        if !inside_bbox(sx, sy) {
-                            continue;
-                        }
-                        // Solve |p - c(s)| = r(s) for the largest s with r(s) >= 0.
-                        let (pdx, pdy) = (sx - x0, sy - y0);
-                        let b = pdx * cdx + pdy * cdy + r0 * dr;
-                        let c = pdx * pdx + pdy * pdy - r0 * r0;
-                        let mut cands = [f64::NAN; 2];
-                        if a.abs() < 1e-12 {
-                            if b.abs() > 1e-12 {
-                                cands[0] = c / (2.0 * b);
-                            }
-                        } else {
-                            let disc = b * b - a * c;
-                            if disc >= 0.0 {
-                                let sq = disc.sqrt();
-                                cands[0] = (b + sq) / a;
-                                cands[1] = (b - sq) / a;
-                            }
-                        }
-                        let mut chosen: Option<f64> = None;
-                        for &s in cands.iter() {
-                            if s.is_nan() || r0 + s * dr < 0.0 {
-                                continue;
-                            }
-                            let ok = if s < 0.0 {
-                                extend[0]
-                            } else if s > 1.0 {
-                                extend[1]
-                            } else {
-                                true
-                            };
-                            if ok {
-                                chosen = Some(chosen.map_or(s, |c: f64| c.max(s)));
-                            }
-                        }
-                        let Some(s) = chosen else { continue };
-                        let s = s.clamp(0.0, 1.0);
-                        let c = lut[(s * 1023.0 + 0.5) as usize];
-                        line[col * 4..col * 4 + 4].copy_from_slice(&c);
-                    }
-                });
+                let [before, after] = *extend;
+                // Solve |p - c(s)| = r(s) for the largest s with r(s) >= 0.
+                let terms = move |x: f64, y: f64| {
+                    let (pdx, pdy) = (x - x0, y - y0);
+                    (pdx * cdx + pdy * cdy + r0 * dr, pdx * pdx + pdy * pdy - r0 * r0)
+                };
+                let good = move |s: f64| (r0 + s * dr >= 0.0) & ((s >= 0.0) | before) & ((s <= 1.0) | after);
+                if a.abs() < 1e-12 {
+                    along(rect, &inv, bbox, &lut, out, cancel, |x, y| {
+                        let (b, c) = terms(x, y);
+                        let s = c / (2.0 * b);
+                        (s, (b.abs() > 1e-12) & good(s))
+                    });
+                } else {
+                    along(rect, &inv, bbox, &lut, out, cancel, |x, y| {
+                        let (b, c) = terms(x, y);
+                        // Not a number if there is no solution; then neither is good.
+                        let sq = (b * b - a * c).sqrt();
+                        let (p, q) = ((b + sq) / a, (b - sq) / a);
+                        let (gp, gq) = (good(p), good(q));
+                        (pick(gp & (!gq | (p >= q)), p, q), gp | gq)
+                    });
+                }
                 true
             }
             Kind::Mesh { .. } => crate::mesh::render(self, doc, m, rect, out, cancel),
