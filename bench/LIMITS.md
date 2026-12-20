@@ -3,8 +3,9 @@
 The claim to prove: speed is limited by the processor, not by our code. A
 case counts as proven when its time is within about 1.5x of a floor worked out
 from measured hardware speeds. **As of 2026-12-20 that is
-shown for one case, enigma.** Using all of the processor, the second question
-below, is shown for more of them.
+shown for no case.** Enigma was held to be one until its floor turned out to
+be that of a wasteful method. Eight cases keep all cores busy, the second
+question below, which says nothing about how much of that work is needed.
 
 ## Measured on this machine (Zen 5, 4 cores at 5.09 and 6 at 3.32 GHz)
 
@@ -25,14 +26,17 @@ and is all of the processor doing it?
 
 | Case | Time | Floor | Ratio | State |
 |---|---|---|---|---|
-| enigma | 1.25 s | 0.93 s | 1.35 | shown for this method, see below |
+| enigma | 1.22 s | 0.47 s | 2.6 | not reached, see below |
 | all others | | not worked out | | open |
 
 **enigma**: 10^5 rounds for 10^6 pixels. A round is 5 operations, 3 of which
-need the multiplier, and a core does one such 512-bit operation per cycle: 3
-cycles for 8 pixels. 10^5 x 10^6 / 8 x 3 = 3.75 x 10^10 cycles, at 40.3 GHz
-over all cores: 0.93 s. In single precision, with the remainder taken less
-often, the floor itself might be about half.
+need the multiplier, and a core does one such 512-bit operation per cycle. We
+calculate in 64 bits: 3 cycles for 8 pixels, 3.75 x 10^10 cycles, at 40.3 GHz
+over all cores 0.93 s. But all numbers in it are whole and below 2^24, so 32
+bits do, for 16 pixels at once: 0.47 s. Such a loop written by hand, with two
+corrections of the remainder that could be had for less, takes 0.98 s, and the
+GPU 0.59 s. `psc` knows the ranges of values, so it could choose 32 bits by
+itself.
 
 No such floor holds for every possible method: somebody may find one that
 needs less work. A row can only say that a given method runs as fast as the
@@ -98,7 +102,6 @@ starting the program.
 
 ## Tried, without gain
 
-- The GPU, see below.
 - Choosing sizes of parts so that all take as long (`even_out`), a shared list
   of parts, 8 chunks in flight for readers of compressed streams, tables of 12
   to 14 bits for JPEG symbols.
@@ -121,11 +124,11 @@ A trial of 2026-12-20, with the same results bit for bit on both:
 | Job | GPU | All cores |
 |---|---|---|
 | Starting it, before anything else | 37-49 ms | 0 |
-| 10^5 rounds of whole numbers for 10^6 pixels (enigma) | 590 ms | 1220 ms |
+| 10^5 rounds of whole numbers below 2^24 for 10^6 pixels (as enigma) | 590 ms | 980 ms, 1220 as we do it |
 | Shrinking 64 million pixels to 1 million | 5 ms, and 41 to copy them | 4 ms |
 | 48 transparent layers of 2560 x 1600 | 37 ms, and 2-3 to copy each | 10 ms |
 
-It has the better arithmetic, but the same memory as the processor, and
+It has 1.7 times the arithmetic, but the same memory as the processor, and
 pixels are mostly memory. Most pages are done before it would have started. It
 pays for long calculations per pixel, half a second and up, which no real
 document here has. Phones and separate graphics cards may tell otherwise, as
