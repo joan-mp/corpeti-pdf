@@ -142,11 +142,18 @@ fn main() {
             for r in &raws { out2 += corpeti_core::filters::inflate_all(r, 0).len(); }
             let b = t.elapsed().as_secs_f64();
             println!("{} streams, {} MB in, reader {} MB {:.1} MB/s, oneshot {} MB {:.1} MB/s", raws.len(), total_in>>20, out1>>20, out1 as f64/a/1e6, out2>>20, out2 as f64/b/1e6);
-            let t = Instant::now();
-            let mut out3 = 0;
-            for r in &raws { out3 += corpeti_core::inflate::inflate_seq(r).len(); }
-            let c = t.elapsed().as_secs_f64();
-            println!("own sequential {} MB {:.1} MB/s", out3>>20, out3 as f64/c/1e6);
+            // The decoders themselves: the larger streams, with room for all.
+            let large: Vec<(&Vec<u8>, usize)> = raws.iter().filter(|r| r.len() >= 64 << 10).map(|r| (r, corpeti_core::filters::inflate_all(r, 0).len() + 1024)).collect();
+            let mut best = [f64::MAX; 2];
+            let mut sum = 0;
+            for _ in 0..5 {
+                for (k, f) in [corpeti_core::filters::inflate_all, corpeti_core::inflate::inflate_small].into_iter().enumerate() {
+                    let t = Instant::now();
+                    sum = large.iter().map(|(r, n)| f(r, *n).len()).sum();
+                    best[k] = best[k].min(t.elapsed().as_secs_f64());
+                }
+            }
+            println!("{} from 64 KB on, {} MB: zlib-rs {:.0} MB/s, own {:.0} MB/s", large.len(), sum >> 20, sum as f64 / best[0] / 1e6, sum as f64 / best[1] / 1e6);
             let t = Instant::now();
             let mut out4 = 0;
             let mut buf = vec![0u8; 1 << 20];
