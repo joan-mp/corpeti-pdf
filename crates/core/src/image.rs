@@ -185,11 +185,11 @@ pub fn decode_image_cancellable(
             };
             // Windows are cut where their mask is, from samples as they are.
             let small = max.filter(|_| part.is_none());
-            let strips = Some(&data).filter(|_| codec.filter == Filter::Dct).and_then(|d| crate::jpeg::Strips::new(d, crate::jpeg::way(d, small)?));
+            let strips = Some(&data).filter(|_| codec.filter == Filter::Dct).and_then(|d| crate::jpeg::Jpeg::new(d, small));
             // Given up on in the middle, if one turns out to be broken.
             let broken = AtomicBool::new(false);
             let (cw, ch, comps, mut samples) = match &strips {
-                Some(s) => (s.w, s.h, s.comps, Samples::Strips(s, &broken)),
+                Some(s) => (s.w, s.h, s.comps, Samples::Rows(s, &broken)),
                 None => {
                     let (w, h, n, all) = decode_codec(doc, &codec, &data, &p, if codec.filter == Filter::Dct { small } else { max })?;
                     (w, h, n, Samples::All(all))
@@ -220,7 +220,7 @@ pub fn decode_image_cancellable(
                 cut = win.fractions(cw, ch);
                 let max = max.map(|m| win.scaled(cw, ch, m));
                 let rows = match &samples {
-                    Samples::Strips(s, _) => s.many(win.y..win.y + win.h, cancel),
+                    Samples::Rows(s, _) => s.many(win.y..win.y + win.h, cancel),
                     Samples::All(_) => None,
                 };
                 if cancel() {
@@ -842,7 +842,7 @@ fn premultiply(px: &mut [u8], opaque: bool) {
 /// whether one of those could not be read.
 enum Samples<'a> {
     All(Vec<u8>),
-    Strips(&'a crate::jpeg::Strips<'a>, &'a AtomicBool),
+    Rows(&'a crate::jpeg::Jpeg<'a>, &'a AtomicBool),
 }
 
 /// The same for samples that are all there, or can be had in parts: on
@@ -860,48 +860,62 @@ fn convert_samples(p: &Params, from: &Samples, tw: usize, th: usize, ncomp: usiz
     // Output rows for one core at a time.
     let rows = match from {
         Samples::All(_) => 300_000 * th / (w * h),
-        Samples::Strips(s, _) => (s.grain() * th).div_ceil(h),
+        Samples::Rows(j, _) => (j.grain() * th).div_ceil(h),
     };
     let rows = rows.clamp(1, th);
     let first_of = |oy: usize| (oy * h).div_ceil(th);
-    let band = |(b, out): (usize, &mut [u8])| {
-        let mut short = Vec::new();
-        let (oy, n) = (b * rows, out.len() / (tw * 4));
-        let strip;
-        let (data, from) = match from {
-            Samples::All(d) => (&d[..], 0),
-            Samples::Strips(s, broken) => {
+    let same = tw == w && th == h;
+    let band = |b: usize, out: &mut [u8]| {
+        let (first, n) = (b * rows, out.len() / (tw * 4));
+        let mut sum = (!same).then(|| (Shrink::new(&conv, &spans), vec![0u32; tw * 5]));
+        let mut oy = first;
+        let mut put = |y: usize, row: &[u8]| {
+            let line = &mut out[(oy - first) * tw * 4..][..tw * 4];
+            if let Some((sum, acc)) = &mut sum {
+                sum.add(row, acc);
+                if y + 1 < first_of(oy + 1) {
+                    return;
+                }
+                sum.settle(acc);
+                flush_row(acc, line);
+                acc.fill(0);
+            } else {
+                conv.convert(row, line);
+            }
+            oy += 1;
+        };
+        let want = first_of(first)..first_of(first + n);
+        match from {
+            Samples::All(d) => {
+                let mut short = Vec::new();
+                for y in want {
+                    let Some(row) = row_of(d, y, rb, &mut short) else { break };
+                    put(y, row);
+                }
+            }
+            Samples::Rows(j, broken) => {
                 if broken.load(Relaxed) || cancel() {
                     return;
                 }
-                let Some(px) = s.rows(first_of(oy)..first_of(oy + n)) else { return broken.store(true, Relaxed) };
-                strip = px;
-                (&strip.1[..], strip.0)
+                if j.each(want, &mut put).is_none() {
+                    return broken.store(true, Relaxed);
+                }
             }
-        };
-        if tw == w && th == h {
-            for (i, out) in out.chunks_exact_mut(w * 4).enumerate() {
-                let Some(r) = row_of(data, oy + i - from, rb, &mut short) else { break };
-                conv.convert(r, out);
-            }
-            return premultiply(out, conv.opaque);
         }
-        let mut sum = Shrink::new(&conv, &spans);
-        let mut acc = vec![0u32; tw * 5];
-        for (i, out) in out.chunks_exact_mut(tw * 4).enumerate() {
-            acc.fill(0);
-            for y in first_of(oy + i)..first_of(oy + i + 1) {
-                let Some(r) = row_of(data, y - from, rb, &mut short) else { break };
-                sum.add(r, &mut acc);
+        match &mut sum {
+            // What there is of a row, if the data ended in it.
+            Some((sum, acc)) if oy < first + n => {
+                sum.settle(acc);
+                flush_row(acc, &mut out[(oy - first) * tw * 4..][..tw * 4]);
             }
-            sum.settle(&mut acc);
-            flush_row(&acc, out);
+            Some(_) => {}
+            None => premultiply(out, conv.opaque),
         }
     };
-    if rows == th {
-        band((0, &mut out[..]));
-    } else {
-        out.par_chunks_mut(rows * tw * 4).enumerate().for_each(band);
+    match from {
+        _ if rows == th => band(0, &mut out),
+        Samples::All(_) => out.par_chunks_mut(rows * tw * 4).enumerate().for_each(|(b, out)| band(b, out)),
+        Samples::Rows(..) => _ = crate::jpeg::in_order(out.chunks_mut(rows * tw * 4), |b, out| Some(band(b, out))),
     }
     Some(DecodedImage { width: tw as u32, height: th as u32, rgba: out, stencil: p.stencil, interpolate: false, part: WHOLE })
 }
@@ -1154,7 +1168,8 @@ mod tests {
             let space = match ncomp { 1 => ColorSpace::Gray, 3 => ColorSpace::Rgb, _ => ColorSpace::Cmyk };
             let p = Params { w, h, bpc: 8, decode: space.default_decode(8), cs: Some(space), stencil: false, color_key: None };
             assert!(all.rgba == convert_rows(&p, &mut &samples[..], w, h, ncomp).unwrap().rgba, "{cs}");
-            let (sw, sh, small) = crate::jpeg::decode(jpg, crate::jpeg::way(jpg, Some((200, 150))).unwrap()).unwrap();
+            let j = crate::jpeg::Jpeg::new(jpg, Some((200, 150))).unwrap();
+            let (sw, sh, small) = (j.w, j.h, j.many(0..j.h, &|| false).unwrap());
             let (tw, th) = target(sw, sh, Some((200, 150)));
             let less = Params { w: sw, h: sh, cs: p.cs.clone(), decode: p.decode.clone(), color_key: None, ..p };
             assert!(get((200, 150), None, &|| false).unwrap().rgba == convert_rows(&less, &mut &small[..], tw, th, ncomp).unwrap().rgba, "{cs}, smaller");

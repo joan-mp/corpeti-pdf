@@ -119,6 +119,60 @@ fn main() {
                 }
             }
         }
+        Some("bench-jpeg") => {
+            // Every JPEG as such in the file, by our decoder and the library,
+            // at full size or EIGHTHS/8 of it.
+            use corpeti_core::{filters::Filter, jpeg};
+            let doc = Document::open(&args[2]).unwrap();
+            let eighths: usize = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(8);
+            let (mut n, mut own, mut off, mut worst, mut bytes, mut times) = (0, 0, 0, 0, 0, [0.0; 2]);
+            for i in 1..doc.max_object_number() {
+                let Some(corpeti_core::xref::Entry::Offset { offset, .. }) = doc.xref_entry(i) else { continue };
+                let Ok(corpeti_core::Object::Stream(s)) = doc.parse_indirect_at(offset as usize, i) else { continue };
+                let chain = doc.filter_chain(&s.dict);
+                if chain.len() != 1 || chain[0].filter != Filter::Dct {
+                    continue;
+                }
+                let data = doc.stream_raw(&s);
+                let Some((w, h, _)) = jpeg::way(&data, None).and_then(|w| jpeg::decode(&data, w)) else { continue };
+                n += 1;
+                let max = (eighths < 8).then(|| ((w * eighths).div_ceil(8) as u32, (h * eighths).div_ceil(8) as u32));
+                let mut best = [f64::MAX; 2];
+                let (mut a, mut b) = (None, None);
+                // With OWN set, ours again and again, to look at with a profiler.
+                if let Some(n) = std::env::var("OWN").ok().and_then(|v| v.parse::<usize>().ok()) {
+                    (0..n).for_each(|_| _ = jpeg::Jpeg::new(&data, max).and_then(|j| j.each(0..j.h, &mut |_, _| ())));
+                    continue;
+                }
+                for _ in 0..3 {
+                    let t = Instant::now();
+                    a = jpeg::way(&data, max).and_then(|w| jpeg::decode(&data, w));
+                    best[0] = best[0].min(t.elapsed().as_secs_f64());
+                    let t = Instant::now();
+                    b = jpeg::Jpeg::new(&data, max).and_then(|j| {
+                        let mut all = Vec::with_capacity(j.w * j.h * j.comps);
+                        j.each(0..j.h, &mut |_, row| all.extend_from_slice(row))?;
+                        Some((j.w, j.h, all))
+                    });
+                    best[1] = best[1].min(t.elapsed().as_secs_f64());
+                }
+                let Some(b) = b else {
+                    println!("  {i}: {w} x {h}, {} bytes, left to the library", data.len());
+                    continue;
+                };
+                own += 1;
+                bytes += data.len();
+                times = [times[0] + best[0], times[1] + best[1]];
+                let a = a.unwrap();
+                let d = a.2.iter().zip(&b.2).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+                if (a.0, a.1, a.2.len()) != (b.0, b.1, b.2.len()) || d > 0 {
+                    off += 1;
+                    worst = worst.max(d);
+                }
+            }
+            let rate = |t: f64| bytes as f64 / t / 1e6;
+            println!("{n} JPEGs, {own} by us, {off} differ by up to {worst}; {:.1} MB: library {:.0} MB/s, ours {:.0} MB/s", bytes as f64 / 1e6, rate(times[0]), rate(times[1]));
+        }
         Some("bench-inflate") => {
             // Inflate every FlateDecode stream reachable from the xref, two ways.
             let doc = Document::open(&args[2]).unwrap();
