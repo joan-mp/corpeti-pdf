@@ -580,6 +580,11 @@ impl App {
         }
     }
 
+    /// How far up and down the page goes for each pixel of the touchpad.
+    pub fn reach(&self) -> f64 {
+        self.book.as_ref().map_or(1.0, |b| reach(b.view.h / self.k as f64))
+    }
+
     fn glide(&mut self, dy: f64) {
         self.motion.glide += dy;
         self.show_bar();

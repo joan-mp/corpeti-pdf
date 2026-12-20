@@ -364,7 +364,7 @@ fn snapshot(args: &[String]) {
                 app.press(false, false);
             }
             "hold" => app.press(true, false),
-            "scroll" => app.wheel(0.0, -v.parse::<f64>().unwrap_or(0.0) * k, true, false),
+            "scroll" => app.wheel(0.0, -v.parse::<f64>().unwrap_or(0.0) * k / app.reach(), true, false),
             "ctrl" => {
                 app.ctrl = v == "1";
                 continue;
@@ -406,7 +406,7 @@ fn snapshot(args: &[String]) {
                 continue;
             }
             "roll" => {
-                app.wheel(0.0, -v.parse::<f64>().unwrap_or(0.0) * k, true, false);
+                app.wheel(0.0, -v.parse::<f64>().unwrap_or(0.0) * k / app.reach(), true, false);
                 continue;
             }
             "press" => {
