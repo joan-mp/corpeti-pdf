@@ -2067,9 +2067,83 @@ impl<'a> Interp<'a> {
     fn fill_with_pattern(&mut self, dp: &tiny_skia::Path, rule: FillRule, _stroke: bool) {
         let b = dp.bounds();
         let area = IRect::from_rect(&Rect::new(b.left() as f64, b.top() as f64, b.right() as f64, b.bottom() as f64)).intersect(&self.canvas.clip_rect());
+        if area.is_empty() || self.paint_cells(dp, rule, area) {
+            return;
+        }
         let Some(buf) = self.pattern_pixels(area) else { return };
         let sm = self.gs.smask.clone();
         self.canvas.fill_pixels(&UPath::from_skia(dp), &Matrix::IDENTITY, area, rule == FillRule::EvenOdd, buf, self.gs.fill_alpha, self.gs.blend, sm.as_ref());
+    }
+
+    /// Paint a pattern of few cells right where they show, if that makes no
+    /// difference to painting them on a layer first. Many programs write
+    /// pictures as patterns with one cell.
+    fn paint_cells(&mut self, dp: &tiny_skia::Path, rule: FillRule, area: IRect) -> bool {
+        let gs = &self.gs;
+        if gs.fill_alpha < 1.0 || gs.blend != BlendMode::SourceOver || gs.smask.is_some() || gs.transfer.is_some() || self.text.is_some() || self.canvas.special() || dp.len() > 64 {
+            return false;
+        }
+        let Some(pat) = gs.fill.pattern.clone() else { return false };
+        let pid = pat.as_ref();
+        let po = self.doc.resolve(&pat);
+        if pid.is_some_and(|id| self.forms.contains(&id)) || po.as_stream().is_none() {
+            return false;
+        }
+        let Some(t) = self.tiling(&po) else { return false };
+        let m = t.matrix.then(&self.base_ctm);
+        let Some(copies) = self.few_cells(&t, pid, &m, area) else { return false };
+        let res = t.s.dict.get("Resources").map(|r| self.doc.resolve(r));
+        if self.form_blends(pid, res.as_ref().and_then(|r| r.as_dict())) {
+            return false;
+        }
+        self.count_use(pid);
+        // The canvas is ours, but lent to whoever draws the cells.
+        let mut canvas = std::mem::replace(self.canvas, Canvas::new(1, 1, None).unwrap());
+        let depth = canvas.clip_depth();
+        canvas.save();
+        canvas.clip_path_aa(&UPath::from_skia(dp), &Matrix::IDENTITY, rule, true);
+        let open = self.forms.len();
+        self.forms.extend(pid);
+        self.paint_pattern_copies(&t, &mut canvas, &m, &copies);
+        self.forms.truncate(open);
+        canvas.restore_to(depth);
+        *self.canvas = canvas;
+        true
+    }
+
+    fn tiling(&self, po: &Object) -> Option<Tiling> {
+        let s = po.as_stream()?.clone();
+        let d = &s.dict;
+        let numbers = |k: &str| d.get(k).and_then(|o| self.doc.resolve(o).f64_array());
+        let bbox = numbers("BBox").and_then(|v| Rect::from_slice(&v))?;
+        let step = |k: &str, or: f64| d.get(k).and_then(|o| self.doc.resolve(o).as_f64()).unwrap_or(or);
+        let (xstep, ystep) = (step("XStep", bbox.width()), step("YStep", bbox.height()));
+        if xstep == 0.0 || ystep == 0.0 || self.depth >= MAX_DEPTH {
+            return None;
+        }
+        let matrix = numbers("Matrix").and_then(|v| Matrix::from_slice(&v)).unwrap_or_default();
+        let paint_type = d.get("PaintType").and_then(|o| o.as_i64()).unwrap_or(1);
+        Some(Tiling { bbox, xstep, ystep, paint_type, matrix, s })
+    }
+
+    fn count_use(&mut self, pid: Option<ObjRef>) {
+        *self.used.entry(pid.unwrap_or(ObjRef::new(0, 0))).or_insert(0) += 1;
+    }
+
+    /// The cells of a pattern over `area`, if they are few and large: those
+    /// are painted at their true transform, which keeps nested patterns exact
+    /// at any zoom. `m` takes pattern space to what `area` is in.
+    fn few_cells(&self, t: &Tiling, pid: Option<ObjRef>, m: &Matrix, area: IRect) -> Option<Vec<(i64, i64)>> {
+        let (cw, ch) = t.size(m);
+        if cw < 1.5 || ch < 1.5 {
+            return None;
+        }
+        let local = m.then(&Matrix::translate(-area.x as f64, -area.y as f64));
+        let copies = pattern_copies(&local, t.bbox, t.xstep, t.ystep, &Rect::new(0.0, 0.0, area.w as f64, area.h as f64))?;
+        // Used again and again, a tile that is kept is worth it.
+        let uses = self.used.get(&pid.unwrap_or(ObjRef::new(0, 0))).map_or(0, |u| *u);
+        let keep = uses >= 4 && pid.is_some() && t.paint_type == 1 && cw * ch < 250_000.0;
+        (!keep && (copies.len() <= 16 || cw * ch >= (area.w as f64 * area.h as f64) / 4.0)).then_some(copies)
     }
 
     /// The current fill pattern over a part of the page.
@@ -2111,111 +2185,90 @@ impl<'a> Interp<'a> {
 
     /// The pixels, or what they still are to be drawn on.
     fn render_tiling(&mut self, po: &Object, pid: Option<ObjRef>, m: &Matrix, area: IRect) -> Option<Result<Vec<u8>, Canvas>> {
-        let s = po.as_stream()?.clone();
-        let d = &s.dict;
-        let bbox = d.get("BBox").and_then(|o| self.doc.resolve(o).f64_array()).and_then(|v| Rect::from_slice(&v))?;
-        let xstep = d.get("XStep").and_then(|o| self.doc.resolve(o).as_f64()).unwrap_or(bbox.width());
-        let ystep = d.get("YStep").and_then(|o| self.doc.resolve(o).as_f64()).unwrap_or(bbox.height());
-        if xstep == 0.0 || ystep == 0.0 || self.depth >= MAX_DEPTH {
-            return None;
-        }
-        let paint_type = d.get("PaintType").and_then(|o| o.as_i64()).unwrap_or(1);
-        // Device size of one cell.
-        let (vx, vy) = m.apply_vec(xstep, 0.0);
-        let (ux, uy) = m.apply_vec(0.0, ystep);
-        let cw = (vx * vx + vy * vy).sqrt();
-        let ch = (ux * ux + uy * uy).sqrt();
-        let mut out = vec![0u8; (area.w as usize) * (area.h as usize) * 4];
+        let t = self.tiling(po)?;
+        let (cw, ch) = t.size(m);
         if cw < 1.5 || ch < 1.5 {
             // Sub-pixel cells: the pattern is seen as its average color.
-            let avg = self.pattern_average(&s, pid, paint_type)?;
-            let px = [avg[0], avg[1], avg[2], avg[3]];
-            for p in out.chunks_exact_mut(4) {
-                p.copy_from_slice(&px);
-            }
-            return Some(Ok(out));
+            let avg = self.pattern_average(&t, pid)?;
+            return Some(Ok(avg.repeat(area.w as usize * area.h as usize)));
         }
-        // Few large cells over the area: paint the visible copies directly, at
-        // their true transform (keeps nested patterns exact at any zoom).
-        let local = m.then(&Matrix::translate(-area.x as f64, -area.y as f64));
-        let window = Rect::new(0.0, 0.0, area.w as f64, area.h as f64);
-        let copies = pattern_copies(&local, bbox, xstep, ystep, &window);
-        if let Some(c) = &copies {
-            // Used again and again, a tile that is kept is worth it.
-            let uses = self.used.entry(pid.unwrap_or(ObjRef::new(0, 0))).or_insert(0);
-            *uses += 1;
-            let keep = *uses > 4 && pid.is_some() && paint_type == 1 && cw * ch < 250_000.0;
-            if !keep && (c.len() <= 16 || cw * ch >= (area.w as f64 * area.h as f64) / 4.0) {
-                let mut canvas = Canvas::new(area.w as u32, area.h as u32, None)?;
-                self.paint_pattern_copies(&s, paint_type, &mut canvas, &local, bbox, xstep, ystep, c);
-                return Some(Err(canvas));
-            }
+        let few = self.few_cells(&t, pid, m, area);
+        self.count_use(pid);
+        if let Some(c) = few {
+            let mut canvas = Canvas::new(area.w as u32, area.h as u32, None)?;
+            let local = m.then(&Matrix::translate(-area.x as f64, -area.y as f64));
+            self.paint_pattern_copies(&t, &mut canvas, &local, &c);
+            return Some(Err(canvas));
         }
         // Many cells: render one into a tile and repeat it. Unless the tile
         // falls exactly on the pixel grid it is drawn finer than needed and
         // each pixel averages 4x4 samples of it. Inside such a tile, single
         // samples do: the outer average smooths them.
         let near = |v: f64| (v - v.round()).abs() < 1e-3;
+        let ((vx, vy), (ux, uy)) = (m.apply_vec(t.xstep, 0.0), m.apply_vec(0.0, t.ystep));
         let on_grid = vy.abs() < 1e-6 && ux.abs() < 1e-6 && near(cw) && near(ch) || vx.abs() < 1e-6 && uy.abs() < 1e-6 && near(cw) && near(ch);
         let k = if on_grid || self.fine { 1 } else if cw * ch < 250_000.0 { 4 } else { 2 };
         let size = |v: f64| ((v * k as f64 - 1e-3).ceil().max(1.0) as u32).min(4096);
         let (tw, th) = (size(cw), size(ch));
-        let key = pid.filter(|_| paint_type == 1).map(|id| super::TileKey { id, tw, th, fine: k > 1 || self.fine });
+        let key = pid.filter(|_| t.paint_type == 1).map(|id| super::TileKey { id, tw, th, fine: k > 1 || self.fine });
         let hit = key.and_then(|k| self.cache.tiles.lock().get(&k));
         let tile = match hit {
-            Some(t) => t,
+            Some(tile) => tile,
             None => {
                 let fine = self.fine;
                 self.fine = fine || k > 1;
-                let t = self.render_cell(&s, paint_type, bbox, xstep, ystep, tw, th);
+                let tile = self.render_cell(&t, tw, th);
                 self.fine = fine;
-                let t = Arc::new(t?);
+                let tile = Arc::new(tile?);
                 if self.cancelled || (self.cancel)() {
                     self.cancelled = true;
                     return None;
                 }
                 if let Some(k) = key {
-                    self.cache.tiles.lock().put(k, t.clone());
+                    self.cache.tiles.lock().put(k, tile.clone());
                 }
-                t
+                tile
             }
         };
         // Device -> cells.
-        let Some(inv) = Matrix::new(xstep, 0.0, 0.0, ystep, bbox.x0, bbox.y0).then(m).invert() else { return None };
+        let Some(inv) = Matrix::new(t.xstep, 0.0, 0.0, t.ystep, t.bbox.x0, t.bbox.y0).then(m).invert() else { return None };
         let to_cell = Matrix::translate(area.x as f64, area.y as f64).then(&inv);
+        let mut out = vec![0u8; area.w as usize * area.h as usize * 4];
         super::tile::repeat(tile.data().as_chunks().0, (tw, th), &to_cell, k, area.w as usize, &mut out);
         Some(Ok(out))
     }
 
     /// Rasterize one pattern cell into a `tw` x `th` pixmap (y up in pattern space).
-    #[allow(clippy::too_many_arguments)]
-    fn render_cell(&mut self, s: &Arc<Stream>, paint_type: i64, bbox: Rect, xstep: f64, ystep: f64, tw: u32, th: u32) -> Option<Pixmap> {
+    fn render_cell(&mut self, t: &Tiling, tw: u32, th: u32) -> Option<Pixmap> {
+        let (bbox, xstep, ystep) = (t.bbox, t.xstep, t.ystep);
         let mut canvas = Canvas::new(tw, th, None)?;
         // Pattern space -> tile pixels (no flip: the tile is sampled in pattern orientation).
         let m = Matrix::new(tw as f64 / xstep, 0.0, 0.0, th as f64 / ystep, -bbox.x0 * tw as f64 / xstep, -bbox.y0 * th as f64 / ystep);
         let window = Rect::new(0.0, 0.0, tw as f64, th as f64);
         let copies = pattern_copies(&m, bbox, xstep, ystep, &window).unwrap_or_else(|| vec![(0, 0)]);
-        self.paint_pattern_copies(s, paint_type, &mut canvas, &m, bbox, xstep, ystep, &copies);
+        self.paint_pattern_copies(t, &mut canvas, &m, &copies);
         Some(canvas.into_pixmap())
     }
 
     /// Paint the given copies of a pattern cell, each clipped to the pattern BBox.
-    #[allow(clippy::too_many_arguments)]
-    fn paint_pattern_copies(&mut self, s: &Arc<Stream>, paint_type: i64, canvas: &mut Canvas, m: &Matrix, bbox: Rect, xstep: f64, ystep: f64, copies: &[(i64, i64)]) {
+    fn paint_pattern_copies(&mut self, t: &Tiling, canvas: &mut Canvas, m: &Matrix, copies: &[(i64, i64)]) {
+        let (s, bbox) = (&t.s, t.bbox);
         let res = s.dict.get("Resources").map(|r| self.doc.resolve(r)).and_then(|r| match r {
             Object::Dict(d) => Some(d),
             _ => None,
         });
         for &(i, j) in copies {
-            let ctm = Matrix::translate(i as f64 * xstep, j as f64 * ystep).then(m);
+            let ctm = Matrix::translate(i as f64 * t.xstep, j as f64 * t.ystep).then(m);
             let cancel = self.cancel;
             let mut sub = Interp::new(self.doc, self.cache, canvas, ctm, cancel);
             sub.images = self.images.clone();
             (sub.apart, sub.heavy) = (self.apart, self.heavy);
+            // It may be our canvas.
+            sub.numbers = self.numbers.clone();
             sub.depth = self.depth + 1;
             sub.fine = self.fine;
             sub.forms = self.forms.clone();
-            if paint_type == 2 {
+            if t.paint_type == 2 {
                 sub.gs.fill = self.gs.fill.clone();
                 sub.gs.fill.pattern = None;
                 sub.gs.fill.cs = Near::new(Arc::new(ColorSpace::Rgb));
@@ -2246,17 +2299,13 @@ impl<'a> Interp<'a> {
     }
 
     /// Average premultiplied color of one pattern cell.
-    fn pattern_average(&mut self, s: &Arc<Stream>, pid: Option<ObjRef>, paint_type: i64) -> Option<[u8; 4]> {
-        let key = pid.filter(|_| paint_type == 1);
+    fn pattern_average(&mut self, t: &Tiling, pid: Option<ObjRef>) -> Option<[u8; 4]> {
+        let key = pid.filter(|_| t.paint_type == 1);
         if let Some(v) = key.and_then(|k| self.cache.averages.lock().get(&k).copied()) {
             return Some(v);
         }
-        let d = &s.dict;
-        let bbox = d.get("BBox").and_then(|o| self.doc.resolve(o).f64_array()).and_then(|v| Rect::from_slice(&v))?;
-        let xstep = d.get("XStep").and_then(|o| self.doc.resolve(o).as_f64()).unwrap_or(bbox.width());
-        let ystep = d.get("YStep").and_then(|o| self.doc.resolve(o).as_f64()).unwrap_or(bbox.height());
         let n = 16u32;
-        let tile = self.render_cell(s, paint_type, bbox, xstep, ystep, n, n)?;
+        let tile = self.render_cell(t, n, n)?;
         if self.cancelled || (self.cancel)() {
             self.cancelled = true;
             return None;
@@ -2367,6 +2416,24 @@ impl<'a> Interp<'a> {
             self.gs = g;
             self.canvas.restore_to(d);
         }
+    }
+}
+
+/// A tiling pattern.
+struct Tiling {
+    s: Arc<Stream>,
+    bbox: Rect,
+    xstep: f64,
+    ystep: f64,
+    paint_type: i64,
+    matrix: Matrix,
+}
+
+impl Tiling {
+    /// Size of a cell in what `m` leads to.
+    fn size(&self, m: &Matrix) -> (f64, f64) {
+        let len = |(x, y): (f64, f64)| (x * x + y * y).sqrt();
+        (len(m.apply_vec(self.xstep, 0.0)), len(m.apply_vec(0.0, self.ystep)))
     }
 }
 

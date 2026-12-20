@@ -99,6 +99,11 @@ it is starting the program.
   memory. Only for blocks up to 4 KB: fraser 1.25x, vaccination 1.13x, the
   rest the same or slower, 10-20% more memory.
 - Keeping large buffers and short clip paths out of the allocator: nothing.
+- Nested clips (cebolla): leaving out rows that a clip does not change, and
+  opaque paint that the next one hides: 9% there, nothing anywhere else. Its
+  circles are a tenth of a pixel apart, so most of them do cut something. What
+  is left is 16 samples for each of some 100 slivers per pixel; spans for each
+  of the 16 lines of samples would be less work, but only for convex clips.
 - Smaller buffers for small forms, and lists of operators used again: nothing
   to measure, kept for being less work.
 

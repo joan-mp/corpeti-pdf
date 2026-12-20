@@ -418,6 +418,28 @@ endobj".to_vec()).unwrap();
     const RED: [u8; 4] = [255, 0, 0, 255];
     const WHITE: [u8; 4] = [255; 4];
 
+    /// A cell is painted by itself, also where it goes straight to the page.
+    #[test]
+    fn patterns_of_one_cell_do_not_blend_with_the_page() {
+        let cell = |res: &str, c: &str| {
+            let page = "1 1 0 rg 0 0 8 8 re f /Pattern cs /P scn 2 2 4 4 re f 0 0 1 rg 0 0 1 1 re f";
+            draw(&format!("1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj
+3 0 obj << /Type /Page /MediaBox [0 0 8 8] /Resources << /Pattern << /P 5 0 R >> >> /Contents 4 0 R >> endobj
+4 0 obj << /Length {} >> stream\n{page}\nendstream\nendobj
+5 0 obj << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 8 8] /XStep 8 /YStep 8 /Resources << {res} >> /Length {} >> stream\n{c}\nendstream\nendobj", page.len(), c.len()))
+        };
+        // The left half of the cell is magenta, and nothing is in the other.
+        let plain = cell("", "1 0 1 rg 0 0 4 8 re f");
+        let (yellow, magenta) = ([255, 255, 0, 255], [255, 0, 255, 255]);
+        for (i, p) in plain.iter().enumerate() {
+            let (x, y) = (i % 8, 7 - i / 8);
+            let want = if (x, y) == (0, 0) { [0, 0, 255, 255] } else if (2..4).contains(&x) && (2..6).contains(&y) { magenta } else { yellow };
+            assert_eq!(*p, want, "{x} {y}");
+        }
+        assert!(plain == cell("/ExtGState << /M << /BM /Multiply >> >>", "/M gs 1 0 1 rg 0 0 4 8 re f"));
+    }
+
     #[test]
     fn annotations_use_or_get_an_appearance() {
         let px = draw("1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
