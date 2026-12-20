@@ -145,7 +145,9 @@ const KEPT: usize = 32 << 20;
 
 impl Kept {
     fn put(shard: &RwLock<Kept>, num: u32, o: &Object) {
-        let size = o.memory() + 64;
+        // One that is larger than all that may be kept would have everything
+        // else forgotten each time it is used.
+        let size = (o.memory() + 64).min(KEPT / SHARDS / 8);
         let mut k = shard.write();
         if k.new.insert(num, o.clone()).is_none() {
             k.bytes += size;

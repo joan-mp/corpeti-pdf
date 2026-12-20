@@ -469,6 +469,11 @@ They showed what neither the arena nor the pdf.js corpus did; see
   137 -> 184, infinito 198 -> 220.
 - Still open: scrolling fast through infinito holds 450-800 MB that is in use,
   mostly layers of the size of the screen.
+- `examples/same.rs SIZE PAGES FILE...` draws many pages with one document and
+  compares each with a newly opened one: the only check of what caches do from
+  one page to the next. Set `KEPT` to 32 KB to have everything forgotten all the
+  time. It found page 2 of issue8088 shown as page 1: branches with as many
+  kids as pages need not have one page in each (`pages.rs`, `descend`).
 - Measure memory of the viewer several times and interleaved: the same build
   peaks anywhere between 870 and 1,390 MB on infinito.
 

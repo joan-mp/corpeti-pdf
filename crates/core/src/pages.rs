@@ -84,6 +84,8 @@ pub struct PageTree {
 const MAX_DESCENT: usize = 64;
 /// Levels after which it shows whether the way is too long.
 const LEVELS: usize = 8;
+/// Kids up to which each is looked at, to see how many pages it has.
+const EACH: usize = 64;
 
 impl PageTree {
     pub(crate) fn init(&self, doc: &Document) {
@@ -161,23 +163,19 @@ fn descend(doc: &Document, root: &Arc<Dict>, index: usize) -> Option<(Object, In
         let kids = kids_o.as_array()?;
         let count = node.get("Count").and_then(|c| doc.resolve(c).as_i64()).unwrap_or(-1);
         let mut next: Option<Arc<Dict>> = None;
-        if count >= 0 && count as usize == kids.len() {
-            // Every kid holds exactly one page: index directly.
-            let kid = kids.get(remaining)?;
-            let kd = doc.resolve(kid);
-            let d = kd.as_dict()?;
-            if is_node(d) {
-                remaining = 0;
-                next = Some(Arc::new(d.clone()));
-            } else {
-                return Some((kid.clone(), inh));
-            }
+        // With as many kids as pages, each should be one. There may be empty
+        // branches and others with more, though. A long list is not gone
+        // through to find out if it begins and ends with pages.
+        let is_page = |i: usize| kids.get(i).is_some_and(|k| doc.resolve(k).as_dict().is_some_and(|d| !is_node(d)));
+        if kids.len() > EACH && count == kids.len() as i64 && is_page(remaining) && is_page(0) && is_page(kids.len() - 1) {
+            return Some((kids[remaining].clone(), inh));
         } else {
             for kid in kids {
                 let kd = doc.resolve(kid);
                 let Some(d) = kd.as_dict() else { continue };
                 if is_node(d) {
-                    let c = d.get("Count").and_then(|c| doc.resolve(c).as_i64()).unwrap_or(0).max(0) as usize;
+                    // Without a number only the index of all pages can tell.
+                    let c = d.get("Count").and_then(|c| doc.resolve(c).as_i64()).filter(|c| *c >= 0)? as usize;
                     if remaining < c {
                         next = Some(Arc::new(d.clone()));
                         break;
@@ -486,6 +484,30 @@ mod tests {
                 5..=8 => (120.0, 80.0),
                 _ => (50.0, 40.0),
             });
+        }
+    }
+
+    /// As many kids as pages, but not one in each.
+    #[test]
+    fn empty_branches_hold_no_page() {
+        for leaves in [1, EACH + 10] {
+            // An empty branch, pages of its own, and a branch with two more.
+            let mut pdf = format!("%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+3 0 obj << /Type /Pages /Count 0 /Kids [] >> endobj
+4 0 obj << /Type /Pages /Count 2 /Kids [5 0 R 6 0 R] >> endobj
+5 0 obj << /Type /Page >> endobj
+6 0 obj << /Type /Page >> endobj
+2 0 obj << /Type /Pages /Count {} /Kids [3 0 R", leaves + 2);
+            (0..leaves).for_each(|i| write!(pdf, " {} 0 R", 100 + i).unwrap());
+            pdf += " 4 0 R] >> endobj\n";
+            (0..leaves).for_each(|i| writeln!(pdf, "{} 0 obj << /Type /Page >> endobj", 100 + i).unwrap());
+            let want: Vec<usize> = (100..100 + leaves).chain([5, 6]).collect();
+            for (i, id) in want.into_iter().enumerate() {
+                // Each in a document of its own: the first way to a page counts.
+                let doc = Document::from_bytes(pdf.clone().into_bytes()).unwrap();
+                assert_eq!(doc.pages.page(&doc, i).unwrap().id.unwrap().num as usize, id, "page {i} of {leaves} + 2");
+            }
         }
     }
 
