@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
 pub struct Fork {
-    /// Gone once it is made.
+    /// Gone while it is being made, and after that. Never locked for longer
+    /// than it takes to put it in or out: who draws may wait for tasks, and
+    /// one of those may be this part's own.
     start: Mutex<Option<Box<Start>>>,
     begun: AtomicBool,
     /// None if it was given up.
@@ -74,11 +76,17 @@ impl Fork {
     }
 
     fn run(&self) {
-        // Nobody needs it, or somebody was faster.
-        if WITHIN.get() >= NESTED || self.start.lock().as_ref().is_none_or(|s| s.cancelled()) || self.begun.swap(true, Relaxed) {
+        // Somebody was faster.
+        if WITHIN.get() >= NESTED || self.begun.swap(true, Relaxed) {
             return;
         }
         let start = self.start.lock().take().unwrap();
+        // Nobody needs it.
+        if start.cancelled() {
+            *self.start.lock() = Some(start);
+            self.made.set(Mutex::new(None));
+            return;
+        }
         let before = (WITHIN.get(), DEPTH.replace(start.depth));
         WITHIN.set(before.0 + 1);
         let r = catch_unwind(AssertUnwindSafe(|| start.draw(None).into_record()));
@@ -105,15 +113,19 @@ impl Drawing for Fork {
                 return Some(r);
             }
         }
-        let start = self.start.lock();
-        match catch_unwind(AssertUnwindSafe(|| start.as_ref().unwrap().draw(None).into_record())) {
+        let start = self.start.lock().take().unwrap();
+        match catch_unwind(AssertUnwindSafe(|| start.draw(None).into_record())) {
             Ok(r) => Some(r),
-            Err(e) if e.is::<Stuck>() => None,
+            Err(e) if e.is::<Stuck>() => {
+                *self.start.lock() = Some(start);
+                None
+            }
             Err(e) => resume_unwind(e),
         }
     }
 
     fn draw_on(&self, s: Surface) -> Surface {
-        self.start.lock().as_ref().unwrap().draw(Some(s))
+        let start = self.start.lock().take().unwrap();
+        start.draw(Some(s))
     }
 }

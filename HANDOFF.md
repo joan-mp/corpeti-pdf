@@ -161,6 +161,10 @@ header, sidebar, search box and scrollbar.
 - CPU seconds go up when work is spread over the slow cores and over both
   threads of a core, though it is the same work: count instructions
   (`perf stat -e instructions:u`) before looking for what got worse.
+- **Never hold a lock while drawing.** Drawing can wait for the thread pool,
+  and a task there may want that same lock: with one core it hangs for sure,
+  with twenty once in a while. It happened in `fork.rs`; `bench/few_cores.py`
+  finds such things. Run it on everything before installing.
 - `--exercise FILE` scrolls and prints frame times; `CORPETI_TRACE=1` prints
   every frame, and the place (page and part of it) it shows. `mutter
   --headless --virtual-monitor 2560x1600@120` under `dbus-run-session` gives

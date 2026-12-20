@@ -1,5 +1,6 @@
 #!/bin/bash
-# All correctness checks at once (about 20 s). Not for timing: they overlap.
+# All correctness checks at once (about 20 s). Before installing, also run
+# few_cores.py without files (two minutes). Not for timing: they overlap.
 # usage: bench/check.sh [binary] [workdir]
 cd "$(dirname "$0")/.." || exit 1
 BIN=$(realpath "${1:-target/fast/corpeti}"); W=${2:-$(mktemp -d)}; mkdir -p "$W"
@@ -12,4 +13,5 @@ D=~/projects/corpeti-bench/arena-out; REF=~/projects/corpeti-bench/pdf-arena/out
    awk '{s+=$1; n++} END {printf "sys_set       %.3f vs poppler over %d pages\n", s/n, n}') >"$W/2" &
 (python3 bench/gen/validate_blend.py "$BIN" "$W/blend" | grep "  corpeti " | sed 's/^/blend (max error, failures)/') >"$W/3" &
 (python3 bench/gen/validate_images.py "$BIN" "$W/images" 10 | grep corpeti) >"$W/4" &
-wait; cat "$W"/[1-4]
+python3 bench/few_cores.py "$BIN" $(ls ~/projects/corpeti-bench/maps/*/*.pdf) >"$W/5" 2>&1 &
+wait; cat "$W"/[1-5]
