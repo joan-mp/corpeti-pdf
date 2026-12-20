@@ -149,6 +149,84 @@ mod imp {
         out
     }
 
+    /// Sixteen pixels sampled at `(bx + (sx + i * dx) / 65536, by + (sy + i * dy) / 65536)`,
+    /// clamped to `0..w` x `0..h`, with optional bilinear filtering. Uses scalar
+    /// 64-bit pair loads (avoiding slow microcoded `vpgatherdd`) and AVX-512
+    /// 16-lane bilinear interpolation.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub fn gather_sample(px: &[[u8; 4]], w: i32, h: i32, bx: i32, sx: i32, dx: i32, by: i32, sy: i32, dy: i32, smooth: bool) -> [[u8; 4]; 16] {
+        debug_assert!(w > 0 && h > 0 && (w as usize) * (h as usize) <= px.len());
+        let mut out = [[0u8; 4]; 16];
+        let wu = w as usize;
+        let ptr = px.as_ptr();
+        // SAFETY: avx512f is enabled, and all loads are bounds-checked or clamped to 0..w*h <= px.len().
+        unsafe {
+            if !smooth {
+                let (wm1, hm1) = (w - 1, h - 1);
+                let mut vx = sx;
+                let mut vy = sy;
+                for dst in &mut out {
+                    let x = (bx + (vx >> 16)).clamp(0, wm1) as usize;
+                    let y = (by + (vy >> 16)).clamp(0, hm1) as usize;
+                    *dst = *ptr.add(y * wu + x);
+                    vx = vx.wrapping_add(dx);
+                    vy = vy.wrapping_add(dy);
+                }
+                return out;
+            }
+            let (mut p00, mut p10, mut p01, mut p11) = ([0u32; 16], [0u32; 16], [0u32; 16], [0u32; 16]);
+            let (wm1, hm1) = (w - 1, h - 1);
+            let (wm1_u, hm1_u) = (wm1 as u32, hm1 as u32);
+            let mut vx = sx;
+            let mut vy = sy;
+            for i in 0..16 {
+                let x = bx + (vx >> 16);
+                let y = by + (vy >> 16);
+                if (x as u32) < wm1_u && (y as u32) < hm1_u {
+                    let off0 = y as usize * wu + x as usize;
+                    let pair0 = u64::from_le_bytes(*(ptr.add(off0) as *const [u8; 8]));
+                    let pair1 = u64::from_le_bytes(*(ptr.add(off0 + wu) as *const [u8; 8]));
+                    p00[i] = pair0 as u32;
+                    p10[i] = (pair0 >> 32) as u32;
+                    p01[i] = pair1 as u32;
+                    p11[i] = (pair1 >> 32) as u32;
+                } else {
+                    let x0 = x.clamp(0, wm1) as usize;
+                    let x1 = x.saturating_add(1).clamp(0, wm1) as usize;
+                    let r0 = y.clamp(0, hm1) as usize * wu;
+                    let r1 = y.saturating_add(1).clamp(0, hm1) as usize * wu;
+                    p00[i] = u32::from_le_bytes(*ptr.add(r0 + x0));
+                    p10[i] = u32::from_le_bytes(*ptr.add(r0 + x1));
+                    p01[i] = u32::from_le_bytes(*ptr.add(r1 + x0));
+                    p11[i] = u32::from_le_bytes(*ptr.add(r1 + x1));
+                }
+                vx = vx.wrapping_add(dx);
+                vy = vy.wrapping_add(dy);
+            }
+            let n = |v: i32| _mm512_set1_epi32(v);
+            let count = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+            let vxv = _mm512_add_epi32(n(sx), _mm512_mullo_epi32(count, n(dx)));
+            let vyv = _mm512_add_epi32(n(sy), _mm512_mullo_epi32(count, n(dy)));
+            let m = n(0x00ff00ff);
+            let mix = |p, q, f| {
+                let g = _mm512_sub_epi16(_mm512_set1_epi16(256), f);
+                let two = |p, q| _mm512_add_epi16(_mm512_add_epi16(_mm512_mullo_epi16(p, g), _mm512_mullo_epi16(q, f)), _mm512_set1_epi16(128));
+                let low = _mm512_srli_epi16::<8>(two(_mm512_and_si512(p, m), _mm512_and_si512(q, m)));
+                let high = two(_mm512_srli_epi16::<8>(p), _mm512_srli_epi16::<8>(q));
+                _mm512_or_si512(low, _mm512_andnot_si512(m, high))
+            };
+            let fx = _mm512_and_si512(_mm512_srli_epi32::<8>(vxv), n(255));
+            let fx = _mm512_or_si512(fx, _mm512_slli_epi32::<16>(fx));
+            let fy = _mm512_and_si512(_mm512_srli_epi32::<8>(vyv), n(255));
+            let fy = _mm512_or_si512(fy, _mm512_slli_epi32::<16>(fy));
+            let top = mix(_mm512_loadu_si512(p00.as_ptr().cast()), _mm512_loadu_si512(p10.as_ptr().cast()), fx);
+            let bot = mix(_mm512_loadu_si512(p01.as_ptr().cast()), _mm512_loadu_si512(p11.as_ptr().cast()), fx);
+            _mm512_storeu_si512(out.as_mut_ptr().cast(), mix(top, bot, fy));
+        }
+        out
+    }
+
     impl F16 {
         #[inline(always)]
         pub fn from_bytes(b: &[u8; 16]) -> F16 {
@@ -411,9 +489,40 @@ mod imp {
     pub fn all8(yes: bool) -> M8 {
         Mask([yes; 8])
     }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub fn gather_sample(px: &[[u8; 4]], w: i32, h: i32, bx: i32, sx: i32, dx: i32, by: i32, sy: i32, dy: i32, smooth: bool) -> [[u8; 4]; 16] {
+        let mut out = [[0u8; 4]; 16];
+        let texel = |x: i32, y: i32| {
+            let i = y.clamp(0, h - 1) as usize * w as usize + x.clamp(0, w - 1) as usize;
+            u32::from_le_bytes(px[i])
+        };
+        let between = |a: u32, b: u32, f: u32| {
+            const M: u32 = 0x00ff00ff;
+            let two = |a: u32, b: u32| ((a & M) * (256 - f) + (b & M) * f + 0x00800080) >> 8 & M;
+            two(a, b) | two(a >> 8, b >> 8) << 8
+        };
+        for i in 0..16 {
+            let vx = sx + dx * i as i32;
+            let vy = sy + dy * i as i32;
+            let x = bx + (vx >> 16);
+            let y = by + (vy >> 16);
+            if !smooth {
+                out[i] = texel(x, y).to_le_bytes();
+            } else {
+                let fx = vx as u32 >> 8 & 255;
+                let fy = vy as u32 >> 8 & 255;
+                let a = between(texel(x, y), texel(x.saturating_add(1), y), fx);
+                let b = between(texel(x, y.saturating_add(1)), texel(x.saturating_add(1), y.saturating_add(1)), fx);
+                out[i] = between(a, b, fy).to_le_bytes();
+            }
+        }
+        out
+    }
 }
 
-pub use imp::{M16, all8, bits, bits16, bytes, mask16, stretch, unbytes, D8, F16, M8};
+pub use imp::{M16, all8, bits, bits16, bytes, gather_sample, mask16, stretch, unbytes, D8, F16, M8};
 
 impl F16 {
     #[inline(always)]

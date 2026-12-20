@@ -1,7 +1,7 @@
 //! Strokes as they are queued: the path as it came and what to draw it with.
 //! The outline is only made where it is drawn.
 
-use super::path::{flat, UPath};
+use super::path::{flat, Piece, UPath};
 use crate::geom::{Matrix, Rect};
 use tiny_skia::{LineCap, LineJoin, Path, PathBuilder, PathSegment, Point, Stroke, StrokeDash};
 
@@ -48,11 +48,20 @@ pub struct Part {
 impl Pen {
     /// The outline of a long stroke, in pieces that can be made at the same
     /// time. None: it is not one, or there is nowhere to cut it.
+    #[cfg(test)]
     pub fn parts(&self, path: &UPath) -> Option<Vec<Part>> {
         if self.dash.is_some() {
             return None;
         }
-        cut(&self.line(path)?.ok()?)
+        cut(&self.line_from(path.to_device(&self.to, &self.seen)?)?.ok()?)
+    }
+
+    /// Same as [`Self::parts`] for a borrowed [`Piece`] inside `paths`.
+    pub fn parts_piece(&self, paths: &UPath, p: &Piece) -> Option<Vec<Part>> {
+        if self.dash.is_some() {
+            return None;
+        }
+        cut(&self.line_from(paths.to_device_piece(p, &self.to, &self.seen)?)?.ok()?)
     }
 
     /// What to fill for one of them, in the space it is stroked in.
@@ -101,16 +110,24 @@ impl Pen {
     }
 
     /// What to fill, in the space it is stroked in.
+    #[cfg(test)]
     pub fn outline(&self, path: &UPath) -> Option<UPath> {
-        match self.line(path)? {
+        match self.line_from(path.to_device(&self.to, &self.seen)?)? {
+            Ok(line) => self.stroke(&line, self.cap),
+            Err(outline) => Some(outline),
+        }
+    }
+
+    /// Same as [`Self::outline`] for a borrowed [`Piece`] inside `paths`.
+    pub fn outline_piece(&self, paths: &UPath, p: &Piece) -> Option<UPath> {
+        match self.line_from(paths.to_device_piece(p, &self.to, &self.seen)?)? {
             Ok(line) => self.stroke(&line, self.cap),
             Err(outline) => Some(outline),
         }
     }
 
     /// The line to stroke, or what to fill right away.
-    fn line(&self, path: &UPath) -> Option<Result<Path, UPath>> {
-        let mut line = path.to_device(&self.to, &self.seen)?;
+    fn line_from(&self, mut line: Path) -> Option<Result<Path, UPath>> {
         if self.snap {
             let mut u = UPath::from_skia(&line);
             u.snap_to_pixels();

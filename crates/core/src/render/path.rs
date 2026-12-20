@@ -374,6 +374,43 @@ impl UPath {
         })
     }
 
+    /// Transform a stored [`Piece`] to device space without cloning its vectors.
+    pub fn to_device_piece(&self, p: &Piece, m: &Matrix, clip: &Rect) -> Option<tiny_skia::Path> {
+        let mut b = Rect::EMPTY;
+        for &(x, y) in &self.points[p.points.clone()] {
+            let (a, c) = m.apply(x, y);
+            b.add_point(a, c);
+        }
+        if !b.x0.is_finite() || !b.x1.is_finite() || !b.y0.is_finite() || !b.y1.is_finite() {
+            return None;
+        }
+        const LIMIT: f64 = 3.0e4;
+        if b.x0 < -LIMIT || b.y0 < -LIMIT || b.x1 > LIMIT || b.y1 > LIMIT {
+            return self.copy(p).to_device_clipped(m, clip);
+        }
+        let mut pb = PathBuilder::with_capacity(p.verbs.len(), p.points.len());
+        for s in self.part(p) {
+            match s {
+                Seg::M(x, y) => {
+                    let (a, c) = m.apply(x, y);
+                    pb.move_to(a as f32, c as f32);
+                }
+                Seg::L(x, y) => {
+                    let (a, c) = m.apply(x, y);
+                    pb.line_to(a as f32, c as f32);
+                }
+                Seg::C(x1, y1, x2, y2, x3, y3) => {
+                    let (a, c) = m.apply(x1, y1);
+                    let (d, e) = m.apply(x2, y2);
+                    let (f, g) = m.apply(x3, y3);
+                    pb.cubic_to(a as f32, c as f32, d as f32, e as f32, f as f32, g as f32);
+                }
+                Seg::Z => pb.close(),
+            }
+        }
+        pb.finish()
+    }
+
     /// Transform to device space. Coordinates are clamped to a sane range
     /// (far-away geometry only matters through its slope near the viewport,
     /// which the polygon clipper below preserves).

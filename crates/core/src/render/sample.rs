@@ -4,7 +4,7 @@ use super::canvas::IRect;
 use super::later::{Due, Soon};
 use super::fill::{mix_colors, Cov, Ink};
 use crate::geom::Matrix;
-use crate::simd::stretch;
+use crate::simd::{gather_sample, stretch};
 use std::sync::Arc;
 
 /// Premultiplied RGBA, wherever it is kept.
@@ -143,11 +143,48 @@ impl<'a> Samples<'a> {
     fn read(&self, at: usize, out: &mut [[u8; 4]; N]) {
         self.texels(at, out);
         if let Some(c) = self.image.tint {
+            let mul255 = |k: u8, a: u32| {
+                let v = k as u32 * a + 1;
+                ((v + (v >> 8)) >> 8) as u8
+            };
             for p in out {
                 let a = p[3] as u32;
-                *p = [(c[0] as u32 * a / 255) as u8, (c[1] as u32 * a / 255) as u8, (c[2] as u32 * a / 255) as u8, p[3]];
+                *p = [mul255(c[0], a), mul255(c[1], a), mul255(c[2], a), p[3]];
             }
         }
+    }
+
+    /// Single pixel at `at` further on (avoids computing 16 pixels and discarding 15).
+    #[inline]
+    fn read_one(&self, at: usize) -> [u8; 4] {
+        let m = &self.image.to_image;
+        let (w, h) = (self.image.size.0 as i32, self.image.size.1 as i32);
+        let half = if self.image.smooth { 0.5 } else { 0.0 };
+        let (u, v) = m.apply((self.x + at) as f64 + 0.5, self.y as f64 + 0.5);
+        let (u, v) = ((u - half).clamp(-1e9, 1e9), (v - half).clamp(-1e9, 1e9));
+        let (x, y) = (u.floor() as i32, v.floor() as i32);
+        let texel = |x: i32, y: i32| unsafe {
+            let i = y.clamp(0, h - 1) as usize * w as usize + x.clamp(0, w - 1) as usize;
+            u32::from_le_bytes(*self.px.get_unchecked(i))
+        };
+        let mut p = if !self.image.smooth {
+            texel(x, y).to_le_bytes()
+        } else {
+            let fx = ((u - u.floor()) * 256.0) as u32;
+            let fy = ((v - v.floor()) * 256.0) as u32;
+            let a = between(texel(x, y), texel(x.saturating_add(1), y), fx);
+            let b = between(texel(x, y.saturating_add(1)), texel(x.saturating_add(1), y.saturating_add(1)), fx);
+            between(a, b, fy).to_le_bytes()
+        };
+        if let Some(c) = self.image.tint {
+            let mul255 = |k: u8, a: u32| {
+                let v = k as u32 * a + 1;
+                ((v + (v >> 8)) >> 8) as u8
+            };
+            let a = p[3] as u32;
+            p = [mul255(c[0], a), mul255(c[1], a), mul255(c[2], a), p[3]];
+        }
+        p
     }
 
     #[inline]
@@ -171,6 +208,15 @@ impl<'a> Samples<'a> {
             };
             let at = (x - (first << F)).clamp(-(1 << 24), 1 << 24) as i32;
             *out = stretch([row(0), row(1)], at, step as i32, 31, self.image.smooth, (y >> (F - 8) & 255) as u32);
+            return;
+        }
+        if m.a.abs() <= 1000.0 && m.b.abs() <= 1000.0 && (w as i64) * (h as i64) <= i32::MAX as i64 {
+            let uf = (u - half).clamp(-1e9, 1e9);
+            let vf = (v - half).clamp(-1e9, 1e9);
+            let (bx, by) = (uf.floor(), vf.floor());
+            let (sx, dx) = (((uf - bx) * (1 << F) as f64) as i32, (m.a * (1 << F) as f64).round() as i32);
+            let (sy, dy) = (((vf - by) * (1 << F) as f64) as i32, (m.b * (1 << F) as f64).round() as i32);
+            *out = gather_sample(self.px, w, h, bx as i32, sx, dx, by as i32, sy, dy, self.image.smooth);
             return;
         }
         let (xs, fx) = along(u - half, m.a);
@@ -247,9 +293,7 @@ impl Ink for Samples<'_> {
         t.map(|p| super::fill::scale(u32::from_le_bytes(p), self.image.alpha as u32))
     }
     fn at(&self, i: usize) -> u32 {
-        let mut t = [[0; 4]; N];
-        self.read(i, &mut t);
-        super::fill::scale(u32::from_le_bytes(t[0]), self.image.alpha as u32)
+        super::fill::scale(u32::from_le_bytes(self.read_one(i)), self.image.alpha as u32)
     }
     fn opaque(&self) -> bool {
         false

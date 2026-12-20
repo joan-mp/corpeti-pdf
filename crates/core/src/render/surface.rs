@@ -110,6 +110,26 @@ impl Veil {
         }
     }
 
+    /// Direct slice of mask bytes if `[x..x+n]` lies wholly inside the mask.
+    fn slice(&self, x: usize, y: usize, n: usize) -> Option<&[u8]> {
+        match self {
+            Veil::Whole(m) => {
+                let off = y * m.width() as usize + x;
+                m.data().get(off..off + n)
+            }
+            Veil::Soft(m, at) => {
+                let r = m.rect;
+                let (mx, my) = (x as i32 + at.0 - r.x, y as i32 + at.1 - r.y);
+                if my >= 0 && my < r.h && mx >= 0 && mx + n as i32 <= r.w {
+                    let off = (my * r.w + mx) as usize;
+                    m.data().get(off..off + n)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     /// Take from `cov`, the coverage of pixels from x, y on.
     fn cut(&self, x: usize, y: usize, cov: &mut [u8]) {
         let by = |cov: &mut [u8], m: &[u8]| cov.iter_mut().zip(m).for_each(|(c, &m)| *c = div255(*c as u16 * m as u16) as u8);
@@ -621,9 +641,9 @@ impl Surface {
 }
 
 /// A stroke that is worth several cores.
-fn long_stroke(path: &UPath, pen: &Pen, m: &Matrix, r: IRect, lines: &mut Vec<Line>) -> Option<Shape> {
-    let Some(parts) = pen.parts(path) else {
-        return pen.outline(path).and_then(|u| Shape::new(u.segments(), m, r, false, lines));
+fn long_stroke(paths: &UPath, p: &Piece, pen: &Pen, m: &Matrix, r: IRect, lines: &mut Vec<Line>) -> Option<Shape> {
+    let Some(parts) = pen.parts_piece(paths, p) else {
+        return pen.outline_piece(paths, p).and_then(|u| Shape::new(u.segments(), m, r, false, lines));
     };
     let outline = |p: &super::pen::Part| pen.outline_part(p).map(|u| (p.line, Outline::new(u.segments(), m, r)));
     Shape::of_parts(parts.par_iter().with_max_len(4).filter_map(outline).collect(), r, lines)
@@ -714,8 +734,8 @@ impl Waiting {
             for it in items {
                 let shape = match &it.what {
                     What::Path(p, m, even_odd) => Shape::new(paths.part(p), m, it.r, *even_odd, &mut lines),
-                    What::Stroke(p, pen, m) if p.len() >= super::pen::LONG => long_stroke(&paths.copy(p), pen, m, it.r, &mut lines),
-                    What::Stroke(p, pen, m) => pen.outline(&paths.copy(p)).and_then(|u| Shape::new(u.segments(), m, it.r, false, &mut lines)),
+                    What::Stroke(p, pen, m) if p.len() >= super::pen::LONG => long_stroke(paths, p, pen, m, it.r, &mut lines),
+                    What::Stroke(p, pen, m) => pen.outline_piece(paths, p).and_then(|u| Shape::new(u.segments(), m, it.r, false, &mut lines)),
                     _ => continue,
                 };
                 it.what = shape.map_or(What::Nothing, |s| What::Shape(s, i as u32));
@@ -1050,23 +1070,37 @@ impl Item {
             }
         }
         let mut fine = std::mem::take(&mut k.fine);
+        let mut seen = std::mem::take(&mut k.seen);
         let mask = (self.through.mask != NONE).then(|| &q.masks[self.through.mask as usize]);
-        let mut seen: Vec<u8> = Vec::new();
         let under = q.under.filter(|_| self.through.under);
         // Coverage of some pixels of a row, given their place in the layer.
         let mut put = |x: usize, y: usize, n: usize, cov: Cov| {
             let ink = ink(x, y, n);
             let cov = match mask {
                 None => cov,
-                Some(m) => {
-                    seen.clear();
-                    match cov {
-                        Cov::Run(_, k) => seen.resize(n, k),
-                        Cov::Cells(c) => seen.extend_from_slice(&c[..n]),
+                Some(m) => match cov {
+                    Cov::Run(_, 255) => match m.slice(x, y, n) {
+                        Some(sl) => Cov::Cells(sl),
+                        None => {
+                            seen.clear();
+                            seen.resize(n, 255);
+                            m.cut(x, y, &mut seen);
+                            Cov::Cells(&seen)
+                        }
+                    },
+                    Cov::Run(_, k) => {
+                        seen.clear();
+                        seen.resize(n, k);
+                        m.cut(x, y, &mut seen);
+                        Cov::Cells(&seen)
                     }
-                    m.cut(x, y, &mut seen);
-                    Cov::Cells(&seen)
-                }
+                    Cov::Cells(c) => {
+                        seen.clear();
+                        seen.extend_from_slice(&c[..n]);
+                        m.cut(x, y, &mut seen);
+                        Cov::Cells(&seen)
+                    }
+                },
             };
             if blend != BlendMode::SourceOver {
                 let under = |x: usize, n: usize| under.map(|u| &u[(y * q.w + x) * 4..][..n * 4]);
@@ -1112,6 +1146,7 @@ impl Item {
             }
         }
         k.fine = fine;
+        k.seen = seen;
     }
 }
 

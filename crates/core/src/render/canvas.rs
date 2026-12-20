@@ -375,18 +375,55 @@ impl Canvas {
         };
         if let Some(sm) = smask {
             sm.data.wait();
-            for y in 0..lh {
-                let dy = y + l.rect.y;
-                for x in 0..lw {
-                    let dx = x + l.rect.x;
-                    let v = if dx >= sm.rect.x && dx < sm.rect.x + sm.rect.w && dy >= sm.rect.y && dy < sm.rect.y + sm.rect.h {
-                        sm.data()[((dy - sm.rect.y) * sm.rect.w + (dx - sm.rect.x)) as usize]
-                    } else {
-                        sm.outside
-                    };
-                    let o = (y * lw + x) as usize;
-                    data[o] = ((data[o] as u32 * v as u32 + 127) / 255) as u8;
+            let sm_data = sm.data();
+            let (lrx, lry) = (l.rect.x, l.rect.y);
+            let (smx, smy, smw, smh, outside) = (sm.rect.x, sm.rect.y, sm.rect.w, sm.rect.h, sm.outside);
+            let lw_u = lw as usize;
+            let x_lo = (smx - lrx).clamp(0, lw) as usize;
+            let x_hi = (smx + smw - lrx).clamp(0, lw) as usize;
+            let row_op = |(y, row): (usize, &mut [u8])| {
+                let dy = y as i32 + lry;
+                if dy < smy || dy >= smy + smh || x_lo >= x_hi {
+                    if outside == 0 {
+                        row.fill(0);
+                    } else if outside != 255 {
+                        let o = outside as u32;
+                        for d in row.iter_mut() {
+                            *d = div255(*d as u32 * o) as u8;
+                        }
+                    }
+                    return;
                 }
+                if x_lo > 0 {
+                    if outside == 0 {
+                        row[..x_lo].fill(0);
+                    } else if outside != 255 {
+                        let o = outside as u32;
+                        for d in &mut row[..x_lo] {
+                            *d = div255(*d as u32 * o) as u8;
+                        }
+                    }
+                }
+                let sm_off = ((dy - smy) * smw + (x_lo as i32 + lrx - smx)) as usize;
+                let src = &sm_data[sm_off..sm_off + (x_hi - x_lo)];
+                for (d, &v) in row[x_lo..x_hi].iter_mut().zip(src) {
+                    *d = div255(*d as u32 * v as u32) as u8;
+                }
+                if x_hi < lw_u {
+                    if outside == 0 {
+                        row[x_hi..].fill(0);
+                    } else if outside != 255 {
+                        let o = outside as u32;
+                        for d in &mut row[x_hi..] {
+                            *d = div255(*d as u32 * o) as u8;
+                        }
+                    }
+                }
+            };
+            if data.len() >= 16384 {
+                data.par_chunks_mut(lw_u).enumerate().for_each(row_op);
+            } else {
+                data.chunks_mut(lw_u).enumerate().for_each(row_op);
             }
         }
         let m = Arc::new(Mask::from_vec(data, tiny_skia::IntSize::from_wh(lw as u32, lh as u32).unwrap()).unwrap());
@@ -696,15 +733,40 @@ impl Canvas {
         }
         let (_, data) = l.pix.later(move |d| {
             let px = d.pix.data().as_chunks::<4>().0;
-            let mut data: Vec<u8> = if luminosity {
-                // The backdrop is already in the pixels: the layer was filled.
-                let part = |v: u8, k: f32| v as u32 * (k * 65536.0) as u32;
-                px.iter().map(|p| ((part(p[0], 0.3) + part(p[1], 0.59) + part(p[2], 0.11) + 32768 + 255) >> 16) as u8).collect()
-            } else {
-                px.iter().map(|p| p[3]).collect()
+            let mut data = vec![0u8; px.len()];
+            const K0: u32 = (0.3f32 * 65536.0) as u32;
+            const K1: u32 = (0.59f32 * 65536.0) as u32;
+            const K2: u32 = (0.11f32 * 65536.0) as u32;
+            let tr = transfer.as_deref();
+            let fill_chunk = |(dst, src): (&mut [u8], &[[u8; 4]])| {
+                match (luminosity, tr) {
+                    (true, Some(t)) => {
+                        for (o, p) in dst.iter_mut().zip(src) {
+                            let l = ((p[0] as u32 * K0 + p[1] as u32 * K1 + p[2] as u32 * K2 + 32768 + 255) >> 16) as usize;
+                            *o = t[l];
+                        }
+                    }
+                    (true, None) => {
+                        for (o, p) in dst.iter_mut().zip(src) {
+                            *o = ((p[0] as u32 * K0 + p[1] as u32 * K1 + p[2] as u32 * K2 + 32768 + 255) >> 16) as u8;
+                        }
+                    }
+                    (false, Some(t)) => {
+                        for (o, p) in dst.iter_mut().zip(src) {
+                            *o = t[p[3] as usize];
+                        }
+                    }
+                    (false, None) => {
+                        for (o, p) in dst.iter_mut().zip(src) {
+                            *o = p[3];
+                        }
+                    }
+                }
             };
-            if let Some(tr) = &transfer {
-                data.iter_mut().for_each(|v| *v = tr[*v as usize]);
+            if px.len() >= 16384 {
+                data.par_chunks_mut(16384).zip(px.par_chunks(16384)).for_each(fill_chunk);
+            } else {
+                fill_chunk((&mut data, px));
             }
             data
         });

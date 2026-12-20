@@ -383,6 +383,7 @@ pub struct Walk {
     edges: Vec<(u32, u32, u32)>,
     crossings: Crossings,
     pub fine: Fine,
+    pub seen: Vec<u8>,
 }
 
 thread_local! {
