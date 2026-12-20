@@ -18,6 +18,7 @@ pub struct Decoder {
     pub cancel: Cancel,
     pub images: Arc<Mutex<ImageCache>>,
     pub fonts: Arc<super::ahead::Fonts>,
+    pub cache: Arc<super::ResourceCache>,
     /// Those being decoded, or waiting to be drawn.
     now: Mutex<HashMap<ImageKey, Weak<Later>>>,
     todo: Mutex<Todo>,
@@ -73,6 +74,7 @@ pub trait Due: Send + Sync {
         if self.there() {
             return;
         }
+        super::fork::must_wait();
         if rayon::current_thread_index().is_none() {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             let c = Countdown::new(true, move || drop(tx.send(())));
@@ -164,8 +166,8 @@ pub fn after(these: &[Arc<dyn Due>], f: impl FnOnce() + Send + 'static) {
 }
 
 impl Decoder {
-    pub fn new(doc: Arc<Document>, images: Arc<Mutex<ImageCache>>, fonts: Arc<super::ahead::Fonts>, cancel: Cancel) -> Arc<Decoder> {
-        Arc::new(Decoder { doc, cancel, images, fonts, now: Default::default(), todo: Default::default() })
+    pub fn new(doc: Arc<Document>, cache: Arc<super::ResourceCache>, cancel: Cancel) -> Arc<Decoder> {
+        Arc::new(Decoder { doc, cancel, images: cache.images.clone(), fonts: cache.fonts.clone(), cache, now: Default::default(), todo: Default::default() })
     }
 
     /// The image of a stream, for at most `max` pixels.

@@ -10,6 +10,7 @@ mod ahead;
 pub(crate) use ahead::Ahead;
 mod annots;
 mod fill;
+mod fork;
 mod layers;
 mod later;
 mod pool;
@@ -282,12 +283,12 @@ pub fn page_matrix(page: &Page, scale: f64) -> (Matrix, u32, u32) {
 
 pub struct Renderer {
     pub doc: Arc<Document>,
-    pub cache: ResourceCache,
+    pub cache: Arc<ResourceCache>,
 }
 
 impl Renderer {
     pub fn new(doc: Arc<Document>) -> Self {
-        Renderer { doc, cache: ResourceCache::default() }
+        Renderer { doc, cache: Default::default() }
     }
 
     /// Render a page so that it fits `w` x `h` pixels exactly.
@@ -310,7 +311,7 @@ impl Renderer {
         {
             let check = || cancel.is_set();
             let mut it = interp::Interp::new(&self.doc, &self.cache, &mut canvas, m, &check);
-            it.images = Some(later::Decoder::new(self.doc.clone(), self.cache.images.clone(), self.cache.fonts.clone(), cancel.clone()));
+            it.images = Some(later::Decoder::new(self.doc.clone(), self.cache.clone(), cancel.clone()));
             it.run_page(page);
             it.draw_annotations(page);
         }
@@ -383,6 +384,35 @@ endobj".to_vec()).unwrap();
         let page = doc.pages.page(&doc, 0).unwrap();
         let r = Renderer::new(doc).render(&page, 8, 8, &Cancel::default()).unwrap();
         r.pixmap.data().as_chunks::<4>().0.to_vec()
+    }
+
+    /// A page with a form for `F` and one for `G`.
+    fn draw_with(page: &str, f: &str, g: &str) -> Vec<[u8; 4]> {
+        let form = |n: u32, more: &str, c: &str| format!("{n} 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 8 8] /Resources 9 0 R {more} /Length {} >> stream\n{c}\nendstream\nendobj\n", c.len());
+        draw(&format!("1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj
+3 0 obj << /Type /Page /MediaBox [0 0 8 8] /Resources 9 0 R /Contents 4 0 R >> endobj
+4 0 obj << /Length {} >> stream\n{page}\nendstream\nendobj
+{}{}9 0 obj << /XObject << /F 5 0 R /G 6 0 R >> /ExtGState << /M << /BM /Multiply >> >> >> endobj", page.len(), form(5, "/Group << /S /Transparency /K true >>", f), form(6, "/Group << /S /Transparency >>", g)))
+    }
+
+    #[test]
+    fn a_clip_goes_on_after_a_form() {
+        let px = draw_with("q 0 0 4 8 re W n /F Do 1 0 0 rg 0 0 8 8 re f Q", "0 g 0 0 1 1 re f", "");
+        assert_eq!((px[3], px[4]), (RED, WHITE));
+    }
+
+    /// Groups that need what is under them, with enough around them for
+    /// parts to be drawn apart.
+    #[test]
+    fn parts_see_what_is_under_them() {
+        let many = "1 0 0 rg 0 0 8 8 re f ".repeat(300);
+        let group = "/M gs 0 0 1 rg 0 0 4 8 re f 0 1 0 rg 4 0 4 8 re f";
+        for page in [format!("{many}/F Do {many}/F Do"), format!("{many}/F Do"), format!("/F Do {many} q /F Do Q 0 0 1 rg 0 0 1 1 re f")] {
+            let px = draw_with(&page, "/M gs /G Do", group);
+            // Red times blue, and times green.
+            assert_eq!((px[0], px[7]), ([0, 0, 0, 255], [0, 0, 0, 255]), "{}", &page[page.len() - 20..]);
+        }
     }
 
     const RED: [u8; 4] = [255, 0, 0, 255];

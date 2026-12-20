@@ -3,6 +3,7 @@
 
 use crate::object::{Dict, Object};
 use crate::parse::{is_regular, parse_num, Num, Parser};
+use crate::plan::{Atom, Kind, Place, Planner};
 use crate::render::{Piece, UPath};
 use std::io::Read;
 use std::sync::Arc;
@@ -295,12 +296,22 @@ pub trait OpStream {
     fn next_view<'a>(&'a mut self, args: &'a mut Vec<Object>, op: &'a mut [u8; 16]) -> Option<Op<'a>>;
 
     /// Called right after a `BI` operator.
-    fn inline_image(&mut self) -> Option<InlineImage>;
+    fn inline_image(&mut self) -> Option<Arc<InlineImage>>;
 
     /// What comes next, as far as it is known: once for each batch, before
     /// anything in it.
     fn coming(&mut self) -> Option<&OpBatch> {
         None
+    }
+
+    /// See [`PipedOps::segment`].
+    fn segment(&mut self, _light: &mut dyn FnMut(Ask) -> bool) -> Result<Segment, u32> {
+        Err(u32::MAX)
+    }
+
+    /// The operator it is at in its batch.
+    fn at(&self) -> u32 {
+        0
     }
 }
 
@@ -309,8 +320,8 @@ impl OpStream for ContentLexer<'_> {
         let n = self.next(args, op)?;
         Some(Op { op: &op[..n], args, path: None })
     }
-    fn inline_image(&mut self) -> Option<InlineImage> {
-        ContentLexer::inline_image(self)
+    fn inline_image(&mut self) -> Option<Arc<InlineImage>> {
+        ContentLexer::inline_image(self).map(Arc::new)
     }
 }
 
@@ -319,12 +330,16 @@ impl OpStream for ContentLexer<'_> {
 pub struct OpBatch {
     ops: Vec<(u8, [u8; 16], u32)>,
     args: Vec<Object>,
-    images: std::collections::VecDeque<Option<InlineImage>>,
+    images: Vec<Option<Arc<InlineImage>>>,
     /// Paths, whose places among the operators are marked with `PATH`.
     paths: UPath,
     pieces: Vec<Piece>,
-    /// How many XObjects are drawn.
-    pub xobjects: usize,
+    /// Where XObjects are drawn: how many operators there are up to there, and
+    /// where the name is in `args`.
+    dos: Vec<(u32, u32)>,
+    /// Whether colors are set by name, as patterns are.
+    patterns: bool,
+    plan: Planner,
     /// Where the names of its fonts are in `args`, each once or a few times.
     fonts: Vec<u32>,
 }
@@ -430,6 +445,17 @@ impl OpBatch {
         self.ops.len()
     }
 
+    /// How many XObjects it draws.
+    pub fn xobjects(&self) -> usize {
+        self.dos.len()
+    }
+
+    /// The names of those after operator `from` up to `to`.
+    fn xobjects_in(&self, from: u32, to: u32) -> impl Iterator<Item = &[u8]> {
+        let i = self.dos.partition_point(|d| d.0 <= from);
+        self.dos[i..].iter().take_while(move |d| d.0 <= to).filter_map(|d| self.args[d.1 as usize].as_name())
+    }
+
     /// Read operations into it, in place of what it had. True if those are
     /// the last.
     pub fn fill(&mut self, lex: &mut ContentLexer<'_>) -> bool {
@@ -437,8 +463,11 @@ impl OpBatch {
         self.args.clear();
         self.paths.clear();
         self.pieces.clear();
-        self.xobjects = 0;
+        self.dos.clear();
+        self.patterns = false;
         self.fonts.clear();
+        self.images.clear();
+        self.plan.clear();
         let mut op = [0u8; 16];
         // Path being put together. It has to start with a point: what goes
         // on from before is left to whoever knows what that was.
@@ -450,7 +479,11 @@ impl OpBatch {
                 break;
             }
             let start = self.args.len();
-            let Some(n) = lex.next_append(&mut self.args, &mut op) else { return self.close(open) };
+            let Some(n) = lex.next_append(&mut self.args, &mut op) else {
+                self.close(open);
+                self.plan.end();
+                return true;
+            };
             let name = &op[..n];
             if open.is_none() && matches!(name, b"m" | b"re") {
                 open = Some(self.paths.begin());
@@ -464,8 +497,9 @@ impl OpBatch {
             }
             self.ops.push((n as u8, op, (self.args.len() - start) as u32));
             match name {
-                b"BI" => self.images.push_back(lex.inline_image()),
-                b"Do" => self.xobjects += 1,
+                b"BI" => self.images.push(lex.inline_image().map(Arc::new)),
+                b"Do" if self.args.len() > start => self.dos.push((self.ops.len() as u32, start as u32)),
+                b"scn" | b"SCN" => self.patterns |= matches!(self.args.last(), Some(Object::Name(_))),
                 b"Tf" if start < self.args.len() => {
                     let known = |&i: &u32| self.args[i as usize].as_name() == self.args[start].as_name();
                     if !self.fonts.iter().rev().take(4).any(known) {
@@ -474,19 +508,44 @@ impl OpBatch {
                 }
                 _ => {}
             }
+            let weight = match name {
+                b"Do" => 16,
+                b"sh" | b"BI" => 32,
+                b"Tj" | b"TJ" | b"'" => 4,
+                _ => 1,
+            };
+            let first = self.args.get(start).and_then(|o| o.as_f64());
+            self.plan.add(name, false, first, weight, self.here());
         }
         self.close(open);
+        self.plan.end();
         false
     }
 
-    fn close(&mut self, open: Option<Piece>) -> bool {
+    /// Where it ends so far.
+    fn here(&self) -> Place {
+        Place { op: self.ops.len() as u32, arg: self.args.len() as u32, piece: self.pieces.len() as u32, image: self.images.len() as u32 }
+    }
+
+    /// Whether much of it can be drawn elsewhere.
+    pub fn parts(&self) -> bool {
+        self.atoms().iter().filter(|a| a.kind != Kind::Direct).map(|a| a.weight).sum::<u32>() >= LEAST
+    }
+
+    pub fn atoms(&self) -> &[Atom] {
+        &self.plan.atoms
+    }
+
+    fn close(&mut self, open: Option<Piece>) {
         if let Some(p) = open {
             let p = self.paths.piece(p);
+            let weight = 1 + p.len() as u32 / 8;
             // Before the operator that ended it, whose operands are in.
             self.pieces.push(p);
             self.ops.push((PATH, [0; 16], 0));
+            let arg = self.atoms().last().map_or(0, |a| a.end.arg);
+            self.plan.add(b"", true, None, weight, Place { arg, ..self.here() });
         }
-        true
     }
 
     fn op(&self, i: usize, args: std::ops::Range<usize>, piece: &mut usize) -> Op<'_> {
@@ -514,44 +573,155 @@ enum Batches<'a> {
     Sent(Pieces, std::collections::VecDeque<OpBatch>),
     Lexed(Option<ContentLexer<'a>>),
     Ahead(std::sync::Arc<crate::render::Ahead>),
+    /// Only what there is.
+    Part,
 }
 
 /// Operations read a batch at a time, so that what comes next can be seen.
 pub struct PipedOps<'a> {
     from: Batches<'a>,
-    cur: Option<OpBatch>,
+    cur: Option<Arc<OpBatch>>,
     /// How far it is through that batch, and where that ends.
-    i: usize,
-    end: usize,
-    a: usize,
-    piece: usize,
+    at: Place,
+    end: u32,
+    /// The step of its plan it is in, if it has got there.
+    atom: usize,
+}
+
+/// Part of a batch that can be drawn elsewhere.
+#[derive(Clone)]
+pub struct Segment {
+    pub batch: Arc<OpBatch>,
+    pub from: Place,
+    pub to: Place,
+    /// Its steps.
+    atoms: std::ops::Range<usize>,
+}
+
+/// What has to be known of a step to hand it over.
+pub enum Ask<'a> {
+    /// The operands of a `gs`.
+    State(&'a [Object]),
+    /// The name of one.
+    XObject(&'a [u8]),
+}
+
+/// With more XObjects than this in a batch, nobody asks about each.
+pub const MANY: usize = 64;
+
+/// About how much work to hand over at once, and how little is not worth it.
+const SEGMENT: u32 = 1024;
+const LEAST: u32 = 192;
+
+impl Segment {
+    /// What changes the state.
+    pub fn states(&self) -> impl Iterator<Item = Op<'_>> {
+        let b = &self.batch;
+        self.atoms.clone().filter(|&i| matches!(b.atoms()[i].kind, Kind::State | Kind::Gs)).map(move |i| {
+            let e = b.atoms()[i].end;
+            let n = b.ops[e.op as usize - 1].2;
+            b.op(e.op as usize - 1, (e.arg - n) as usize..e.arg as usize, &mut 0)
+        })
+    }
+
+    /// The names of XObjects it draws.
+    pub fn xobjects(&self) -> impl Iterator<Item = &[u8]> {
+        self.batch.xobjects_in(self.from.op, self.to.op)
+    }
+
+    /// The names of patterns, each time one is chosen.
+    pub fn patterns(&self) -> impl Iterator<Item = &[u8]> {
+        self.ops(self.batch.patterns).filter(|o| matches!(o.0, b"scn" | b"SCN")).filter_map(|o| o.1.last()?.as_name())
+    }
+
+    /// All of its operators but for paths, if `any`.
+    fn ops(&self, any: bool) -> impl Iterator<Item = (&[u8], &[Object])> {
+        let b = &self.batch;
+        let mut arg = self.from.arg as usize;
+        let ops = if any { &b.ops[self.from.op as usize..self.to.op as usize] } else { &[] };
+        ops.iter().filter(|o| o.0 != PATH).map(move |(n, op, args)| {
+            let first = arg;
+            arg += *args as usize;
+            (&op[..*n as usize], &b.args[first..arg])
+        })
+    }
 }
 
 impl<'a> PipedOps<'a> {
     pub fn new(pieces: Pieces) -> Self {
-        PipedOps { from: Batches::Sent(pieces, Default::default()), cur: None, i: 0, end: 0, a: 0, piece: 0 }
+        PipedOps { from: Batches::Sent(pieces, Default::default()), cur: None, at: Place::default(), end: 0, atom: 0 }
     }
 
     /// Being read on another thread.
     pub(crate) fn ahead(a: std::sync::Arc<crate::render::Ahead>) -> Self {
-        PipedOps { from: Batches::Ahead(a), cur: None, i: 0, end: 0, a: 0, piece: 0 }
+        PipedOps { from: Batches::Ahead(a), cur: None, at: Place::default(), end: 0, atom: 0 }
     }
 
     /// Lex on this thread.
     pub fn lexing(lex: ContentLexer<'a>) -> Self {
-        PipedOps { from: Batches::Lexed(Some(lex)), cur: None, i: 0, end: 0, a: 0, piece: 0 }
+        PipedOps { from: Batches::Lexed(Some(lex)), cur: None, at: Place::default(), end: 0, atom: 0 }
+    }
+
+    pub fn part(s: &Segment) -> Self {
+        PipedOps { from: Batches::Part, cur: Some(s.batch.clone()), at: s.from, end: s.to.op, atom: 0 }
+    }
+
+    /// What comes next, if it can be drawn elsewhere and is enough for that.
+    /// It goes on after it. `light` tells if a `gs` is, or an XObject. If
+    /// there is none, it says from which operator on there may be one.
+    fn next_segment(&mut self, light: &mut dyn FnMut(Ask) -> bool) -> Result<Segment, u32> {
+        let Some(b) = self.cur.as_ref().filter(|_| !matches!(self.from, Batches::Part) && self.at.op < self.end) else { return Err(0) };
+        let atoms = b.atoms();
+        while atoms.get(self.atom).is_some_and(|a| a.end.op <= self.at.op) {
+            self.atom += 1;
+        }
+        // Where a step begins, or nowhere.
+        let before = self.atom.checked_sub(1).map(|i| &atoms[i]);
+        if before.map_or(0, |a| a.end.op) != self.at.op || before.is_some_and(|a| a.open) {
+            return Err(atoms.iter().skip(self.atom).find(|a| !a.open).map_or(self.end, |a| a.end.op));
+        }
+        let few = b.dos.len() <= MANY;
+        let (mut weight, mut states, mut good) = (0, 0, None);
+        let (mut from, mut upto) = (self.at.op, self.end);
+        for (i, a) in atoms.iter().enumerate().skip(self.atom) {
+            let here = std::mem::replace(&mut from, a.end.op);
+            let fits = match a.kind {
+                Kind::Direct => false,
+                Kind::Gs => light(Ask::State(&b.args[a.end.arg as usize - b.ops[a.end.op as usize - 1].2 as usize..a.end.arg as usize])),
+                Kind::Skip => !few || b.xobjects_in(here, a.end.op).all(|n| light(Ask::XObject(n))),
+                Kind::State => true,
+            };
+            if !fits {
+                upto = a.end.op;
+                break;
+            }
+            // Changes of state are gone through here as well.
+            if a.kind == Kind::Skip { weight += a.weight } else { states += a.weight }
+            if !a.open {
+                good = Some((i, weight, states));
+                if weight + states >= SEGMENT {
+                    upto = a.end.op;
+                    break;
+                }
+            }
+        }
+        let Some((last, ..)) = good.filter(|g| g.1 >= LEAST && g.1 >= 2 * g.2) else { return Err(upto) };
+        let s = Segment { batch: b.clone(), from: self.at, to: atoms[last].end, atoms: self.atom..last + 1 };
+        (self.at, self.atom) = (s.to, last + 1);
+        Ok(s)
     }
 
     /// Get another batch if this one is over.
     #[inline(always)]
     fn load(&mut self) -> Option<()> {
-        if self.i < self.end { Some(()) } else { self.load_next() }
+        if self.at.op < self.end { Some(()) } else { self.load_next() }
     }
 
     #[cold]
     fn load_next(&mut self) -> Option<()> {
-        while self.i >= self.end {
-            self.cur = Some(match &mut self.from {
+        while self.at.op >= self.end {
+            self.cur = Some(Arc::new(match &mut self.from {
+                Batches::Part => return None,
                 Batches::Sent(rx, ready) => {
                     let mut next = || rx.recv().ok()?.recv().ok();
                     while ready.is_empty() {
@@ -574,17 +744,16 @@ impl<'a> PipedOps<'a> {
                 }
                 Batches::Ahead(a) => a.next()?,
                 Batches::Lexed(lex) => {
-                    let mut b = self.cur.take().or_else(|| SPARE.with_borrow_mut(|s| s.pop())).unwrap_or_default();
+                    let mut b = self.cur.take().and_then(Arc::into_inner).or_else(|| SPARE.with_borrow_mut(|s| s.pop())).unwrap_or_default();
                     if b.fill(lex.as_mut()?) {
                         *lex = None;
                     }
                     b
                 }
-            });
-            self.end = self.cur.as_ref().map_or(0, |b| b.ops.len());
-            self.i = 0;
-            self.a = 0;
-            self.piece = 0;
+            }));
+            self.end = self.cur.as_ref().map_or(0, |b| b.ops.len() as u32);
+            self.at = Place::default();
+            self.atom = 0;
         }
         Some(())
     }
@@ -597,7 +766,7 @@ thread_local! {
 
 impl Drop for PipedOps<'_> {
     fn drop(&mut self) {
-        let Some(mut b) = self.cur.take().filter(|b| b.args.capacity() < 1 << 16 && matches!(self.from, Batches::Lexed(_))) else { return };
+        let Some(mut b) = self.cur.take().and_then(Arc::into_inner).filter(|b| b.args.capacity() < 1 << 16 && matches!(self.from, Batches::Lexed(_))) else { return };
         b.args.clear();
         b.images.clear();
         // The thread may be ending.
@@ -614,23 +783,36 @@ impl OpStream for PipedOps<'_> {
     fn next_view<'a>(&'a mut self, _: &'a mut Vec<Object>, _: &'a mut [u8; 16]) -> Option<Op<'a>> {
         self.load()?;
         let batch = self.cur.as_ref()?;
-        let (i, start) = (self.i, self.a);
-        self.i += 1;
-        self.a += batch.ops[i].2 as usize;
-        Some(batch.op(i, start..self.a, &mut self.piece))
+        let (i, start) = (self.at.op as usize, self.at.arg as usize);
+        self.at.op += 1;
+        self.at.arg += batch.ops[i].2;
+        let mut piece = self.at.piece as usize;
+        let op = batch.op(i, start..self.at.arg as usize, &mut piece);
+        self.at.piece = piece as u32;
+        Some(op)
     }
 
-    fn inline_image(&mut self) -> Option<InlineImage> {
-        self.cur.as_mut()?.images.pop_front().flatten()
+    fn inline_image(&mut self) -> Option<Arc<InlineImage>> {
+        self.at.image += 1;
+        self.cur.as_ref()?.images.get(self.at.image as usize - 1)?.clone()
     }
 
     #[inline(always)]
     fn coming(&mut self) -> Option<&OpBatch> {
-        if self.i != 0 && self.i < self.end {
+        if self.at.op != 0 && self.at.op < self.end || matches!(self.from, Batches::Part) {
             return None;
         }
         self.load()?;
-        self.cur.as_ref()
+        self.cur.as_deref()
+    }
+
+    fn segment(&mut self, light: &mut dyn FnMut(Ask) -> bool) -> Result<Segment, u32> {
+        self.next_segment(light)
+    }
+
+    #[inline(always)]
+    fn at(&self) -> u32 {
+        self.at.op
     }
 }
 

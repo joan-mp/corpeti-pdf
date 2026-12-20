@@ -14,6 +14,7 @@ mod icc;
 pub mod image;
 pub mod inflate;
 mod jpeg;
+pub(crate) mod plan;
 pub mod nav;
 pub mod object;
 pub mod pages;

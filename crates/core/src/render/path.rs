@@ -126,6 +126,16 @@ impl UPath {
     pub fn copy(&self, p: &Piece) -> UPath {
         UPath { verbs: self.verbs[p.verbs.clone()].to_vec(), points: self.points[p.points.clone()].to_vec(), ..Default::default() }
     }
+    /// Put all paths of another one behind; moves pieces of it to where they
+    /// are now.
+    pub fn join(&mut self, o: &UPath) -> impl Fn(&mut Piece) + use<> {
+        let (v, p) = (self.verbs.len(), self.points.len());
+        self.append_all(o);
+        move |q| {
+            q.verbs = q.verbs.start + v..q.verbs.end + v;
+            q.points = q.points.start + p..q.points.end + p;
+        }
+    }
     /// Put all of another path behind.
     pub fn append_all(&mut self, p: &UPath) {
         self.verbs.extend_from_slice(&p.verbs);

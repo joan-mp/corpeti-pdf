@@ -67,7 +67,7 @@ impl Clip {
 
     /// The part of `self` inside `path`, which lies within `rect`.
     pub fn cut(self: &Arc<Clip>, path: UPath, m: Matrix, even_odd: bool, soft: bool, rect: IRect) -> Arc<Clip> {
-        let (steps, chain) = if self.is_whole() || self.settled.load(Ordering::Relaxed) { (1, 0) } else { (self.steps + 1, self.chain) };
+        let (steps, chain) = if self.settled.load(Ordering::Relaxed) { (1, 0) } else { (self.steps + 1, self.chain) };
         let lines = path.len() * 8;
         let mut c = Self::new(rect.intersect(&self.rect), self.size);
         c.parent = Mutex::new(Some(self.clone()));
@@ -99,12 +99,17 @@ impl Clip {
         self.steps > MAX_STEPS || self.chain > MAX_CHAIN
     }
 
-    /// Whether to work it out for the whole layer, so that others can start
-    /// from there: chains must not grow for ever.
-    pub fn settles(&self) -> bool {
-        if self.far() {
+    /// Have it worked out for the whole layer if there is much before it, so
+    /// that others can start from there: chains must not grow for ever.
+    /// Only for what it takes to draw, if not for `steps` too.
+    pub fn settle(&self, steps: bool) {
+        if self.chain > MAX_CHAIN || steps && self.steps > MAX_STEPS {
             self.settled.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Whether that is to be done now.
+    pub fn settles(&self) -> bool {
         self.settled.load(Ordering::Relaxed) && !self.is_whole()
     }
 

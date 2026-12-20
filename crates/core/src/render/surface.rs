@@ -15,7 +15,8 @@ use super::GlyphMask;
 use crate::geom::Matrix;
 use rayon::prelude::*;
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tiny_skia::{BlendMode, Mask, Pixmap};
 
@@ -93,6 +94,13 @@ pub enum Veil {
 }
 
 impl Veil {
+    fn bytes(&self) -> usize {
+        match self {
+            Veil::Whole(m) => m.data().len(),
+            Veil::Soft(m, _) => m.rect.w as usize * m.rect.h as usize,
+        }
+    }
+
     fn same(&self, o: &Veil) -> bool {
         match (self, o) {
             (Veil::Whole(a), Veil::Whole(b)) => Arc::ptr_eq(a, b),
@@ -156,7 +164,57 @@ pub struct Surface {
     /// What is under a layer that does not hide it, of the same size. For
     /// other blend modes than the normal one.
     pub under: Option<Arc<Soon<Pixmap>>>,
+    /// What comes after `waiting`, when some of it is made elsewhere.
+    parts: VecDeque<Part>,
+    /// There were any. From then on nothing must depend on when they come.
+    parted: bool,
+    /// Nothing is drawn, only kept: for somebody else to go on with.
+    record: Option<Vec<Waiting>>,
 }
+
+enum Part {
+    Elsewhere(Arc<dyn Drawing>),
+    /// Batches, which must end where they do but for the last one.
+    Here(Vec<Waiting>),
+}
+
+/// A part of what is drawn on a surface, made on another core.
+pub trait Drawing: Send + Sync {
+    fn there(&self) -> bool;
+    /// Waits for it, or makes it. None if it needs what is under it.
+    fn take(&self) -> Option<Record>;
+    /// Draw it on what is under it.
+    fn draw_on(&self, s: Surface) -> Surface;
+}
+
+/// What was drawn on a surface that only keeps that.
+#[derive(Default)]
+pub struct Record {
+    batches: Vec<Waiting>,
+    part: IRect,
+}
+
+/// Parts to wait for at once.
+const PARTS: usize = 64;
+
+/// For addresses, which are different enough.
+#[derive(Default, Clone, Copy)]
+struct ByAddress(u64);
+
+impl std::hash::Hasher for ByAddress {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, _: &[u8]) {
+        unreachable!()
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.0 = (v as u64 >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+/// Bytes, and lines.
+type Held = HashMap<usize, (usize, usize), std::hash::BuildHasherDefault<ByAddress>>;
 
 /// The next one takes the picture, and whoever queues what else is left.
 #[derive(Default)]
@@ -185,8 +243,8 @@ struct Waiting {
     clips: Vec<Arc<Clip>>,
     /// Lines of clips nothing was drawn with yet.
     pending: usize,
-    /// Pictures there are, by address, and bytes of these and masks.
-    held: std::collections::HashSet<usize>,
+    /// Pictures and clips there are, by address, and bytes of these and masks.
+    held: Held,
     pixels: usize,
     /// What has to be there first.
     due: Vec<Arc<dyn Due>>,
@@ -202,7 +260,97 @@ thread_local! {
 
 impl Surface {
     pub fn new(pix: Pixmap) -> Surface {
-        Surface { size: (pix.width(), pix.height()), part: IRect { x: 0, y: 0, w: 0, h: 0 }, pix: Some(pix), waiting: Waiting::default(), busy: VecDeque::new(), spare: Waiting::default(), under: None }
+        Surface { size: (pix.width(), pix.height()), part: IRect { x: 0, y: 0, w: 0, h: 0 }, pix: Some(pix), waiting: Waiting::default(), busy: VecDeque::new(), spare: Waiting::default(), under: None, parts: VecDeque::new(), parted: false, record: None }
+    }
+
+    /// One that keeps what is drawn, of the size of another one.
+    pub fn recording(size: (u32, u32)) -> Surface {
+        Surface { size, part: IRect { x: 0, y: 0, w: 0, h: 0 }, pix: None, waiting: Waiting::default(), busy: VecDeque::new(), spare: Waiting::default(), under: None, parts: VecDeque::new(), parted: false, record: Some(Vec::new()) }
+    }
+
+    pub fn into_record(mut self) -> Record {
+        self.gather(true);
+        let mut batches = self.record.take().unwrap();
+        batches.push(self.waiting);
+        Record { batches, part: self.part }
+    }
+
+    /// Go on after something drawn elsewhere.
+    pub fn add(&mut self, d: Arc<dyn Drawing>) {
+        self.parted = true;
+        self.parts.push_back(Part::Elsewhere(d));
+        self.gather(false);
+    }
+
+    /// Where to put what is drawn now. If there were parts, always apart from
+    /// them: batches must not depend on how many of these are there by now.
+    fn now<'a>(parts: &'a mut VecDeque<Part>, waiting: &'a mut Waiting, apart: bool) -> &'a mut Waiting {
+        if !apart {
+            return waiting;
+        }
+        if !matches!(parts.back(), Some(Part::Here(_))) {
+            parts.push_back(Part::Here(vec![Waiting::default()]));
+        }
+        match parts.back_mut() {
+            Some(Part::Here(v)) => v.last_mut().unwrap(),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Queue the parts that are there, up to the first one that is not; or
+    /// all of them. When that is makes no difference for the picture.
+    fn gather(&mut self, all: bool) {
+        while let Some(p) = self.parts.front() {
+            let ready = match p {
+                Part::Elsewhere(d) => d.there(),
+                // The last one goes on.
+                Part::Here(_) => self.parts.len() > 1,
+            };
+            if !all && !ready && self.parts.len() <= PARTS {
+                return;
+            }
+            let batches = match self.parts.pop_front().unwrap() {
+                Part::Here(v) => v,
+                Part::Elsewhere(d) => {
+                    let Some(r) = d.take() else {
+                        let rest = std::mem::take(&mut self.parts);
+                        let it = std::mem::replace(self, Surface::recording(self.size));
+                        *self = d.draw_on(it);
+                        self.parts.extend(rest);
+                        continue;
+                    };
+                    self.part = self.part.unite(&r.part);
+                    r.batches
+                }
+            };
+            let n = batches.len();
+            for (i, b) in batches.into_iter().enumerate() {
+                self.waiting.join(b);
+                if i + 1 < n {
+                    self.end_batch();
+                } else if self.record.is_none() && self.waiting.full() {
+                    self.send();
+                }
+            }
+        }
+    }
+
+    fn end_batch(&mut self) {
+        match &mut self.record {
+            Some(r) => r.push(std::mem::take(&mut self.waiting)),
+            None => self.send(),
+        }
+    }
+
+    /// What is drawn from now on is another batch.
+    fn split(&mut self) {
+        if let Some(c) = Self::now(&mut self.parts, &mut self.waiting, self.parted).clips.last() {
+            c.settle(!self.parted && self.record.is_none());
+        }
+        match self.parts.back_mut() {
+            Some(Part::Here(v)) => v.push(Waiting::default()),
+            _ => self.end_batch(),
+        }
     }
 
     pub fn width(&self) -> u32 {
@@ -220,6 +368,7 @@ impl Surface {
     }
 
     fn done(&mut self) -> &mut Pixmap {
+        self.gather(true);
         self.wait();
         for i in self.waiting.due.drain(..) {
             i.wait();
@@ -237,6 +386,7 @@ impl Surface {
     /// Finish it on other cores, and make something of it. Also gives the
     /// part that was drawn on.
     pub fn later<T: Send + Sync + 'static>(mut self, make: impl FnOnce(Drawn) -> T + Send + 'static) -> (IRect, Arc<Soon<T>>) {
+        self.gather(true);
         let part = self.part;
         let mut w = std::mem::take(&mut self.waiting);
         let mut due = std::mem::take(&mut w.due);
@@ -283,7 +433,9 @@ impl Surface {
         }
         let mut w = std::mem::replace(&mut self.waiting, std::mem::take(&mut self.spare));
         // Clips that come from it know from now on.
-        w.clips.last().map(|c| c.settles());
+        if let Some(c) = w.clips.last() {
+            c.settle(!self.parted && self.record.is_none());
+        }
         let before = self.busy.back().map(|b| b.0.clone());
         let pix = self.pix.take();
         let mut due = std::mem::take(&mut w.due);
@@ -318,16 +470,24 @@ impl Surface {
     /// The part `r` as it is now, on top of what is under the layer if that
     /// is given; only the latter if `bare`.
     pub fn copy(&mut self, r: IRect, under: Option<Arc<Soon<Pixmap>>>, bare: bool) -> Arc<Soon<Pixmap>> {
+        if self.record.is_some() {
+            super::fork::give_up();
+        }
         let to = Arc::new(Soon::default());
-        self.waiting.due.extend(under.clone().map(|u| u as Arc<dyn Due>));
-        self.waiting.copies.push(Copy { r, under, bare, to: to.clone() });
-        self.send();
+        let w = Self::now(&mut self.parts, &mut self.waiting, self.parted);
+        w.due.extend(under.clone().map(|u| u as Arc<dyn Due>));
+        w.copies.push(Copy { r, under, bare, to: to.clone() });
+        self.split();
+        // Somebody may wait for it before anything else is drawn here.
+        if self.parted {
+            self.gather(true);
+        }
         to
     }
 
     /// Queue a filled path. `m` maps to layer pixels; `r` is the part to draw.
     pub fn fill(&mut self, path: &UPath, m: &Matrix, r: IRect, even_odd: bool, ink: Paint, through: Through) {
-        let paths = &mut self.waiting.paths;
+        let paths = &mut Self::now(&mut self.parts, &mut self.waiting, self.parted).paths;
         let from = paths.begin();
         paths.append_all(path);
         let piece = paths.piece(from);
@@ -337,7 +497,7 @@ impl Surface {
 
     /// Queue a stroke; `m` takes its outline to layer pixels.
     pub fn stroke(&mut self, path: &UPath, pen: Arc<Pen>, m: &Matrix, r: IRect, ink: Paint, through: Through) {
-        let paths = &mut self.waiting.paths;
+        let paths = &mut Self::now(&mut self.parts, &mut self.waiting, self.parted).paths;
         let from = paths.begin();
         paths.append_all(path);
         let piece = paths.piece(from);
@@ -360,7 +520,7 @@ impl Surface {
     fn push(&mut self, mut item: Item, through: Through, cost: usize) {
         self.part = self.part.unite(&item.r);
         item.through.blend = through.blend;
-        let w = &mut self.waiting;
+        let w = Self::now(&mut self.parts, &mut self.waiting, self.parted);
         if let (true, Some(u)) = (through.blend != BlendMode::SourceOver, &self.under) {
             item.through.under = true;
             if w.under.is_none() {
@@ -371,13 +531,10 @@ impl Surface {
         if let Some(m) = through.mask {
             let known = w.masks.iter().rposition(|k| k.same(&m));
             item.through.mask = known.unwrap_or_else(|| {
-                w.pixels += match &m {
-                    Veil::Whole(m) => m.data().len(),
-                    Veil::Soft(m, _) => {
-                        w.due.push(m.data.clone());
-                        m.rect.w as usize * m.rect.h as usize
-                    }
-                };
+                w.pixels += m.bytes();
+                if let Veil::Soft(m, _) = &m {
+                    w.due.push(m.data.clone());
+                }
                 w.masks.push(m);
                 w.masks.len() - 1
             }) as u32;
@@ -386,8 +543,7 @@ impl Surface {
             if !w.clips.last().is_some_and(|l| Arc::ptr_eq(l, &c)) {
                 w.cost += 2000;
                 // Its lines are made once, however often it comes back.
-                if w.held.insert(Arc::as_ptr(&c) as usize) {
-                    w.pending += c.lines;
+                if w.hold(Arc::as_ptr(&c) as usize, 0, c.lines) {
                     w.cost += c.lines * 20;
                 }
                 w.clips.push(c);
@@ -397,7 +553,7 @@ impl Surface {
         if let What::Glyph(g) = &item.what {
             // Not those that are kept for text anyway.
             if g.cov.len() > 1 << 16 {
-                w.pixels += g.cov.len();
+                w.hold(Arc::as_ptr(g) as usize, g.cov.len(), 0);
             }
         }
         let px = match &item.ink {
@@ -406,19 +562,23 @@ impl Surface {
             Paint::Image(i) => Some(&i.px),
         };
         if let Paint::Later(i, _) = &item.ink {
-            if w.held.insert(Arc::as_ptr(i) as usize) {
-                w.pixels += i.bytes;
+            if w.hold(Arc::as_ptr(i) as usize, i.bytes, 0) {
                 w.due.push(i.clone());
             }
         }
         // The same image may be drawn many times.
-        if let Some(px) = px.filter(|px| w.held.insert(Arc::as_ptr(px).cast::<()>() as usize)) {
-            w.pixels += px.bytes();
+        if let Some(px) = px.filter(|px| w.hold(Arc::as_ptr(px).cast::<()>() as usize, px.bytes(), 0)) {
             w.due.extend(px.due());
         }
         w.items.push(item);
         w.cost += cost;
-        if w.paths.len() + w.pending > MAX_LINES || w.items.len() >= MAX_ITEMS || w.masks.len() > MAX_MASKS || w.pixels > MAX_PIXELS {
+        if self.record.is_some() || !w.full() {
+            return;
+        }
+        if self.parted {
+            self.parts.push_back(Part::Here(vec![Waiting::default()]));
+            self.gather(false);
+        } else {
             self.send();
         }
     }
@@ -427,13 +587,61 @@ impl Surface {
     pub fn clipped(&mut self, c: &Arc<Clip>) {
         // Even if nothing is drawn.
         if c.chain > MAX_CHAIN {
-            self.waiting.clips.push(c.clone());
-            self.send();
+            Self::now(&mut self.parts, &mut self.waiting, self.parted).clips.push(c.clone());
+            self.split();
         }
     }
 }
 
 impl Waiting {
+    fn full(&self) -> bool {
+        self.paths.len() + self.pending > MAX_LINES || self.items.len() >= MAX_ITEMS || self.masks.len() > MAX_MASKS || self.pixels > MAX_PIXELS
+    }
+
+    /// Whether it did not have that yet.
+    fn hold(&mut self, what: usize, bytes: usize, lines: usize) -> bool {
+        let Entry::Vacant(e) = self.held.entry(what) else { return false };
+        e.insert((bytes, lines));
+        self.pixels += bytes;
+        self.pending += lines;
+        true
+    }
+
+    /// Put what waits in another one behind.
+    fn join(&mut self, mut o: Waiting) {
+        let shift = self.paths.join(&o.paths);
+        let clips = self.clips.len() as u32;
+        let masks: Vec<u32> = o.masks.drain(..).map(|m| {
+            let known = self.masks.iter().rposition(|k| k.same(&m));
+            known.unwrap_or_else(|| {
+                self.pixels += m.bytes();
+                self.masks.push(m);
+                self.masks.len() - 1
+            }) as u32
+        }).collect();
+        self.items.reserve(o.items.len());
+        for mut it in o.items.drain(..) {
+            if let What::Path(p, ..) | What::Stroke(p, ..) = &mut it.what {
+                shift(p);
+            }
+            if it.through.clip != NONE {
+                it.through.clip += clips;
+            }
+            if it.through.mask != NONE {
+                it.through.mask = masks[it.through.mask as usize];
+            }
+            self.items.push(it);
+        }
+        self.clips.append(&mut o.clips);
+        for (k, (bytes, lines)) in o.held.drain() {
+            self.hold(k, bytes, lines);
+        }
+        self.due.append(&mut o.due);
+        self.copies.append(&mut o.copies);
+        self.under = self.under.take().or(o.under.take());
+        self.cost += o.cost;
+    }
+
     fn draw(&mut self, pix: &mut Pixmap) {
         let lines = self.lines();
         self.paint(pix, lines);

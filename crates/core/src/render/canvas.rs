@@ -8,13 +8,13 @@ use super::pool;
 use super::path::UPath;
 use super::pen::Pen;
 use super::sample::{Coming, Image, Place, Texels};
-use super::surface::{Paint as Ink, Picture, Surface, Through, Veil};
+use super::surface::{Drawing, Paint as Ink, Picture, Surface, Through, Veil};
 use crate::geom::Matrix;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tiny_skia::{BlendMode, FillRule, Mask, Pixmap, PixmapPaint, Transform};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IRect {
     pub x: i32,
     pub y: i32,
@@ -155,11 +155,37 @@ impl Layer {
 
 pub struct Canvas {
     layers: Vec<Layer>,
+    page: IRect,
     next_id: u64,
     /// Cached combined mask: (layer index, clip id, smask id) -> mask.
     combo: Option<((usize, u64, u64), Arc<Mask>)>,
     /// Keep clips as their bounding boxes: enough where nothing is drawn.
     pub(super) boxes: bool,
+}
+
+/// What a canvas for a part of the page begins with.
+pub struct Seed {
+    page: IRect,
+    rect: IRect,
+    size: (u32, u32),
+    clip: ClipState,
+    next_id: u64,
+}
+
+impl Seed {
+    /// One that only keeps what is drawn, if not given a surface.
+    pub fn canvas(&self, on: Option<Surface>) -> Canvas {
+        if let Some(c) = &self.clip.path {
+            c.keep();
+        }
+        Canvas {
+            page: self.page,
+            layers: vec![Layer { known: Known::default(), pix: on.unwrap_or_else(|| Surface::recording(self.size)), rect: self.rect, kind: LayerKind::Page, clips: vec![self.clip.clone()], parent_clip_depth: 0, knockout: false, backdrop: None, shape: None }],
+            next_id: self.next_id,
+            combo: None,
+            boxes: false,
+        }
+    }
 }
 
 impl Canvas {
@@ -170,6 +196,7 @@ impl Canvas {
         }
         let rect = IRect { x: 0, y: 0, w: w as i32, h: h as i32 };
         Some(Canvas {
+            page: rect,
             layers: vec![Layer { known: Known::default(), pix: Surface::new(pix), rect, kind: LayerKind::Page, clips: vec![ClipState { rect, path: None, id: 0 }], parent_clip_depth: 0, knockout: false, backdrop: None, shape: None }],
             next_id: 1,
             combo: None,
@@ -187,7 +214,28 @@ impl Canvas {
     }
 
     pub fn page_rect(&self) -> IRect {
-        self.layers[0].rect
+        self.page
+    }
+
+    /// Whether what comes next can be drawn apart from what there is: it
+    /// must not depend on that.
+    pub fn parts(&self) -> bool {
+        !self.boxes && !self.special() && self.top().isolated()
+    }
+
+    /// Somewhere to draw what comes next. Not two of them at once have the
+    /// same `number`.
+    pub fn seed(&self, number: u64) -> Seed {
+        let l = self.top();
+        Seed { page: self.page, rect: l.rect, size: (l.pix.width(), l.pix.height()), clip: l.clips.last().unwrap().clone(), next_id: number << 32 }
+    }
+
+    pub fn add(&mut self, d: Arc<dyn Drawing>) {
+        self.layers.last_mut().unwrap().pix.add(d);
+    }
+
+    pub fn into_surface(mut self) -> Surface {
+        self.layers.swap_remove(0).pix
     }
 
     fn top(&self) -> &Layer {
@@ -210,13 +258,6 @@ impl Canvas {
             p.keep();
         }
         l.clips.push(c);
-    }
-
-    pub fn restore(&mut self) {
-        let l = self.layers.last_mut().unwrap();
-        if l.clips.len() > 1 {
-            l.clips.pop();
-        }
     }
 
     pub fn clip_depth(&self) -> usize {
@@ -633,7 +674,7 @@ impl Canvas {
     /// Begin a transparency group (or a soft-mask build) covering `bounds`.
     pub fn push_layer(&mut self, bounds: IRect, kind: LayerKind) {
         let clip = self.clip_rect();
-        let rect = bounds.intersect(&clip).intersect(&self.layers[0].rect);
+        let rect = bounds.intersect(&clip).intersect(&self.page);
         let rect = if rect.is_empty() { IRect { x: 0, y: 0, w: 1, h: 1 } } else { rect };
         let mut pix = pool::take(rect.w as u32, rect.h as u32).unwrap();
         if let LayerKind::MaskBuild { luminosity: true, backdrop, .. } = &kind {

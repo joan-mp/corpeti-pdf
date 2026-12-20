@@ -1,13 +1,14 @@
 //! Content stream interpreter: graphics state machine driving the canvas.
 
 use super::ahead::Ahead;
+use super::fork;
 use super::canvas::{Canvas, IRect, LayerKind, SoftMask};
 use super::pen::Pen;
 use super::path::{Seg, UPath};
 use super::sample::Texels;
 use super::ResourceCache;
 use crate::color::ColorSpace;
-use crate::content::{ContentLexer, OpStream};
+use crate::content::{Ask, ContentLexer, OpStream, MANY};
 use crate::document::Document;
 use crate::font::{Font, Kind as FontKind};
 use crate::function::Function;
@@ -17,7 +18,9 @@ use crate::image::{decode_image, DecodedImage, ImageSource};
 use crate::object::{Dict, ObjRef, Object, Stream};
 use crate::pages::Page;
 use crate::shading::{self, Shading};
+use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use tiny_skia::{BlendMode, FillRule, Paint, PathBuilder, Pixmap, Transform};
 
@@ -27,6 +30,8 @@ struct PageContents<'a> {
     doc: &'a Document,
     streams: std::slice::Iter<'a, Arc<Stream>>,
     current: Option<Box<dyn std::io::Read + Send + 'a>>,
+    /// What is read is used faster than one core can decode it.
+    fast: bool,
 }
 
 impl std::io::Read for PageContents<'_> {
@@ -42,17 +47,48 @@ impl std::io::Read for PageContents<'_> {
             self.current = None;
         }
         let Some(stream) = self.streams.next() else { return Ok(0) };
-        self.current = Some(self.doc.stream_reader(stream).0);
+        self.current = Some(if self.fast { self.doc.stream_reader_eager(stream) } else { self.doc.stream_reader(stream).0 });
         buf[0] = b'\n'; // separate tokens across streams
         Ok(1)
     }
 }
 
 const MAX_DEPTH: u32 = 64;
+const GLYPHS: usize = 256;
+/// Encoded bytes of forms too large for a part of a page.
+const HEAVY: usize = 16 << 10;
+
+/// Something shared by parts that are drawn at once. Each counts its own
+/// references: cores that count the same ones wait for each other, and the
+/// state is copied and dropped with every `q` and `Q`.
+struct Near<T>(Arc<Arc<T>>);
+
+impl<T> Near<T> {
+    fn new(v: Arc<T>) -> Self {
+        Near(Arc::new(v))
+    }
+    /// The same for somebody else.
+    fn apart(&self) -> Self {
+        Self::new(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Clone for Near<T> {
+    fn clone(&self) -> Self {
+        Near(self.0.clone())
+    }
+}
+
+impl<T> std::ops::Deref for Near<T> {
+    type Target = Arc<T>;
+    fn deref(&self) -> &Arc<T> {
+        &self.0
+    }
+}
 
 #[derive(Clone)]
 struct ColorState {
-    cs: Arc<ColorSpace>,
+    cs: Near<ColorSpace>,
     rgb: [f32; 3],
     pattern: Option<Object>,
 }
@@ -60,7 +96,11 @@ struct ColorState {
 impl ColorState {
     fn new(cs: ColorSpace) -> Self {
         let rgb = to_rgb32(&cs, &cs.initial_color());
-        ColorState { cs: Arc::new(cs), rgb, pattern: None }
+        ColorState { cs: Near::new(Arc::new(cs)), rgb, pattern: None }
+    }
+
+    fn apart(&self) -> Self {
+        ColorState { cs: self.cs.apart(), rgb: self.rgb, pattern: self.pattern.clone() }
     }
 }
 
@@ -99,7 +139,7 @@ struct GState {
     cap: tiny_skia::LineCap,
     join: tiny_skia::LineJoin,
     miter: f64,
-    dash: Arc<Vec<f64>>,
+    dash: Near<Vec<f64>>,
     dash_phase: f64,
     fill_alpha: f32,
     stroke_alpha: f32,
@@ -107,7 +147,7 @@ struct GState {
     smask: Option<Arc<SoftMask>>,
     /// Transfer functions for red, green and blue.
     transfer: Option<Arc<[[u8; 256]; 3]>>,
-    font: Option<Arc<Font>>,
+    font: Option<Near<Font>>,
     font_size: f64,
     char_space: f64,
     word_space: f64,
@@ -118,6 +158,11 @@ struct GState {
 }
 
 impl GState {
+    /// The same for another part.
+    fn apart(&self) -> Self {
+        GState { fill: self.fill.apart(), stroke: self.stroke.apart(), dash: self.dash.apart(), font: self.font.as_ref().map(|f| f.apart()), ..self.clone() }
+    }
+
     fn new(ctm: Matrix) -> Self {
         GState {
             ctm,
@@ -127,7 +172,7 @@ impl GState {
             cap: tiny_skia::LineCap::Butt,
             join: tiny_skia::LineJoin::Miter,
             miter: 10.0,
-            dash: Arc::new(Vec::new()),
+            dash: Near::new(Arc::new(Vec::new())),
             dash_phase: 0.0,
             fill_alpha: 1.0,
             stroke_alpha: 1.0,
@@ -148,9 +193,41 @@ impl GState {
 
 /// What names in the resources of the current stream stand for.
 #[derive(Default)]
-struct Named {
-    fonts: HashMap<Vec<u8>, Option<Arc<Font>>>,
+struct Names {
+    fonts: HashMap<Vec<u8>, Option<Near<Font>>>,
     colors: HashMap<Vec<u8>, ColorState>,
+}
+
+#[derive(Default)]
+struct Named {
+    own: Names,
+    /// What others found out who draw parts of the same stream.
+    shared: Arc<Mutex<Names>>,
+    xobjects: HashMap<Vec<u8>, Option<ObjRef>>,
+    /// Whether a `gs` takes no time.
+    light: HashMap<Vec<u8>, bool>,
+    /// Whether an XObject is a form to be divided itself.
+    heavy: HashMap<Vec<u8>, bool>,
+}
+
+impl Named {
+    fn font(&mut self, n: &[u8]) -> Option<Option<Near<Font>>> {
+        if let Some(f) = self.own.fonts.get(n) {
+            return Some(f.clone());
+        }
+        let f = self.shared.lock().fonts.get(n)?.as_ref().map(|f| f.apart());
+        self.own.fonts.insert(n.to_vec(), f.clone());
+        Some(f)
+    }
+
+    fn color(&mut self, n: &[u8]) -> Option<ColorState> {
+        if let Some(c) = self.own.colors.get(n) {
+            return Some(c.clone());
+        }
+        let c = self.shared.lock().colors.get(n)?.apart();
+        self.own.colors.insert(n.to_vec(), c.clone());
+        Some(c)
+    }
 }
 
 pub struct Interp<'a> {
@@ -189,13 +266,97 @@ pub struct Interp<'a> {
     /// How often patterns were painted.
     used: HashMap<ObjRef, u32>,
     /// Groups that were drawn.
-    drawn: std::collections::HashSet<ObjRef>,
+    drawn: Drawn,
     /// Decodes images; None where none are drawn.
     pub(super) images: Option<Arc<super::later::Decoder>>,
     /// Forms being read for when they are drawn, and how much that is.
     ahead: HashMap<ObjRef, Arc<Ahead>>,
     so_far: Arc<super::ahead::SoFar>,
+    /// Glyphs drawn lately: those of all are behind a lock.
+    glyphs: Vec<Option<(super::GlyphKey, Arc<super::GlyphMask>)>>,
+    /// The number of the part that comes next; parts within a part have the
+    /// same.
+    part: u64,
+    /// This draws a part of something, or what is in one. How such a part is
+    /// divided must not depend on who draws it: only forms that are `heavy`
+    /// are, which tasks leave to others.
+    apart: bool,
+    heavy: u32,
+    /// Different ones for whoever needs one.
+    numbers: Arc<AtomicU64>,
 }
+
+/// Groups that were drawn before, in the order of the page.
+#[derive(Default, Clone)]
+struct Drawn {
+    /// The part in which each was drawn first.
+    first: Arc<RwLock<HashMap<ObjRef, u64>>>,
+    /// Those drawn here, by a part.
+    own: std::collections::HashSet<ObjRef>,
+}
+
+impl Drawn {
+    /// Whether it is drawn for the first time. This must not depend on which
+    /// parts are done by now.
+    fn insert(&mut self, id: ObjRef, part: u64, first: bool) -> bool {
+        let before = self.first.read().get(&id).is_some_and(|&p| p < part);
+        if first && !before {
+            self.first.write().entry(id).or_insert(part);
+        }
+        self.own.insert(id) && !before
+    }
+}
+
+/// What a part of a page begins with.
+pub struct Start {
+    with: Arc<super::later::Decoder>,
+    what: crate::content::Segment,
+    canvas: super::canvas::Seed,
+    gs: GState,
+    res: Vec<Arc<Dict>>,
+    shared: Arc<Mutex<Names>>,
+    tm: (Matrix, Matrix),
+    pub depth: u32,
+    forms: Vec<ObjRef>,
+    base_ctm: Matrix,
+    no_color: bool,
+    fine: bool,
+    marked: Vec<bool>,
+    device_rect: Rect,
+    used: HashMap<ObjRef, u32>,
+    drawn: Drawn,
+    part: u64,
+    numbers: Arc<AtomicU64>,
+}
+
+impl Start {
+    pub fn cancelled(&self) -> bool {
+        self.with.cancel.is_set()
+    }
+
+    /// Draw it on a surface, or on one that only keeps that.
+    pub fn draw(&self, on: Option<super::surface::Surface>) -> super::surface::Surface {
+        let mut canvas = self.canvas.canvas(on);
+        let check = || self.with.cancel.is_set();
+        let mut it = Interp::new(&self.with.doc, &self.with.cache, &mut canvas, self.base_ctm, &check);
+        it.gs = self.gs.clone();
+        it.res = self.res.clone();
+        it.named.shared = self.shared.clone();
+        (it.tm, it.tlm) = self.tm;
+        it.depth = self.depth;
+        it.forms = self.forms.clone();
+        (it.no_color, it.fine) = (self.no_color, self.fine);
+        it.marked = self.marked.clone();
+        it.device_rect = self.device_rect;
+        it.used = self.used.clone();
+        it.drawn = self.drawn.clone();
+        it.images = Some(self.with.clone());
+        (it.part, it.apart, it.numbers) = (self.part, true, self.numbers.clone());
+        it.run(&mut crate::content::PipedOps::part(&self.what));
+        canvas.into_surface()
+    }
+}
+
 
 fn blend_mode(o: &Object) -> BlendMode {
     let pick = |n: &[u8]| -> Option<BlendMode> {
@@ -271,6 +432,11 @@ impl<'a> Interp<'a> {
             images: None,
             ahead: Default::default(),
             so_far: Default::default(),
+            glyphs: Vec::new(),
+            part: 1,
+            apart: false,
+            heavy: 0,
+            numbers: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -290,7 +456,7 @@ impl<'a> Interp<'a> {
             self.enter(r);
         }
         // Page-level transparency group: treated as the page itself.
-        let contents = PageContents { doc: self.doc, streams: streams.iter(), current: None };
+        let contents = PageContents { doc: self.doc, streams: streams.iter(), current: None, fast: self.text.is_none() };
         let size = streams.iter().map(|s| self.encoded_len(s)).sum();
         self.run_stream(Box::new(contents), size);
     }
@@ -303,12 +469,19 @@ impl<'a> Interp<'a> {
     /// with.
     fn read_ahead(&mut self, b: &crate::content::OpBatch) -> Vec<ObjRef> {
         let Some(with) = self.images.clone().filter(|_| self.hidden == 0 && self.depth < MAX_DEPTH) else { return Vec::new() };
+        let apart = fork::within() || self.canvas.parts() && b.parts();
         super::ahead::Fonts::start(&with, b, |n| {
-            if self.named.fonts.contains_key(n) { None } else { self.lookup("Font", n)?.as_ref() }
+            if self.named.own.fonts.contains_key(n) { None } else { self.lookup("Font", n)?.as_ref() }
         });
-        // One alone is needed about now.
-        let most = if b.xobjects < 2 { 0 } else { self.so_far.worth(b.xobjects) };
-        if most < 2 {
+        // Parts read their own, but for those that are divided themselves. Of
+        // others, one alone is needed about now.
+        let few = b.xobjects() <= MANY && !fork::within();
+        let most = match apart {
+            true => b.xobjects() * few as usize,
+            false => self.so_far.worth(b.xobjects()),
+        };
+        let least = if apart { 1 } else { 2 };
+        if most < least {
             return Vec::new();
         }
         let mut ids: Vec<ObjRef> = Vec::new();
@@ -321,7 +494,8 @@ impl<'a> Interp<'a> {
             }
             match op.op {
                 b"Do" if hidden == 0 => {
-                    let x = op.args.first().and_then(|o| o.as_name()).and_then(|n| self.lookup("XObject", n));
+                    let n = op.args.first().and_then(|o| o.as_name());
+                    let x = n.filter(|n| !apart || self.is_heavy(n)).and_then(|n| self.lookup("XObject", n));
                     if let Some(r) = x.and_then(|x| x.as_ref()).filter(|r| !self.forms.contains(r) && !self.ahead.contains_key(r)) {
                         if seen.insert(r) {
                             ids.push(r);
@@ -341,7 +515,7 @@ impl<'a> Interp<'a> {
                 _ => {}
             }
         }
-        if ids.len() < 2 {
+        if ids.len() < least {
             return Vec::new();
         }
         let all = Ahead::start(&with, ids.clone(), &self.so_far);
@@ -349,7 +523,105 @@ impl<'a> Interp<'a> {
         ids
     }
 
+    /// Have what comes next drawn by somebody else, if it can be. If not,
+    /// says from which operator on to try again.
+    fn hand_out(&mut self, lex: &mut impl OpStream) -> Result<(), u32> {
+        let ready = self.hidden == 0 && self.path.is_empty() && self.pending_clip.is_none() && self.text_clip.is_none() && self.gs.render_mode < 4 && self.canvas.parts();
+        if !ready {
+            return Err(0);
+        }
+        let Some(with) = self.images.clone() else { return Err(u32::MAX) };
+        let what = lex.segment(&mut |a| match a {
+            Ask::State(a) => self.is_light(a),
+            Ask::XObject(n) => !self.is_heavy(n),
+        })?;
+        for n in what.xobjects() {
+            if !self.named.xobjects.contains_key(n) {
+                let r = self.lookup("XObject", n).and_then(|x| x.as_ref());
+                self.named.xobjects.insert(n.to_vec(), r);
+            }
+            if let (Some(r), true) = (self.named.xobjects[n], !self.apart) {
+                self.drawn.first.write().entry(r).or_insert(self.part);
+            }
+        }
+        let number = self.numbers.fetch_add(1, Relaxed);
+        let start = Start {
+            with,
+            what: what.clone(),
+            canvas: self.canvas.seed(number),
+            gs: self.gs.apart(),
+            res: self.res.clone(),
+            shared: self.named.shared.clone(),
+            tm: (self.tm, self.tlm),
+            depth: self.depth,
+            forms: self.forms.clone(),
+            base_ctm: self.base_ctm,
+            no_color: self.no_color,
+            fine: self.fine,
+            marked: self.marked.clone(),
+            device_rect: self.device_rect,
+            used: self.used.clone(),
+            drawn: self.drawn.clone(),
+            part: self.part,
+            numbers: self.numbers.clone(),
+        };
+        self.canvas.add(fork::Fork::begin(start));
+        // How often a pattern is used counts.
+        let mut used = self.used.clone();
+        for n in what.patterns() {
+            if let Some(r) = self.lookup("Pattern", n).and_then(|p| p.as_ref()) {
+                *used.entry(r).or_insert(0) += 1;
+            }
+        }
+        self.used = used;
+        if !self.apart {
+            self.part += 1;
+        }
+        self.cancelled |= (self.cancel)();
+        for op in what.states() {
+            self.exec(op.op, op.args);
+        }
+        Ok(())
+    }
+
+    fn is_heavy(&mut self, n: &[u8]) -> bool {
+        if let Some(&h) = self.named.heavy.get(n) {
+            return h;
+        }
+        let x = self.lookup("XObject", n).map(|x| self.doc.resolve(&x));
+        let heavy = x.as_ref().and_then(|x| x.as_stream()).is_some_and(|s| self.encoded_len(s) > HEAVY && s.dict.name("Subtype") == Some(b"Form"));
+        self.named.heavy.insert(n.to_vec(), heavy);
+        heavy
+    }
+
+    /// Whether a `gs` takes no time, so that it can be done twice.
+    fn is_light(&mut self, a: &[Object]) -> bool {
+        let Some(n) = a.first().and_then(|o| o.as_name()) else { return true };
+        if let Some(&l) = self.named.light.get(n) {
+            return l;
+        }
+        let g = self.lookup("ExtGState", n).map(|g| self.doc.resolve(&g));
+        let light = g.as_ref().and_then(|g| g.as_dict()).is_none_or(|d| {
+            let mask = d.get("SMask").map(|m| self.doc.resolve(m));
+            mask.is_none_or(|m| m.as_name().is_some()) && d.get("TR").is_none() && d.get("TR2").is_none()
+        });
+        self.named.light.insert(n.to_vec(), light);
+        light
+    }
+
     fn run_form_stream(&mut self, s: &Stream, id: Option<ObjRef>) {
+        fork::at_depth(self.depth);
+        // Better divided into parts itself.
+        let heavy = (self.encoded_len(s) > HEAVY) as u32;
+        if heavy > 0 {
+            fork::must_wait();
+        }
+        self.heavy += heavy;
+        self.run_form_ops(s, id);
+        self.heavy -= heavy;
+    }
+
+    fn run_form_ops(&mut self, s: &Stream, id: Option<ObjRef>) {
         if let Some(a) = id.and_then(|id| self.ahead.remove(&id)).filter(|a| a.take()) {
             return self.run(&mut crate::content::PipedOps::ahead(a));
         }
@@ -357,7 +629,8 @@ impl<'a> Interp<'a> {
         if size < 64 << 10 {
             return self.run(&mut crate::content::PipedOps::lexing(self.doc.content(s)));
         }
-        self.run_stream(self.doc.stream_reader(s).0, size);
+        let src = if self.text.is_none() { self.doc.stream_reader_eager(s) } else { self.doc.stream_reader(s).0 };
+        self.run_stream(src, size);
     }
 
     /// Run content. Large ones are decoded and read on other cores meanwhile.
@@ -396,7 +669,7 @@ impl<'a> Interp<'a> {
         if res.is_some() {
             self.leave();
         }
-        f
+        f.map(|f| Arc::clone(&f))
     }
 
     /// Run operators written by us, over the page as it is.
@@ -456,11 +729,24 @@ impl<'a> Interp<'a> {
         let mut prof: Option<std::collections::HashMap<Vec<u8>, (u64, f64)>> =
             if self.depth == 0 && std::env::var_os("CORPETI_OPPROF").is_some() { Some(Default::default()) } else { None };
         let mut begun_with = Vec::new();
+        let may = self.text.is_none() && prof.is_none() && !fork::within() && (!self.apart || self.heavy > 0);
+        // Operators before that can't be drawn by others.
+        let mut next = 0;
         loop {
+            if self.cancelled {
+                break;
+            }
             if let Some(b) = lex.coming() {
                 // What was not drawn after all is not needed.
                 begun_with.drain(..).for_each(|id| drop(self.ahead.remove(&id)));
                 begun_with = self.read_ahead(b);
+                next = 0;
+            }
+            if may && lex.at() >= next {
+                match self.hand_out(lex) {
+                    Ok(()) => continue,
+                    Err(n) => next = n,
+                }
             }
             let Some(view) = lex.next_view(&mut args, &mut opb) else { break };
             self.ops += 1;
@@ -550,7 +836,7 @@ impl<'a> Interp<'a> {
             b"M" => self.gs.miter = num(a, 0).max(1.0),
             b"d" => {
                 if let Some(arr) = a.first().and_then(|o| o.as_array()) {
-                    self.gs.dash = Arc::new(arr.iter().filter_map(|o| o.as_f64()).map(|v| v.abs()).collect());
+                    self.gs.dash = Near::new(Arc::new(arr.iter().filter_map(|o| o.as_f64()).map(|v| v.abs()).collect()));
                     self.gs.dash_phase = num(a, 1);
                 }
             }
@@ -587,11 +873,12 @@ impl<'a> Interp<'a> {
                     return;
                 }
                 if let Some(o) = a.first() {
-                    let known = o.as_name().and_then(|n| self.named.colors.get(n)).cloned();
+                    let known = o.as_name().and_then(|n| self.named.color(n));
                     let st = known.unwrap_or_else(|| {
                         let st = ColorState::new(ColorSpace::parse(self.doc, o, self.res.last().map(|r| &**r)).unwrap_or(ColorSpace::Gray));
                         if let Object::Name(n) = o {
-                            self.named.colors.insert(n.as_bytes().to_vec(), st.clone());
+                            self.named.own.colors.insert(n.as_bytes().to_vec(), st.clone());
+                            self.named.shared.lock().colors.insert(n.as_bytes().to_vec(), st.clone());
                         }
                         st
                     });
@@ -614,7 +901,7 @@ impl<'a> Interp<'a> {
                     let pat = self.lookup("Pattern", name);
                     let target = if stroke { &mut self.gs.stroke } else { &mut self.gs.fill };
                     target.pattern = pat;
-                    if let ColorSpace::Pattern { under: Some(u) } = &*target.cs.clone() {
+                    if let ColorSpace::Pattern { under: Some(u) } = &**target.cs.clone() {
                         target.rgb = to_rgb32(u, &nums);
                     }
                 } else {
@@ -626,13 +913,15 @@ impl<'a> Interp<'a> {
                 if self.no_color {
                     return;
                 }
-                static DEVICE: std::sync::LazyLock<[Arc<ColorSpace>; 3]> = std::sync::LazyLock::new(|| [ColorSpace::Gray, ColorSpace::Rgb, ColorSpace::Cmyk].map(Arc::new));
-                let cs = &DEVICE[match op {
-                    b"G" | b"g" => 0,
-                    b"RG" | b"rg" => 1,
-                    _ => 2,
-                }];
-                let st = ColorState { cs: cs.clone(), rgb: to_rgb32(cs, &Numbers::of(a)), pattern: None };
+                thread_local! {
+                    static DEVICE: [Near<ColorSpace>; 3] = [ColorSpace::Gray, ColorSpace::Rgb, ColorSpace::Cmyk].map(|c| Near::new(Arc::new(c)));
+                }
+                let cs = DEVICE.with(|d| match op {
+                    b"G" | b"g" => d[0].clone(),
+                    b"RG" | b"rg" => d[1].clone(),
+                    _ => d[2].clone(),
+                });
+                let st = ColorState { rgb: to_rgb32(&cs, &Numbers::of(a)), cs, pattern: None };
                 if op[0].is_ascii_uppercase() {
                     self.gs.stroke = st;
                 } else {
@@ -787,7 +1076,7 @@ impl<'a> Interp<'a> {
                 b"Font" => {
                     if let Some(arr) = v.as_array() {
                         if let (Some(Object::Ref(r)), Some(sz)) = (arr.first(), arr.get(1).and_then(|o| o.as_f64())) {
-                            self.gs.font = self.load_font_ref(*r);
+                            self.gs.font = self.load_font_ref(*r).map(Near::new);
                             self.gs.font_size = sz;
                         }
                     }
@@ -907,7 +1196,7 @@ impl<'a> Interp<'a> {
         }
         // The same stroke in device space, where its width is even.
         let scale = ctm.expansion();
-        let dash = Arc::new(self.gs.dash.iter().map(|d| d * scale).collect());
+        let dash = Near::new(Arc::new(self.gs.dash.iter().map(|d| d * scale).collect()));
         let (width, dash, phase) = (self.gs.line_width, std::mem::replace(&mut self.gs.dash, dash), self.gs.dash_phase);
         self.gs.ctm = Matrix::IDENTITY;
         self.gs.line_width = 1.0;
@@ -1071,16 +1360,18 @@ impl<'a> Interp<'a> {
         self.cache.fonts.get(self.doc, r)
     }
 
-    fn load_font(&mut self, name: &[u8]) -> Option<Arc<Font>> {
-        if let Some(f) = self.named.fonts.get(name) {
-            return f.clone();
+    fn load_font(&mut self, name: &[u8]) -> Option<Near<Font>> {
+        if let Some(f) = self.named.font(name) {
+            return f;
         }
         let f = match self.lookup("Font", name) {
             Some(Object::Ref(r)) => self.load_font_ref(r),
             Some(Object::Dict(d)) => Font::load(self.doc, &d).map(Arc::new),
             _ => None,
-        };
-        self.named.fonts.insert(name.to_vec(), f.clone());
+        }
+        .map(Near::new);
+        self.named.own.fonts.insert(name.to_vec(), f.clone());
+        self.named.shared.lock().fonts.insert(name.to_vec(), f.clone());
         f
     }
 
@@ -1163,12 +1454,24 @@ impl<'a> Interp<'a> {
         let (fx, fy) = (ox.floor(), oy.floor());
         let phase = ((((ox - fx) * 4.0) as u8).min(3), (((oy - fy) * 4.0) as u8).min(3));
         let key = super::GlyphKey { font: font.uid, glyph: g, m: qm.map(|v| v as i32), phase };
-        let hit = self.cache.glyphs.lock().get(&key);
+        let slot = (g as usize).wrapping_mul(7) ^ (phase.0 as usize) << 5 ^ (phase.1 as usize) << 3 ^ qm[0] as i32 as usize ^ font.uid as usize * 31;
+        if self.glyphs.is_empty() {
+            self.glyphs.resize(GLYPHS, None);
+        }
+        let slot = slot % GLYPHS;
+        let near = self.glyphs[slot].as_ref().filter(|s| s.0 == key).map(|s| s.1.clone());
+        let hit = near.or_else(|| {
+            let m = self.cache.glyphs.lock().get(&key)?;
+            self.glyphs[slot] = Some((key, m.clone()));
+            Some(m)
+        });
         let mask = match hit {
             Some(m) => m,
             None => {
                 let Some(outline) = font.outline(g) else { return true };
-                let lin = Matrix::new(gm.a, gm.b, gm.c, gm.d, (phase.0 as f64 + 0.5) / 4.0, (phase.1 as f64 + 0.5) / 4.0);
+                // As the key says, so that it is the same whoever comes first.
+                let [a, b, c, d] = qm.map(|v| v / 65536.0);
+                let lin = Matrix::new(a, b, c, d, (phase.0 as f64 + 0.5) / 4.0, (phase.1 as f64 + 0.5) / 4.0);
                 let up = UPath::from_skia(&outline);
                 let b = up.device_bounds(&lin);
                 if !(b.x0.is_finite() && b.y0.is_finite() && b.x1.is_finite() && b.y1.is_finite()) {
@@ -1244,7 +1547,7 @@ impl<'a> Interp<'a> {
                 // In device space, with the width the page gives it.
                 let ctm = std::mem::replace(&mut self.gs.ctm, Matrix::IDENTITY);
                 let k = ctm.expansion();
-                let dash = Arc::new(self.gs.dash.iter().map(|d| d * k).collect());
+                let dash = Near::new(Arc::new(self.gs.dash.iter().map(|d| d * k).collect()));
                 let (width, dash, phase) = (self.gs.line_width, std::mem::replace(&mut self.gs.dash, dash), self.gs.dash_phase);
                 self.gs.line_width = if width > 0.0 { width * k } else { 1.0 };
                 self.gs.dash_phase = phase * k;
@@ -1294,7 +1597,6 @@ impl<'a> Interp<'a> {
             self.gs = g;
             self.canvas.restore_to(d);
         }
-        self.canvas.restore();
         self.gs = saved.0;
         self.tm = saved.1;
         self.tlm = saved.2;
@@ -1440,7 +1742,6 @@ impl<'a> Interp<'a> {
             self.gs = g;
             self.canvas.restore_to(d);
         }
-        self.canvas.restore();
         true
     }
 
@@ -1483,7 +1784,7 @@ impl<'a> Interp<'a> {
         let c = self.canvas.clip_rect();
         let seen = dev.intersect(&Rect::new(c.x as f64, c.y as f64, (c.x + c.w) as f64, (c.y + c.h) as f64));
         let large = seen.width() * seen.height() > 0.75 * pr.w as f64 * pr.h as f64;
-        if self.drawn.insert(fid) && (large || !self.has_forms(resources.as_deref())) {
+        if self.drawn.insert(fid, self.part, !self.apart) && (large || !self.has_forms(resources.as_deref())) {
             return false;
         }
         let Some(images) = self.images.clone() else { return false };
@@ -1545,6 +1846,7 @@ impl<'a> Interp<'a> {
             let cancel = self.cancel;
             let mut sub = Interp::new(self.doc, self.cache, &mut canvas, m, cancel);
             sub.images = self.images.clone();
+            (sub.apart, sub.heavy) = (self.apart, self.heavy);
             sub.depth = self.depth + 1;
             sub.forms = self.forms.clone();
             sub.forms.push(fid);
@@ -1909,13 +2211,14 @@ impl<'a> Interp<'a> {
             let cancel = self.cancel;
             let mut sub = Interp::new(self.doc, self.cache, canvas, ctm, cancel);
             sub.images = self.images.clone();
+            (sub.apart, sub.heavy) = (self.apart, self.heavy);
             sub.depth = self.depth + 1;
             sub.fine = self.fine;
             sub.forms = self.forms.clone();
             if paint_type == 2 {
                 sub.gs.fill = self.gs.fill.clone();
                 sub.gs.fill.pattern = None;
-                sub.gs.fill.cs = Arc::new(ColorSpace::Rgb);
+                sub.gs.fill.cs = Near::new(Arc::new(ColorSpace::Rgb));
                 sub.gs.stroke = sub.gs.fill.clone();
                 sub.no_color = true;
             }
@@ -2064,7 +2367,6 @@ impl<'a> Interp<'a> {
             self.gs = g;
             self.canvas.restore_to(d);
         }
-        self.canvas.restore();
     }
 }
 
