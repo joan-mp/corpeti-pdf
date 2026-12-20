@@ -170,28 +170,13 @@ impl<'a> ContentLexer<'a> {
         }
     }
 
-    /// Read operations, but for anything out of the ordinary. Those of the
-    /// path in `open` are put into `paths`, and a new one is begun as it
-    /// comes. Returns the first one that is not of a path.
+    /// Feed operations directly into `each` using the SIMD fast path until
+    /// `each` returns false or an unsupported token is encountered.
     #[inline(always)]
-    fn quick(&mut self, paths: &mut UPath, open: &mut Option<Piece>, left: &mut usize, args: &mut Vec<Object>, op: &mut [u8; 16]) -> Option<usize> {
-        let mut other = None;
-        let end = crate::quick::read(&self.buf, self.pos, |name, a| {
-            if open.is_none() && matches!(name, b"m" | b"re") {
-                *open = Some(paths.begin());
-            }
-            if open.is_some() && paths.op_with(name, |i| a.get(i)) {
-                *left -= 1;
-                return *left > 0;
-            }
-            args.extend(a.objects());
-            op[..name.len()].copy_from_slice(name);
-            other = Some(name.len());
-            false
-        });
+    fn quick_each(&mut self, mut each: impl FnMut(&[u8], crate::quick::Numbers) -> bool) {
+        let end = crate::quick::read(&self.buf, self.pos, &mut each);
         self.consumed += (end - self.pos) as u64;
         self.pos = end;
-        other
     }
 
     /// After `BI`: parse the inline image dictionary, `ID`, data and `EI`.
@@ -349,6 +334,18 @@ impl OpStream for ContentLexer<'_> {
     }
 }
 
+/// Optimistic precomputed segment built on a `read_ahead` worker thread
+/// (assuming all `gs` / `Do` ops inside are light).
+struct PreSeg {
+    from_atom: u32,
+    last_atom: u32,
+    from: Place,
+    to: Place,
+    needed: Arc<[u32]>,
+    has_gs: bool,
+    has_dos: bool,
+}
+
 /// A batch of lexed operations, produced on another thread.
 #[derive(Default)]
 pub struct OpBatch {
@@ -361,11 +358,14 @@ pub struct OpBatch {
     /// Where XObjects are drawn: how many operators there are up to there, and
     /// where the name is in `args`.
     dos: Vec<(u32, u32)>,
-    /// Where the names of graphics states are in `args`.
-    states: Vec<u32>,
+    /// Where graphics states are applied: how many operators there are up to
+    /// there, and where the first operand is in `args`.
+    states: Vec<(u32, u32)>,
     /// Whether colors are set by name, as patterns are.
     patterns: bool,
     plan: Planner,
+    /// Optimistically precomputed segments (populated on `read_ahead` threads).
+    pre_segs: Vec<PreSeg>,
     /// Where the names of its fonts are in `args`, each once or a few times.
     fonts: Vec<u32>,
 }
@@ -382,27 +382,42 @@ pub struct Lexed {
     /// where it did.
     clean: bool,
     text: Vec<u8>,
+    pool: Option<Arc<parking_lot::Mutex<Vec<Vec<u8>>>>>,
+}
+
+impl Drop for Lexed {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            if self.text.capacity() >= PIECE && self.text.capacity() <= PIECE * 2 && Arc::strong_count(&pool) > 1 {
+                let mut g = pool.lock();
+                if g.len() < 16 {
+                    g.push(std::mem::take(&mut self.text));
+                }
+            }
+        }
+    }
 }
 
 impl Lexed {
-    fn new(text: Vec<u8>) -> Lexed {
+    fn new(text: Vec<u8>, pool: Option<Arc<parking_lot::Mutex<Vec<Vec<u8>>>>>) -> Lexed {
         let mut lex = ContentLexer::from_bytes(text);
         let mut batches = std::collections::VecDeque::new();
         let mut loose = false;
         loop {
-            let mut b = OpBatch::default();
+            let mut b = OpBatch::with_capacity();
             let done = b.fill(&mut lex);
             if done {
                 loose = b.args.len() != b.ops.iter().map(|o| o.2 as usize).sum::<usize>();
             }
             if !b.ops.is_empty() {
+                b.preplan();
                 batches.push_back(b);
             }
             if done {
                 break;
             }
         }
-        Lexed { batches, clean: !lex.hit_end && !loose, text: lex.buf }
+        Lexed { batches, clean: !lex.hit_end && !loose, text: lex.buf, pool }
     }
 }
 
@@ -421,24 +436,32 @@ fn is_operator(w: &[u8]) -> bool {
     )
 }
 
+fn is_boundary_op(w: &[u8]) -> bool {
+    matches!(w, b"Q" | b"ET" | b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"n" | b"Do" | b"sh")
+}
+
 /// Where content can be cut near the end: after a line that ends with what
-/// looks like an operator. Whether that was right shows later.
+/// looks like an operator. Prefers path/group-closing boundaries so paths are
+/// rarely sliced in half across pieces.
 fn cut(text: &[u8]) -> Option<usize> {
     let from = text.len() - text.len() / 4;
-    let after = |i: usize| {
+    let check = |i: usize, pred: fn(&[u8]) -> bool| {
         let word = text[..i].iter().rev().take(4).take_while(|c| c.is_ascii_alphabetic() || matches!(c, b'*' | b'0' | b'1')).count();
         // Not a name, or the end of something else.
         let alone = i == word || crate::parse::is_ws(text[i - word - 1]) || matches!(text[i - word - 1], b')' | b']' | b'>');
-        (alone && is_operator(&text[i - word..i])).then_some(i + 1)
+        (alone && pred(&text[i - word..i])).then_some(i + 1)
     };
+    let after = |i: usize| check(i, is_operator);
     // Nothing but blanks there: cut before them.
     let last = text.iter().rposition(|&c| !crate::parse::is_ws(c));
     if let Some(i) = last.filter(|&i| i + 1 < from) {
         return after(i + 1).filter(|_| !text.contains(&b'%'));
     }
-    let line = (from..text.len()).rev().filter(|&i| matches!(text[i], b'\n' | b'\r')).find_map(after);
+    let line = (from..text.len()).rev().filter(|&i| matches!(text[i], b'\n' | b'\r')).find_map(|i| check(i, is_boundary_op))
+        .or_else(|| (from..text.len()).rev().filter(|&i| matches!(text[i], b'\n' | b'\r')).find_map(after));
     // All in one line. A comment would hide that its end was cut off.
-    line.or_else(|| (from..text.len()).rev().filter(|&i| text[i] == b' ').find_map(after).filter(|_| !text.contains(&b'%')))
+    line.or_else(|| (from..text.len()).rev().filter(|&i| text[i] == b' ').find_map(|i| check(i, is_boundary_op)).filter(|_| !text.contains(&b'%')))
+        .or_else(|| (from..text.len()).rev().filter(|&i| text[i] == b' ').find_map(after).filter(|_| !text.contains(&b'%')))
 }
 
 /// What the names in some content stand for.
@@ -461,7 +484,7 @@ impl Names<'_> {
             for b in &l.batches {
                 match xobjects {
                     true => all.extend(b.xobjects_in(0, u32::MAX).filter_map(find)),
-                    false => all.extend(b.states.iter().filter_map(|&i| find(b.args[i as usize].as_name()?))),
+                    false => all.extend(b.states.iter().filter_map(|&(_, i)| find(b.args[i as usize].as_name()?))),
                 }
             }
         }
@@ -492,16 +515,20 @@ pub fn read_ahead<'s, 'e: 's>(sc: &'s std::thread::Scope<'s, 'e>, mut src: Box<d
     let (tx, pieces) = sync_channel(readers + 2);
     let (work_tx, work) = sync_channel::<(Vec<u8>, SyncSender<Lexed>)>(1);
     let work: std::sync::Arc<std::sync::Mutex<Receiver<_>>> = Arc::new(work.into());
+    // Recycle raw text buffers once a clean piece has been lexed, avoiding
+    // repeated 512 KiB allocations, zeroing, and page faults on huge streams.
+    let free_bufs: Arc<parking_lot::Mutex<Vec<Vec<u8>>>> = Arc::new(parking_lot::Mutex::new(Vec::new()));
     for _ in 0..readers {
         let work = work.clone();
+        let free_bufs = free_bufs.clone();
         sc.spawn(move || loop {
             let Ok((text, done)) = work.lock().unwrap().recv() else { return };
-            let l = Lexed::new(text);
+            let l = Lexed::new(text, Some(free_bufs.clone()));
             let used = names.map(|n| n.used(&l));
             if done.send(l).is_err() {
                 continue;
             }
-            for (n, used) in names.zip(used) {
+            if let Some((n, used)) = names.zip(used) {
                 used.into_iter().for_each(|r| n.load(r));
             }
         });
@@ -509,16 +536,40 @@ pub fn read_ahead<'s, 'e: 's>(sc: &'s std::thread::Scope<'s, 'e>, mut src: Box<d
     sc.spawn(move || {
         let mut rest = Vec::new();
         loop {
-            let mut text = std::mem::take(&mut rest);
-            let want = (text.len() * 2).max(PIECE);
-            text.reserve(want - text.len());
-            // One byte at a time would do: errors end the content.
-            let full = (&mut src).take((want - text.len()) as u64).read_to_end(&mut text).is_ok() && text.len() >= want;
+            let want = (rest.len() * 2).max(PIECE);
+            let mut text = free_bufs.lock().pop().unwrap_or_else(|| Vec::with_capacity(want));
+            let mut n = rest.len();
+            if text.len() < want {
+                text.resize(want, 0);
+            }
+            if n > 0 {
+                text[..n].copy_from_slice(&rest);
+                rest.clear();
+            }
+            while n < want {
+                match src.read(&mut text[n..want]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(k) => n += k,
+                }
+            }
+            text.truncate(n);
+            let full = n >= want;
             if full {
                 match cut(&text) {
-                    Some(at) => rest = text.split_off(at),
+                    Some(at) => {
+                        rest.extend_from_slice(&text[at..]);
+                        text.truncate(at);
+                    }
                     // Nothing can be made of blanks alone.
-                    None if text.iter().all(|&c| crate::parse::is_ws(c)) => continue,
+                    None if text.iter().all(|&c| crate::parse::is_ws(c)) => {
+                        if text.capacity() <= PIECE * 2 {
+                            let mut pool = free_bufs.lock();
+                            if pool.len() < readers + 4 {
+                                pool.push(text);
+                            }
+                        }
+                        continue;
+                    }
                     None if text.len() >= ENDLESS => return,
                     None => {
                         rest = text;
@@ -536,6 +587,15 @@ pub fn read_ahead<'s, 'e: 's>(sc: &'s std::thread::Scope<'s, 'e>, mut src: Box<d
 }
 
 impl OpBatch {
+    fn with_capacity() -> Self {
+        OpBatch {
+            ops: Vec::with_capacity(BATCH_OPS),
+            args: Vec::with_capacity(BATCH_OPS * 2),
+            plan: Planner::with_capacity(BATCH_OPS),
+            ..Default::default()
+        }
+    }
+
     /// The names of the fonts it uses.
     pub fn fonts(&self) -> impl Iterator<Item = &[u8]> {
         self.fonts.iter().filter_map(|&i| self.args[i as usize].as_name())
@@ -569,6 +629,7 @@ impl OpBatch {
         self.fonts.clear();
         self.images.clear();
         self.plan.clear();
+        self.pre_segs.clear();
         let mut op = [0u8; 16];
         // Path being put together. It has to start with a point: what goes
         // on from before is left to whoever knows what that was.
@@ -580,13 +641,36 @@ impl OpBatch {
             if self.ops.len() >= BATCH_OPS || left <= LONG_PATH - BATCH_OPS * 4 && open.is_none() {
                 break;
             }
-            let start = self.args.len();
-            let quick = lex.quick(&mut self.paths, &mut open, &mut left, &mut self.args, &mut op);
-            if left == 0 {
+            // Fast SIMD path: consume whole runs of path and non-path ops
+            // (including `/Name` and simple `(string)` operands) without
+            // leaving the 64-byte SIMD window until the batch fills or a
+            // complex token (array, dict, escape, BI) is encountered.
+            lex.quick_each(|name, a| {
+                if open.is_none() && a.all_numbers() && matches!(name, b"m" | b"re") {
+                    open = Some(self.paths.begin());
+                }
+                if open.is_some() && a.all_numbers() && self.paths.op_with(name, |i| a.get(i)) {
+                    left -= 1;
+                    return left > 0;
+                }
+                if let Some(p) = open.take() {
+                    self.close(Some(p));
+                }
+                left -= 1;
+                let start = self.args.len();
+                a.push_objects(&mut self.args);
+                let mut op_buf = [0u8; 16];
+                op_buf[..name.len()].copy_from_slice(name);
+                self.ops.push((name.len() as u8, op_buf, (self.args.len() - start) as u32));
+                self.record_op(name, start);
+                left > 0 && self.ops.len() < BATCH_OPS && (left > LONG_PATH - BATCH_OPS * 4 || open.is_some())
+            });
+            if left == 0 || self.ops.len() >= BATCH_OPS || (left <= LONG_PATH - BATCH_OPS * 4 && open.is_none()) {
                 break;
             }
+            let start = self.args.len();
             left -= 1;
-            let Some(n) = quick.or_else(|| lex.next_append(&mut self.args, &mut op)) else {
+            let Some(n) = lex.next_append(&mut self.args, &mut op) else {
                 self.close(open);
                 self.plan.end();
                 return true;
@@ -603,32 +687,39 @@ impl OpBatch {
                 self.close(open.take());
             }
             self.ops.push((n as u8, op, (self.args.len() - start) as u32));
-            match name {
-                b"BI" => self.images.push(lex.inline_image().map(Arc::new)),
-                b"Do" if self.args.len() > start => self.dos.push((self.ops.len() as u32, start as u32)),
-                b"gs" if self.args.len() > start => self.states.push(start as u32),
-                b"scn" | b"SCN" => self.patterns |= matches!(self.args.last(), Some(Object::Name(_))),
-                b"Tf" if start < self.args.len() => {
-                    let known = |&i: &u32| self.args[i as usize].as_name() == self.args[start].as_name();
-                    if !self.fonts.iter().rev().take(4).any(known) {
-                        self.fonts.push(start as u32);
-                    }
-                }
-                _ => {}
+            if name == b"BI" {
+                self.images.push(lex.inline_image().map(Arc::new));
             }
-            let weight = match name {
-                b"Do" => 16,
-                b"sh" | b"BI" => 32,
-                b"Tj" | b"TJ" | b"'" => 4,
-                _ => 1,
-            };
-            let first = self.args.get(start).and_then(|o| o.as_f64());
-            let role = crate::plan::Role::of(name, &self.args[start..]);
-            self.plan.add(name, false, role, first, weight, self.here());
+            self.record_op(name, start);
         }
         self.close(open);
         self.plan.end();
         false
+    }
+
+    #[inline(always)]
+    fn record_op(&mut self, name: &[u8], start: usize) {
+        match name {
+            b"Do" if self.args.len() > start => self.dos.push((self.ops.len() as u32, start as u32)),
+            b"gs" if self.args.len() > start => self.states.push((self.ops.len() as u32, start as u32)),
+            b"scn" | b"SCN" => self.patterns |= matches!(self.args.last(), Some(Object::Name(_))),
+            b"Tf" if start < self.args.len() => {
+                let known = |&i: &u32| self.args[i as usize].as_name() == self.args[start].as_name();
+                if !self.fonts.iter().rev().take(4).any(known) {
+                    self.fonts.push(start as u32);
+                }
+            }
+            _ => {}
+        }
+        let weight = match name {
+            b"Do" => 16,
+            b"sh" | b"BI" => 32,
+            b"Tj" | b"TJ" | b"'" => 4,
+            _ => 1,
+        };
+        let first = if name == b"Tr" { self.args.get(start).and_then(|o| o.as_f64()) } else { None };
+        let role = crate::plan::Role::of(name, &self.args[start..]);
+        self.plan.add(name, false, role, first, weight, self.here());
     }
 
     /// Where it ends so far.
@@ -643,6 +734,67 @@ impl OpBatch {
 
     pub fn atoms(&self) -> &[Atom] {
         &self.plan.atoms
+    }
+
+    /// Precompute optimistic segments (assuming all `gs` and `Do` ops are light)
+    /// off the main thread so `next_segment` avoids scanning atoms and running
+    /// `plan::needed` on the main thread.
+    fn preplan(&mut self) {
+        self.pre_segs.clear();
+        let atoms = &self.plan.atoms;
+        let mut atom = 0usize;
+        let mut needed = Vec::new();
+        while atom < atoms.len() {
+            if atoms[atom].kind == Kind::Direct {
+                atom += 1;
+                while atom < atoms.len() && atoms[atom - 1].open {
+                    atom += 1;
+                }
+                continue;
+            }
+            let from_place = if atom == 0 { Place::default() } else { atoms[atom - 1].end };
+            let (mut weight, mut good) = (0u32, None);
+            let mut has_gs = false;
+            let mut next_atom = atoms.len();
+            for (i, a) in atoms.iter().enumerate().skip(atom) {
+                if a.kind == Kind::Direct {
+                    next_atom = i + 1;
+                    break;
+                }
+                has_gs |= a.kind == Kind::Gs;
+                weight += a.weight;
+                if !a.open {
+                    good = Some((i, weight, has_gs));
+                    if weight >= SEGMENT {
+                        next_atom = i + 1;
+                        break;
+                    }
+                }
+            }
+            if let Some((last, w, gs)) = good.filter(|g| g.1 >= LEAST) {
+                crate::plan::needed(&atoms[atom..=last], atom, &mut needed);
+                let again = needed.len() as u32;
+                if w - again >= LEAST.max(2 * again) {
+                    let to = atoms[last].end;
+                    let has_dos = self.dos.partition_point(|d| d.0 <= from_place.op) < self.dos.partition_point(|d| d.0 <= to.op);
+                    self.pre_segs.push(PreSeg {
+                        from_atom: atom as u32,
+                        last_atom: last as u32,
+                        from: from_place,
+                        to,
+                        needed: needed[..].into(),
+                        has_gs: gs,
+                        has_dos,
+                    });
+                    atom = last + 1;
+                    continue;
+                }
+            }
+            atom = next_atom;
+            while atom < atoms.len() && atoms[atom - 1].open {
+                atom += 1;
+            }
+        }
     }
 
     fn close(&mut self, open: Option<Piece>) {
@@ -695,6 +847,7 @@ pub struct PipedOps<'a> {
     end: u32,
     /// The step of its plan it is in, if it has got there.
     atom: usize,
+    pre_idx: usize,
     needed: Vec<u32>,
 }
 
@@ -739,6 +892,11 @@ impl Segment {
         self.batch.xobjects_in(self.from.op, self.to.op)
     }
 
+    /// Whether any pattern color is set anywhere in this batch.
+    pub fn has_patterns(&self) -> bool {
+        self.batch.patterns
+    }
+
     /// The names of patterns, each time one is chosen.
     pub fn patterns(&self) -> impl Iterator<Item = &[u8]> {
         self.ops(self.batch.patterns).filter(|o| matches!(o.0, b"scn" | b"SCN")).filter_map(|o| o.1.last()?.as_name())
@@ -759,21 +917,21 @@ impl Segment {
 
 impl<'a> PipedOps<'a> {
     pub fn new(pieces: Pieces) -> Self {
-        PipedOps { from: Batches::Sent(pieces, Default::default()), cur: None, at: Place::default(), end: 0, atom: 0, needed: Vec::new() }
+        PipedOps { from: Batches::Sent(pieces, Default::default()), cur: None, at: Place::default(), end: 0, atom: 0, pre_idx: 0, needed: Vec::new() }
     }
 
     /// Being read on another thread.
     pub(crate) fn ahead(a: std::sync::Arc<crate::render::Ahead>) -> Self {
-        PipedOps { from: Batches::Ahead(a), cur: None, at: Place::default(), end: 0, atom: 0, needed: Vec::new() }
+        PipedOps { from: Batches::Ahead(a), cur: None, at: Place::default(), end: 0, atom: 0, pre_idx: 0, needed: Vec::new() }
     }
 
     /// Lex on this thread.
     pub fn lexing(lex: ContentLexer<'a>) -> Self {
-        PipedOps { from: Batches::Lexed(Some(lex)), cur: None, at: Place::default(), end: 0, atom: 0, needed: Vec::new() }
+        PipedOps { from: Batches::Lexed(Some(lex)), cur: None, at: Place::default(), end: 0, atom: 0, pre_idx: 0, needed: Vec::new() }
     }
 
     pub fn part(s: &Segment) -> Self {
-        PipedOps { from: Batches::Part, cur: Some(s.batch.clone()), at: s.from, end: s.to.op, atom: 0, needed: Vec::new() }
+        PipedOps { from: Batches::Part, cur: Some(s.batch.clone()), at: s.from, end: s.to.op, atom: 0, pre_idx: 0, needed: Vec::new() }
     }
 
     /// What comes next, if it can be drawn elsewhere and is enough for that.
@@ -784,6 +942,29 @@ impl<'a> PipedOps<'a> {
         let atoms = b.atoms();
         while atoms.get(self.atom).is_some_and(|a| a.end.op <= self.at.op) {
             self.atom += 1;
+        }
+        // Fast path: accept precomputed segment built on a reader thread if its
+        // `gs` and `Do` entries are all light.
+        while b.pre_segs.get(self.pre_idx).is_some_and(|p| p.from_atom < self.atom as u32) {
+            self.pre_idx += 1;
+        }
+        if let Some(p) = b.pre_segs.get(self.pre_idx).filter(|p| p.from_atom == self.atom as u32 && p.from.op == self.at.op) {
+            let gs_ok = !p.has_gs || {
+                let i = b.states.partition_point(|s| s.0 <= p.from.op);
+                b.states[i..]
+                    .iter()
+                    .take_while(|s| s.0 <= p.to.op)
+                    .all(|&(op_i, a0)| {
+                        let n = b.ops[op_i as usize - 1].2 as usize;
+                        light(Ask::State(&b.args[a0 as usize..a0 as usize + n]))
+                    })
+            };
+            let do_ok = gs_ok && (!p.has_dos || b.dos.len() > MANY || b.xobjects_in(p.from.op, p.to.op).all(|n| light(Ask::XObject(n))));
+            if do_ok {
+                let s = Segment { batch: b.clone(), from: p.from, to: p.to, needed: p.needed.clone() };
+                (self.at, self.atom, self.pre_idx) = (p.to, p.last_atom as usize + 1, self.pre_idx + 1);
+                return Ok(s);
+            }
         }
         // Where a step begins, or nowhere.
         let before = self.atom.checked_sub(1).map(|i| &atoms[i]);
@@ -838,7 +1019,7 @@ impl<'a> PipedOps<'a> {
             self.cur = Some(Arc::new(match &mut self.from {
                 Batches::Part => return None,
                 Batches::Sent(rx, ready) => {
-                    let mut next = || rx.recv().ok()?.recv().ok();
+                    let next = || rx.recv().ok()?.recv().ok();
                     while ready.is_empty() {
                         let mut p = next()?;
                         let mut more = 1;
@@ -846,14 +1027,16 @@ impl<'a> PipedOps<'a> {
                             // It was cut in the wrong place: join it with
                             // what follows, more each time.
                             let len = p.text.len();
-                            (0..more).map_while(|_| next()).for_each(|n| p.text.extend(n.text));
+                            (0..more).map_while(|_| next()).for_each(|n| p.text.extend_from_slice(&n.text));
                             if p.text.len() == len {
                                 break; // that was all
                             }
-                            p = Lexed::new(p.text);
+                            let text = std::mem::take(&mut p.text);
+                            let pool = p.pool.take();
+                            p = Lexed::new(text, pool);
                             more *= 2;
                         }
-                        *ready = p.batches;
+                        *ready = std::mem::take(&mut p.batches);
                     }
                     ready.pop_front()?
                 }
@@ -869,6 +1052,7 @@ impl<'a> PipedOps<'a> {
             self.end = self.cur.as_ref().map_or(0, |b| b.ops.len() as u32);
             self.at = Place::default();
             self.atom = 0;
+            self.pre_idx = 0;
         }
         Some(())
     }

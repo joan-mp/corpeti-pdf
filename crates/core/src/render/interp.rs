@@ -272,6 +272,9 @@ struct Named {
     own: Names,
     /// What others found out who draw parts of the same stream.
     shared: Arc<Mutex<Names>>,
+    /// 1-entry fast caches for consecutive repeated `Tf` / `cs` names.
+    last_font: Option<(Vec<u8>, Option<Near<Font>>)>,
+    last_color: Option<(Vec<u8>, ColorState)>,
     xobjects: HashMap<Vec<u8>, Option<ObjRef>>,
     /// Whether a `gs` takes no time.
     light: HashMap<Vec<u8>, bool>,
@@ -644,13 +647,17 @@ impl<'a> Interp<'a> {
         };
         self.canvas.add(fork::Fork::begin(start));
         // How often a pattern is used counts.
-        let mut used = self.used.clone();
-        for n in what.patterns() {
-            if let Some(r) = self.lookup("Pattern", n).and_then(|p| p.as_ref()) {
-                *used.entry(r).or_insert(0) += 1;
+        if what.has_patterns() {
+            let mut pat_refs = Vec::new();
+            for n in what.patterns() {
+                if let Some(r) = self.lookup("Pattern", n).and_then(|p| p.as_ref()) {
+                    pat_refs.push(r);
+                }
+            }
+            for r in pat_refs {
+                *self.used.entry(r).or_insert(0) += 1;
             }
         }
-        self.used = used;
         if !self.apart {
             self.part += 1;
         }
@@ -951,15 +958,33 @@ impl<'a> Interp<'a> {
                     return;
                 }
                 if let Some(o) = a.first() {
-                    let known = o.as_name().and_then(|n| self.named.color(n));
-                    let st = known.unwrap_or_else(|| {
-                        let st = ColorState::new(ColorSpace::parse(self.doc, o, self.res.last().map(|r| &**r)).unwrap_or(ColorSpace::Gray));
-                        if let Object::Name(n) = o {
-                            self.named.own.colors.insert(n.as_bytes().to_vec(), st.clone());
-                            self.named.shared.lock().colors.insert(n.as_bytes().to_vec(), st.clone());
+                    let st = if let Some(n) = o.as_name() {
+                        if let Some((k, v)) = &self.named.last_color {
+                            if k.as_slice() == n {
+                                v.clone()
+                            } else {
+                                let v = self.named.color(n).unwrap_or_else(|| {
+                                    let st = ColorState::new(ColorSpace::parse(self.doc, o, self.res.last().map(|r| &**r)).unwrap_or(ColorSpace::Gray));
+                                    self.named.own.colors.insert(n.to_vec(), st.clone());
+                                    self.named.shared.lock().colors.insert(n.to_vec(), st.clone());
+                                    st
+                                });
+                                self.named.last_color = Some((n.to_vec(), v.clone()));
+                                v
+                            }
+                        } else {
+                            let v = self.named.color(n).unwrap_or_else(|| {
+                                let st = ColorState::new(ColorSpace::parse(self.doc, o, self.res.last().map(|r| &**r)).unwrap_or(ColorSpace::Gray));
+                                self.named.own.colors.insert(n.to_vec(), st.clone());
+                                self.named.shared.lock().colors.insert(n.to_vec(), st.clone());
+                                st
+                            });
+                            self.named.last_color = Some((n.to_vec(), v.clone()));
+                            v
                         }
-                        st
-                    });
+                    } else {
+                        ColorState::new(ColorSpace::parse(self.doc, o, self.res.last().map(|r| &**r)).unwrap_or(ColorSpace::Gray))
+                    };
                     if op == b"CS" {
                         self.gs.stroke = st;
                     } else {
@@ -994,16 +1019,28 @@ impl<'a> Interp<'a> {
                 thread_local! {
                     static DEVICE: [Near<ColorSpace>; 3] = [ColorSpace::Gray, ColorSpace::Rgb, ColorSpace::Cmyk].map(|c| Near::new(Arc::new(c)));
                 }
-                let cs = DEVICE.with(|d| match op {
-                    b"G" | b"g" => d[0].clone(),
-                    b"RG" | b"rg" => d[1].clone(),
-                    _ => d[2].clone(),
-                });
-                let st = ColorState { rgb: to_rgb32(&cs, &Numbers::of(a)), cs, pattern: None };
-                if op[0].is_ascii_uppercase() {
-                    self.gs.stroke = st;
-                } else {
-                    self.gs.fill = st;
+                let target = if op[0].is_ascii_uppercase() { &mut self.gs.stroke } else { &mut self.gs.fill };
+                target.pattern = None;
+                match op {
+                    b"RG" | b"rg" => {
+                        target.rgb = [num(a, 0).clamp(0.0, 1.0) as f32, num(a, 1).clamp(0.0, 1.0) as f32, num(a, 2).clamp(0.0, 1.0) as f32];
+                        if !matches!(&**target.cs, ColorSpace::Rgb) {
+                            target.cs = DEVICE.with(|d| d[1].clone());
+                        }
+                    }
+                    b"G" | b"g" => {
+                        let g = num(a, 0).clamp(0.0, 1.0) as f32;
+                        target.rgb = [g, g, g];
+                        if !matches!(&**target.cs, ColorSpace::Gray) {
+                            target.cs = DEVICE.with(|d| d[0].clone());
+                        }
+                    }
+                    _ => {
+                        if !matches!(&**target.cs, ColorSpace::Cmyk) {
+                            target.cs = DEVICE.with(|d| d[2].clone());
+                        }
+                        target.rgb = to_rgb32(&target.cs, &Numbers::of(a));
+                    }
                 }
             }
             // ---------------------------------------------------------- text
@@ -1030,7 +1067,22 @@ impl<'a> Interp<'a> {
             b"Tf" => {
                 self.gs.font_size = num(a, 1);
                 if let Some(n) = a.first().and_then(|o| o.as_name()) {
-                    self.gs.font = self.load_font(n);
+                    if let Some((k, v)) = &self.named.last_font {
+                        if k.as_slice() == n {
+                            let same = match (&self.gs.font, v) {
+                                (Some(a), Some(b)) => Arc::ptr_eq(&a.0, &b.0),
+                                (None, None) => true,
+                                _ => false,
+                            };
+                            if !same {
+                                self.gs.font = v.clone();
+                            }
+                            return;
+                        }
+                    }
+                    let f = self.load_font(n);
+                    self.named.last_font = Some((n.to_vec(), f.clone()));
+                    self.gs.font = f;
                 }
             }
             b"Td" => {
@@ -1392,15 +1444,38 @@ impl<'a> Interp<'a> {
         let sm = self.gs.smask.clone();
         const LIM: f64 = 3.0e4;
         let huge = b.x0 < -LIM || b.y0 < -LIM || b.x1 > LIM || b.y1 > LIM || dev_w > 1.0e4;
-        // Huge thin paths: quads into the accumulation rasterizer.
+        // Huge thin paths: rasterize asynchronously into a premultiplied RGBA
+        // buffer when the canvas does not need special group compositing, so
+        // the main thread keeps dispatching subsequent segments immediately.
         if path.len() > 20_000 && lw * scale <= 2.0 && dash.is_none() {
             let area = IRect::from_rect(&b).intersect(&clip);
             if area.is_empty() {
                 return;
             }
-            let t0 = std::time::Instant::now();
             let square = self.gs.cap != tiny_skia::LineCap::Butt || self.gs.join != tiny_skia::LineJoin::Bevel;
             let wpx = (lw * scale).max(0.0);
+            let rgb = self.out(self.gs.stroke.rgb);
+            let stroke_a = self.gs.stroke_alpha * light;
+            if !self.canvas.is_special() {
+                let color = super::fill::Ink::at(&super::fill::SolidBlend::new(rgb, stroke_a), 0);
+                let path_owned = path.clone();
+                let soon = Arc::new(super::later::Soon::<Vec<u8>>::default());
+                let out_soon = soon.clone();
+                rayon::spawn(move || {
+                    let t0 = std::time::Instant::now();
+                    let rgba = if wpx < 1.0 {
+                        super::raster::thin_stroke_rgba(&path_owned, &ctm, area, wpx.max(1e-6), color)
+                    } else {
+                        super::raster::stroke_rgba(&path_owned, &ctm, area, wpx, square, color)
+                    };
+                    crate::trace("accumulation stroke", t0);
+                    out_soon.set(rgba);
+                });
+                let px = Arc::new(super::sample::AsyncRgba { soon, bytes: area.w as usize * area.h as usize * 4 });
+                self.canvas.draw_pixels_async(area, px, 1.0, self.gs.blend, sm.as_ref());
+                return;
+            }
+            let t0 = std::time::Instant::now();
             let cov = if wpx < 1.0 {
                 super::raster::thin_stroke_coverage(path, &ctm, area, wpx.max(1e-6))
             } else {
@@ -1408,7 +1483,7 @@ impl<'a> Interp<'a> {
             };
             crate::trace("accumulation stroke", t0);
             let mask = super::GlyphMask { dx: 0, dy: 0, w: area.w, h: area.h, cov };
-            self.canvas.draw_glyph(Arc::new(mask), area, self.out(self.gs.stroke.rgb), self.gs.stroke_alpha * light, self.gs.blend, sm.as_ref());
+            self.canvas.draw_glyph(Arc::new(mask), area, rgb, stroke_a, self.gs.blend, sm.as_ref());
             return;
         }
         let (rgb, blend) = (self.out(self.gs.stroke.rgb), self.gs.blend);

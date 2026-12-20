@@ -334,12 +334,79 @@ pub fn stroke_coverage(path: &UPath, m: &Matrix, rect: IRect, w_px: f64, square_
 /// Coverage of a hairline-thin stroke (device width < 1 px): each segment
 /// deposits width x (length inside the pixel), summed and saturated. Exact
 /// in the limit of thin strokes; joins/caps are negligible at this width.
-/// Parallel over chunks of the path, no intermediate geometry is stored.
+/// Parallel over chunks of the path into a single shared atomic fixed-point
+/// buffer with per-thread pixel coalescing.
 pub fn thin_stroke_coverage(path: &UPath, m: &Matrix, rect: IRect, w_px: f64) -> Vec<u8> {
     let (w, h) = (rect.w.max(0) as usize, rect.h.max(0) as usize);
     if w == 0 || h == 0 {
         return vec![0u8; w * h];
     }
+    let acc_buf = thin_stroke_accum(path, m, rect, w_px);
+    const SHIFT: u32 = 18;
+    const SAT: u32 = 1 << SHIFT;
+    let mut out = vec![0u8; w * h];
+    let cvt = |(dst, src): (&mut [u8], &[u32])| {
+        for (d, &v) in dst.iter_mut().zip(src) {
+            *d = ((v.min(SAT) * 255 + (SAT >> 1)) >> SHIFT) as u8;
+        }
+    };
+    if out.len() >= 16384 {
+        out.par_chunks_mut(16384).zip(acc_buf.par_chunks(16384)).for_each(cvt);
+    } else {
+        cvt((&mut out, &acc_buf));
+    }
+    out
+}
+
+/// Premultiplied RGBA directly from a thin stroke coverage accumulation, avoiding
+/// an intermediate coverage buffer when composited asynchronously.
+pub fn thin_stroke_rgba(path: &UPath, m: &Matrix, rect: IRect, w_px: f64, color: u32) -> Vec<u8> {
+    let (w, h) = (rect.w.max(0) as usize, rect.h.max(0) as usize);
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let acc_buf = thin_stroke_accum(path, m, rect, w_px);
+    const SHIFT: u32 = 18;
+    const SAT: u32 = 1 << SHIFT;
+    let mut out = vec![0u8; w * h * 4];
+    let cvt = |(dst, src): (&mut [u8], &[u32])| {
+        for (d, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+            if v != 0 {
+                let k = (v.min(SAT) * 255 + (SAT >> 1)) >> SHIFT;
+                *d = super::fill::scale(color, k).to_le_bytes();
+            }
+        }
+    };
+    if acc_buf.len() >= 16384 {
+        out.par_chunks_mut(16384 * 4).zip(acc_buf.par_chunks(16384)).for_each(cvt);
+    } else {
+        cvt((&mut out, &acc_buf));
+    }
+    out
+}
+
+/// Premultiplied RGBA directly from a thin-quad stroke coverage.
+pub fn stroke_rgba(path: &UPath, m: &Matrix, rect: IRect, w_px: f64, square_ends: bool, color: u32) -> Vec<u8> {
+    let cov = stroke_coverage(path, m, rect, w_px, square_ends);
+    let mut out = vec![0u8; cov.len() * 4];
+    let cvt = |(dst, src): (&mut [u8], &[u8])| {
+        for (d, &k) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+            if k != 0 {
+                *d = super::fill::scale(color, k as u32).to_le_bytes();
+            }
+        }
+    };
+    if cov.len() >= 16384 {
+        out.par_chunks_mut(16384 * 4).zip(cov.par_chunks(16384)).for_each(cvt);
+    } else {
+        cvt((&mut out, &cov));
+    }
+    out
+}
+
+fn thin_stroke_accum(path: &UPath, m: &Matrix, rect: IRect, w_px: f64) -> Vec<u32> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let (w, h) = (rect.w.max(0) as usize, rect.h.max(0) as usize);
     let (ox, oy) = (rect.x as f64, rect.y as f64);
     let tf = |x: f64, y: f64| {
         let p = m.apply(x, y);
@@ -348,84 +415,115 @@ pub fn thin_stroke_coverage(path: &UPath, m: &Matrix, rect: IRect, w_px: f64) ->
     let threads = rayon::current_num_threads().max(1);
     let nchunks = if path.len() < 50_000 { 1 } else { threads * 2 };
     let per = path.len().div_ceil(nchunks);
+    const SHIFT: u32 = 18;
+    const SAT: u32 = 1 << SHIFT;
+    const FP: f32 = SAT as f32;
     let hw = w_px as f32;
     let (wf, hf) = (w as f32, h as f32);
-    let deposit = |buf: &mut [f32], a: (f64, f64), b: (f64, f64)| {
-        let (ax, ay, bx, by) = (a.0 as f32, a.1 as f32, b.0 as f32, b.1 as f32);
-        if (ax < 0.0 && bx < 0.0) || (ay < 0.0 && by < 0.0) || (ax >= wf && bx >= wf) || (ay >= hf && by >= hf) {
-            return;
-        }
-        let (dx, dy) = (bx - ax, by - ay);
-        let len = (dx * dx + dy * dy).sqrt();
-        if !(len > 0.0) || !len.is_finite() {
-            return;
-        }
-        let n = ((len * 2.0).ceil() as usize).clamp(1, 1 << 16);
-        let step = 1.0 / n as f32;
-        let ink = hw * len * step;
-        for k in 0..n {
-            let t = (k as f32 + 0.5) * step;
-            let x = ax + dx * t;
-            let y = ay + dy * t;
-            if x >= 0.0 && y >= 0.0 && x < wf && y < hf {
-                buf[y as usize * w + x as usize] += ink;
+    // Single OS-zeroed buffer shared across all chunks (5.76 MB for 1200x1200).
+    let acc_buf = vec![0u32; w * h];
+    // SAFETY: AtomicU32 has identical size, alignment, and validity as u32.
+    let acc: &[AtomicU32] = unsafe { std::slice::from_raw_parts(acc_buf.as_ptr().cast(), acc_buf.len()) };
+    let flush = |idx: usize, ink: u32| {
+        if ink != 0 {
+            // SAFETY: idx is always validated before caching.
+            let slot = unsafe { acc.get_unchecked(idx) };
+            if slot.load(Ordering::Relaxed) < SAT {
+                slot.fetch_add(ink, Ordering::Relaxed);
             }
         }
     };
-    let acc: Vec<f32> = path.chunks(per)
-        .into_par_iter()
-        .map(|(mut cur, mut start, segments)| {
-            let mut buf = vec![0f32; w * h];
-            for s in segments {
-                match s {
-                    Seg::M(x, y) => {
-                        cur = (x, y);
-                        start = cur;
+    path.chunks(per).into_par_iter().for_each(|(mut cur, mut start, segments)| {
+        let mut last_idx = usize::MAX;
+        let mut last_ink = 0u32;
+        let mut deposit = |a: (f64, f64), b: (f64, f64)| {
+            let (ax, ay, bx, by) = (a.0 as f32, a.1 as f32, b.0 as f32, b.1 as f32);
+            if (ax < 0.0 && bx < 0.0) || (ay < 0.0 && by < 0.0) || (ax >= wf && bx >= wf) || (ay >= hf && by >= hf) {
+                return;
+            }
+            let (dx, dy) = (bx - ax, by - ay);
+            let len = (dx * dx + dy * dy).sqrt();
+            if !(len > 0.0) || !len.is_finite() {
+                return;
+            }
+            let n = ((len * 2.0).ceil() as usize).clamp(1, 1 << 16);
+            let step = 1.0 / n as f32;
+            let ink = (hw * len * step * FP + 0.5) as u32;
+            if ink == 0 {
+                return;
+            }
+            let (sx, sy) = (dx * step, dy * step);
+            let mut x = ax + sx * 0.5;
+            let mut y = ay + sy * 0.5;
+            let inside = ax >= 0.0 && ay >= 0.0 && ax < wf && ay < hf && bx >= 0.0 && by >= 0.0 && bx < wf && by < hf;
+            if inside {
+                for _ in 0..n {
+                    let idx = (y as usize) * w + (x as usize);
+                    if idx == last_idx {
+                        last_ink = last_ink.saturating_add(ink);
+                    } else {
+                        flush(last_idx, last_ink);
+                        last_idx = idx;
+                        last_ink = ink;
                     }
-                    Seg::L(x, y) => {
-                        deposit(&mut buf, tf(cur.0, cur.1), tf(x, y));
-                        cur = (x, y);
-                    }
-                    Seg::C(x1, y1, x2, y2, x3, y3) => {
-                        let p0 = tf(cur.0, cur.1);
-                        let (p1, p2, p3) = (tf(x1, y1), tf(x2, y2), tf(x3, y3));
-                        let dd = ((p1.0 - 2.0 * p2.0 + p3.0).abs() + (p1.1 - 2.0 * p2.1 + p3.1).abs())
-                            .max((p0.0 - 2.0 * p1.0 + p2.0).abs() + (p0.1 - 2.0 * p1.1 + p2.1).abs());
-                        let n = ((dd * 3.0).sqrt().ceil() as usize).clamp(1, 64);
-                        let mut prev = p0;
-                        for i in 1..=n {
-                            let t = i as f64 / n as f64;
-                            let u = 1.0 - t;
-                            let q = (
-                                u * u * u * p0.0 + 3.0 * u * u * t * p1.0 + 3.0 * u * t * t * p2.0 + t * t * t * p3.0,
-                                u * u * u * p0.1 + 3.0 * u * u * t * p1.1 + 3.0 * u * t * t * p2.1 + t * t * t * p3.1,
-                            );
-                            deposit(&mut buf, prev, q);
-                            prev = q;
+                    x += sx;
+                    y += sy;
+                }
+            } else {
+                for _ in 0..n {
+                    if x >= 0.0 && y >= 0.0 && x < wf && y < hf {
+                        let idx = (y as usize) * w + (x as usize);
+                        if idx == last_idx {
+                            last_ink = last_ink.saturating_add(ink);
+                        } else {
+                            flush(last_idx, last_ink);
+                            last_idx = idx;
+                            last_ink = ink;
                         }
-                        cur = (x3, y3);
                     }
-                    Seg::Z => {
-                        deposit(&mut buf, tf(cur.0, cur.1), tf(start.0, start.1));
-                        cur = start;
-                    }
+                    x += sx;
+                    y += sy;
                 }
             }
-            buf
-        })
-        .reduce(
-            || Vec::new(),
-            |mut a, b| {
-                if a.is_empty() {
-                    return b;
+        };
+        for s in segments {
+            match s {
+                Seg::M(x, y) => {
+                    cur = (x, y);
+                    start = cur;
                 }
-                if !b.is_empty() {
-                    a.iter_mut().zip(&b).for_each(|(x, y)| *x += y);
+                Seg::L(x, y) => {
+                    deposit(tf(cur.0, cur.1), tf(x, y));
+                    cur = (x, y);
                 }
-                a
-            },
-        );
-    acc.iter().map(|&v| (v.min(1.0) * 255.0 + 0.5) as u8).collect()
+                Seg::C(x1, y1, x2, y2, x3, y3) => {
+                    let p0 = tf(cur.0, cur.1);
+                    let (p1, p2, p3) = (tf(x1, y1), tf(x2, y2), tf(x3, y3));
+                    let dd = ((p1.0 - 2.0 * p2.0 + p3.0).abs() + (p1.1 - 2.0 * p2.1 + p3.1).abs())
+                        .max((p0.0 - 2.0 * p1.0 + p2.0).abs() + (p0.1 - 2.0 * p1.1 + p2.1).abs());
+                    let n = ((dd * 3.0).sqrt().ceil() as usize).clamp(1, 64);
+                    let mut prev = p0;
+                    for i in 1..=n {
+                        let t = i as f64 / n as f64;
+                        let u = 1.0 - t;
+                        let q = (
+                            u * u * u * p0.0 + 3.0 * u * u * t * p1.0 + 3.0 * u * t * t * p2.0 + t * t * t * p3.0,
+                            u * u * u * p0.1 + 3.0 * u * u * t * p1.1 + 3.0 * u * t * t * p2.1 + t * t * t * p3.1,
+                        );
+                        deposit(prev, q);
+                        prev = q;
+                    }
+                    cur = (x3, y3);
+                }
+                Seg::Z => {
+                    deposit(tf(cur.0, cur.1), tf(start.0, start.1));
+                    cur = start;
+                }
+            }
+        }
+        flush(last_idx, last_ink);
+    });
+    acc_buf
 }
 
 /// The same for a line that crosses many columns in each row: all but the

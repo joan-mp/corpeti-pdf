@@ -75,6 +75,24 @@ impl Texels for Vec<u8> {
     }
 }
 
+/// Premultiplied RGBA buffer produced asynchronously on a background worker.
+pub struct AsyncRgba {
+    pub soon: Arc<Soon<Vec<u8>>>,
+    pub bytes: usize,
+}
+
+impl Texels for AsyncRgba {
+    fn rgba(&self) -> &[u8] {
+        self.soon.get().unwrap()
+    }
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+    fn due(&self) -> Option<Arc<dyn Due>> {
+        Some(self.soon.clone())
+    }
+}
+
 impl Texels for crate::image::DecodedImage {
     fn rgba(&self) -> &[u8] {
         &self.rgba

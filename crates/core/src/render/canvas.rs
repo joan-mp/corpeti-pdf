@@ -652,6 +652,20 @@ impl Canvas {
         self.draw_pixmap(r, &pm, alpha, blend, smask, None);
     }
 
+    /// Composite an asynchronous premultiplied RGBA buffer if the layer does
+    /// not need special (knockout / non-isolated) handling.
+    pub(super) fn draw_pixels_async(&mut self, r: IRect, px: Arc<dyn Texels>, alpha: f32, blend: BlendMode, smask: Option<&Arc<SoftMask>>) -> bool {
+        if self.special() {
+            return false;
+        }
+        self.draw_pixels(r, r, px, alpha, blend, smask);
+        true
+    }
+
+    pub(super) fn is_special(&self) -> bool {
+        self.special()
+    }
+
     /// The same, whenever it is needed. Only `part` of
     /// it is not empty.
     fn draw_pixels(&mut self, r: IRect, part: IRect, px: Arc<dyn Texels>, alpha: f32, blend: BlendMode, smask: Option<&Arc<SoftMask>>) {

@@ -145,25 +145,53 @@ pub struct Numbers<'a> {
     v: &'a [f64; MOST],
     /// Those without a dot, a bit for each.
     whole: u32,
+    /// Those that are `/Name` slices in `buf`.
+    names: u32,
+    /// Those that are `(string)` slices in `buf`.
+    strs: u32,
+    slices: &'a [(usize, usize); MOST],
+    buf: &'a [u8],
     n: usize,
 }
 
-impl Numbers<'_> {
+impl<'a> Numbers<'a> {
+    /// True if every operand is a number (no names or strings).
+    #[inline(always)]
+    pub fn all_numbers(&self) -> bool {
+        (self.names | self.strs) == 0
+    }
+
     /// Zero if there is none.
     #[inline(always)]
     pub fn get(&self, i: usize) -> f64 {
         if i < self.n { self.v[i] } else { 0.0 }
     }
 
-    pub fn objects(&self) -> impl Iterator<Item = crate::object::Object> + '_ {
-        use crate::object::Object;
-        self.v[..self.n].iter().enumerate().map(|(i, &v)| if self.whole >> i & 1 == 1 { Object::Int(v as i64) } else { Object::Real(v) })
+    #[inline(always)]
+    pub fn push_objects(&self, out: &mut Vec<crate::object::Object>) {
+        use crate::object::{Name, Object};
+        for i in 0..self.n {
+            let bit = 1u32 << i;
+            let o = if self.names & bit != 0 {
+                let (a, b) = self.slices[i];
+                Object::Name(Name::new(&self.buf[a..b]))
+            } else if self.strs & bit != 0 {
+                let (a, b) = self.slices[i];
+                Object::String(Name::new(&self.buf[a..b]))
+            } else if self.whole & bit != 0 {
+                Object::Int(self.v[i] as i64)
+            } else {
+                Object::Real(self.v[i])
+            };
+            out.push(o);
+        }
     }
 }
 
 /// Read operations from `from` on, for as long as `each` wants more. It gets
-/// the operator and its operands. Returns where the first one starts that was
-/// not read: there is something else there, or not enough behind it.
+/// the operator and its operands (plain numbers, simple unescaped `/Name`s,
+/// and simple unescaped `(string)`s). Returns where the first one starts that
+/// was not read: there is something else there, or not enough behind it.
 #[inline(always)]
 pub fn read(buf: &[u8], from: usize, mut each: impl FnMut(&[u8], Numbers) -> bool) -> usize {
     let mut done = from;
@@ -171,7 +199,8 @@ pub fn read(buf: &[u8], from: usize, mut each: impl FnMut(&[u8], Numbers) -> boo
         return done;
     }
     let mut v = [0.0; MOST];
-    let (mut n, mut whole) = (0, 0);
+    let mut slices = [(0usize, 0usize); MOST];
+    let (mut n, mut whole, mut names, mut strs) = (0usize, 0u32, 0u32, 0u32);
     let mut p = from;
     'wide: while let Some(b) = buf.get(p..p + WIDE) {
         let b: &[u8; WIDE] = b.try_into().unwrap();
@@ -180,6 +209,42 @@ pub fn read(buf: &[u8], from: usize, mut each: impl FnMut(&[u8], Numbers) -> boo
         let mut left = !m.space;
         while left != 0 {
             let s = left.trailing_zeros();
+            let first = b[s as usize % WIDE];
+            if first == b'(' {
+                // Fast path for unescaped literal strings without nested parens or CR.
+                if n >= MOST {
+                    return done;
+                }
+                let mut j = s as usize + 1;
+                let mut ok = false;
+                while j < WIDE {
+                    let c = b[j];
+                    if c == b')' {
+                        ok = true;
+                        break;
+                    }
+                    if c == b'\\' || c == b'(' || c == b'\r' {
+                        return done;
+                    }
+                    j += 1;
+                }
+                if !ok {
+                    if s == 0 {
+                        return done;
+                    }
+                    p += s as usize;
+                    continue 'wide;
+                }
+                slices[n] = (p + s as usize + 1, p + j);
+                strs |= 1u32 << n;
+                n += 1;
+                let next = j + 1;
+                if next >= WIDE {
+                    break;
+                }
+                left = (!m.space) & (!0u64 << next);
+                continue;
+            }
             let ends = m.space & (!0 << s);
             if ends == 0 {
                 // It goes on behind these bytes.
@@ -192,7 +257,21 @@ pub fn read(buf: &[u8], from: usize, mut each: impl FnMut(&[u8], Numbers) -> boo
             let e = ends.trailing_zeros();
             let behind = !0 << e;
             left &= behind;
-            let neg = b[s as usize % WIDE] == b'-';
+            if first == b'/' {
+                // Fast path for simple unescaped `/Name` followed by whitespace.
+                if n >= MOST {
+                    return done;
+                }
+                let name = &b[s as usize + 1..e as usize];
+                if !name.iter().all(|&c| is_regular(c) && c != b'#') {
+                    return done;
+                }
+                slices[n] = (p + s as usize + 1, p + e as usize);
+                names |= 1u32 << n;
+                n += 1;
+                continue;
+            }
+            let neg = first == b'-';
             let token = (!0 << s << neg as u32) & !behind;
             if token & !number == 0 {
                 let dots = m.dot & token;
@@ -208,20 +287,21 @@ pub fn read(buf: &[u8], from: usize, mut each: impl FnMut(&[u8], Numbers) -> boo
                 let x = value(last, digits, after);
                 // Without a dot there is no negative zero.
                 let minus = (neg & (has | (x != 0))) as u64;
-                v[n] = f64::from_bits((x as i64 as f64 / PARTS[after as usize % 32]).to_bits() ^ minus << 63);
+                let f = if has { x as i64 as f64 / PARTS[after as usize % 32] } else { x as i64 as f64 };
+                v[n] = f64::from_bits(f.to_bits() ^ minus << 63);
                 whole |= (!has as u32) << n;
                 n += 1;
             } else {
                 let op = &b[s as usize..e as usize];
-                // Numbers of another kind start with these.
-                if op.len() > 3 || matches!(op[0], b'0'..=b'9' | b'+' | b'-' | b'.') || !op.iter().all(|&c| is_regular(c)) {
+                // Numbers of another kind start with these; BI needs inline image parsing.
+                if op.len() > 3 || op == b"BI" || matches!(first, b'0'..=b'9' | b'+' | b'-' | b'.') || !op.iter().all(|&c| is_regular(c)) {
                     return done;
                 }
                 done = p + e as usize;
-                if !each(op, Numbers { v: &v, whole, n }) {
+                if !each(op, Numbers { v: &v, whole, names, strs, slices: &slices, buf, n }) {
                     return done;
                 }
-                (n, whole) = (0, 0);
+                (n, whole, names, strs) = (0, 0, 0, 0);
             }
         }
         p += WIDE;

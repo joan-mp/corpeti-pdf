@@ -987,7 +987,7 @@ fn coordinate(
     // A sequential reader can only use so much lookahead; each chunk in
     // flight holds its whole output.
     let inflight = match &dest {
-        Dest::Reader(_) => (workers + 2).min(4),
+        Dest::Reader(_) => (workers + 2).min(8),
         Dest::Sink(_) => workers + 2,
     };
     let workers = workers.min(inflight);

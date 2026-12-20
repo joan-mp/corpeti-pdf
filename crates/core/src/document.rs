@@ -638,7 +638,7 @@ impl Document {
                 };
                 // Pieces are kept unpacked: make less of them if they swell.
                 let swells = filters::swells(shared.as_ref());
-                let r: Box<dyn Read + Send + 'a> = Box::new(crate::inflate::ParallelInflate::new(shared, if swells { 16 << 10 } else { 256 << 10 }));
+                let r: Box<dyn Read + Send + 'a> = Box::new(crate::inflate::ParallelInflate::new(shared, if swells { 16 << 10 } else { 128 << 10 }));
                 let r = filters::with_predictor(r, &first.params);
                 return apply_chain(r, &chain[1..]);
             }

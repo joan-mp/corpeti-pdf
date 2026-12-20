@@ -71,6 +71,7 @@ pub enum Role {
     Cap,
     Join,
     Miter,
+    Dash,
 }
 
 const PLACE: u32 = 1;
@@ -83,8 +84,8 @@ const ALWAYS: u32 = 1 << 31;
 
 impl Role {
     /// Of an operator and its operands.
+    #[inline]
     pub fn of(op: &[u8], a: &[crate::object::Object]) -> Role {
-        let numbers = !a.is_empty() && a.iter().all(|o| o.as_f64().is_some());
         match op {
             b"cm" => Role::Add,
             b"ET" | b"ri" | b"i" | b"MP" | b"DP" | b"BX" | b"EX" => Role::Nothing,
@@ -104,14 +105,15 @@ impl Role {
             b"Tr" => Role::Mode,
             b"g" | b"rg" | b"k" => Role::Fill,
             b"cs" if !a.is_empty() => Role::Fill,
-            b"sc" | b"scn" if numbers => Role::FillValue,
+            b"sc" | b"scn" if !a.is_empty() && a.iter().all(|o| o.as_f64().is_some()) => Role::FillValue,
             b"G" | b"RG" | b"K" => Role::Stroke,
             b"CS" if !a.is_empty() => Role::Stroke,
-            b"SC" | b"SCN" if numbers => Role::StrokeValue,
+            b"SC" | b"SCN" if !a.is_empty() && a.iter().all(|o| o.as_f64().is_some()) => Role::StrokeValue,
             b"w" => Role::Width,
             b"J" => Role::Cap,
             b"j" => Role::Join,
             b"M" => Role::Miter,
+            b"d" => Role::Dash,
             _ => Role::Any,
         }
     }
@@ -140,14 +142,14 @@ impl Role {
 /// not those that set what is set again before anybody looks at it. From the
 /// last to the first, though what ends a section begun before comes last.
 pub fn needed(atoms: &[Atom], from: usize, out: &mut Vec<u32>) {
-    const EFFECTS: [(u32, u32); Role::Miter as usize + 1] = {
+    const EFFECTS: [(u32, u32); Role::Dash as usize + 1] = {
         // In the order they are declared in.
         let all = [
             Role::Any, Role::Add, Role::Nothing, Role::Begin, Role::End, Role::Place, Role::Move, Role::MoveLead, Role::Line, Role::Lead, Role::Font,
             Role::CharSpace, Role::WordSpace, Role::Scale, Role::Rise, Role::Mode, Role::Fill, Role::FillValue, Role::Stroke, Role::StrokeValue,
-            Role::Width, Role::Cap, Role::Join, Role::Miter,
+            Role::Width, Role::Cap, Role::Join, Role::Miter, Role::Dash,
         ];
-        let mut e = [(0, 0); Role::Miter as usize + 1];
+        let mut e = [(0, 0); Role::Dash as usize + 1];
         let mut i = 0;
         while i < e.len() {
             assert!(all[i] as usize == i);
@@ -214,6 +216,10 @@ pub struct Planner {
 }
 
 impl Planner {
+    pub fn with_capacity(atoms: usize) -> Self {
+        Planner { atoms: Vec::with_capacity(atoms), ..Default::default() }
+    }
+
     pub fn clear(&mut self) {
         self.atoms.clear();
         self.frames.clear();

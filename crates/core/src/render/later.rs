@@ -78,7 +78,7 @@ pub trait Due: Send + Sync {
         super::fork::must_wait();
         if rayon::current_thread_index().is_none() {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            let c = Countdown::new(true, move || drop(tx.send(())));
+            let c = Countdown::new(true, move || { let _ = tx.send(()); });
             self.join(&c);
             c.one();
             let _ = rx.recv();
