@@ -767,65 +767,153 @@ impl<'a> Shrink<'a> {
     }
 }
 
+/// Averages of an output row.
 fn flush_row(acc: &[u32], out: &mut [u8]) {
-    for (o, a) in out.chunks_exact_mut(4).zip(acc.chunks_exact(5)) {
+    // Times 2^40 / n, a little too large: for averages of bytes that makes
+    // no difference up to 65535 of them.
+    let mut last = (0u32, 0u64);
+    for (o, a) in out.as_chunks_mut::<4>().0.iter_mut().zip(acc.as_chunks::<5>().0) {
         let n = a[4].max(1);
-        o[0] = (a[0] / n) as u8;
-        o[1] = (a[1] / n) as u8;
-        o[2] = (a[2] / n) as u8;
-        o[3] = (a[3] / n) as u8;
+        if n > 65535 {
+            (0..4).for_each(|c| o[c] = (a[c] / n) as u8);
+            continue;
+        }
+        if n != last.0 {
+            last = (n, (1u64 << 40) / n as u64 + 1);
+        }
+        (0..4).for_each(|c| o[c] = ((a[c] as u64 * last.1) >> 40) as u8);
     }
 }
 
+/// Bytes of rows read before they are converted, while the next are read.
+const BATCH: usize = 4 << 20;
+
+/// Rows as they come, converted on other cores.
 fn convert_rows(p: &Params, r: &mut dyn Read, tw: usize, th: usize, ncomp: usize) -> Option<DecodedImage> {
-    let (w, h) = (p.w, p.h);
+    let h = p.h;
     let conv = RowConv::new(p, ncomp);
-    let row_bytes = conv.row_bytes;
-    let spans = spans(w, tw);
-    let mut row = vec![0u8; row_bytes];
-    let downsample = tw != w || th != h;
-    let mut acc: Vec<u32> = if downsample { vec![0; tw * 5] } else { Vec::new() };
-    let mut sum = downsample.then(|| Shrink::new(&conv, &spans));
+    let rb = conv.row_bytes;
+    if rb == 0 {
+        return None;
+    }
+    let size = Size { spans: spans(p.w, tw), w: p.w, h, tw, th };
     let mut out = vec![0u8; tw * th * 4];
-    let mut cur_out_y = 0usize;
-    for y in 0..h {
-        // Read one row (short reads at EOF leave zeros).
-        let mut got = 0;
-        while got < row_bytes {
-            match r.read(&mut row[got..]) {
-                Ok(0) => break,
-                Ok(n) => got += n,
-                Err(_) => break,
-            }
-        }
-        if got == 0 {
-            // Truncated image: keep what we have.
-            if y == 0 {
-                return None;
-            }
+    let lines = (BATCH / rb * th / h).clamp(1, th);
+    let (mut now, mut next) = (Vec::new(), Vec::new());
+    // As much as there is of the rows for some lines.
+    let mut read = |b: usize, to: &mut Vec<u8>| {
+        let rows = size.first(b * lines)..size.first(((b + 1) * lines).min(th));
+        to.clear();
+        let _ = r.take((rows.len() * rb) as u64).read_to_end(to);
+        to.len() == rows.len() * rb
+    };
+    let mut more = read(0, &mut now);
+    if now.is_empty() {
+        return None;
+    }
+    for (b, part) in out.chunks_mut(lines * tw * 4).enumerate() {
+        if now.is_empty() {
             break;
         }
-        row[got..].fill(0);
-        let Some(sum) = &mut sum else {
-            conv.convert(&row, &mut out[y * w * 4..(y + 1) * w * 4]);
-            continue;
-        };
-        let oy = (y * th) / h;
-        if oy != cur_out_y {
-            sum.settle(&mut acc);
-            flush_row(&acc, &mut out[cur_out_y * tw * 4..(cur_out_y + 1) * tw * 4]);
-            acc.fill(0);
-            cur_out_y = oy;
-        }
-        sum.add(&row, &mut acc);
-    }
-    if let Some(sum) = &mut sum {
-        sum.settle(&mut acc);
-        flush_row(&acc, &mut out[cur_out_y * tw * 4..(cur_out_y + 1) * tw * 4]);
-    } else {
-        premultiply(&mut out, conv.opaque);
+        rayon::in_place_scope(|s| {
+            let (conv, size, data) = (&conv, &size, &now);
+            let mut go = move || convert_lines(conv, size, data, b * lines, part);
+            next.clear();
+            if more && (b + 1) * lines < th {
+                s.spawn(move |_| go());
+                more = read(b + 1, &mut next);
+            } else {
+                go();
+            }
+        });
+        std::mem::swap(&mut now, &mut next);
     }
     Some(DecodedImage { width: tw as u32, height: th as u32, rgba: out, stencil: p.stencil, interpolate: false, part: WHOLE })
+}
+
+/// How large an image is, and how large it is to be.
+struct Size {
+    spans: Vec<usize>,
+    w: usize,
+    h: usize,
+    tw: usize,
+    th: usize,
+}
+
+impl Size {
+    /// The first row that goes into line `oy`.
+    fn first(&self, oy: usize) -> usize {
+        (oy * self.h).div_ceil(self.th)
+    }
+    /// Lines for one core at a time.
+    fn grain(&self) -> usize {
+        (300_000 * self.th / (self.w * self.h)).clamp(1, self.th)
+    }
+}
+
+/// Lines from `first` on, out of rows that begin with the first of those.
+fn convert_lines(conv: &RowConv, size: &Size, data: &[u8], first: usize, out: &mut [u8]) {
+    use rayon::prelude::*;
+    let (grain, line, top) = (size.grain(), size.tw * 4, size.first(first));
+    let one = |(b, out): (usize, &mut [u8])| {
+        let from = first + b * grain;
+        let mut lines = Lines::new(conv, size, from, out);
+        let mut short = Vec::new();
+        for y in size.first(from)..size.first(from + lines.out.len() / line) {
+            let Some(row) = row_of(data, y - top, conv.row_bytes, &mut short) else { break };
+            lines.put(y, row);
+        }
+        lines.end();
+    };
+    if out.len() <= grain * line {
+        return one((0, out));
+    }
+    out.par_chunks_mut(grain * line).enumerate().for_each(one);
+}
+
+/// Some lines of an image that is converted, and shrunk if it has to be.
+struct Lines<'a> {
+    conv: &'a RowConv<'a>,
+    size: &'a Size,
+    sum: Option<(Shrink<'a>, Vec<u32>)>,
+    first: usize,
+    oy: usize,
+    out: &'a mut [u8],
+}
+
+impl<'a> Lines<'a> {
+    fn new(conv: &'a RowConv<'a>, size: &'a Size, first: usize, out: &'a mut [u8]) -> Lines<'a> {
+        let same = size.tw == size.w && size.th == size.h;
+        let sum = (!same).then(|| (Shrink::new(conv, &size.spans), vec![0u32; size.tw * 5]));
+        Lines { conv, size, sum, first, oy: first, out }
+    }
+    fn put(&mut self, y: usize, row: &[u8]) {
+        let line = &mut self.out[(self.oy - self.first) * self.size.tw * 4..][..self.size.tw * 4];
+        if let Some((sum, acc)) = &mut self.sum {
+            sum.add(row, acc);
+            if y + 1 < self.size.first(self.oy + 1) {
+                return;
+            }
+            sum.settle(acc);
+            flush_row(acc, line);
+            acc.fill(0);
+        } else {
+            self.conv.convert(row, line);
+        }
+        self.oy += 1;
+    }
+    /// What there is of a line, if the data ended in it.
+    fn end(self) {
+        let line = self.size.tw * 4;
+        match self.sum {
+            Some((mut sum, mut acc)) if self.oy < self.first + self.out.len() / line => {
+                sum.settle(&mut acc);
+                flush_row(&acc, &mut self.out[(self.oy - self.first) * line..][..line]);
+            }
+            Some(_) => {}
+            None => premultiply(self.out, self.conv.opaque),
+        }
+    }
 }
 
 fn premultiply(px: &mut [u8], opaque: bool) {
@@ -848,74 +936,32 @@ enum Samples<'a> {
 /// The same for samples that are all there, or can be had in parts: on
 /// several cores.
 fn convert_samples(p: &Params, from: &Samples, tw: usize, th: usize, ncomp: usize, cancel: &(dyn Fn() -> bool + Sync)) -> Option<DecodedImage> {
-    use rayon::prelude::*;
     let (w, h) = (p.w, p.h);
     let conv = RowConv::new(p, ncomp);
-    let rb = conv.row_bytes;
-    if rb == 0 || matches!(from, Samples::All(d) if d.is_empty()) {
+    if conv.row_bytes == 0 || matches!(from, Samples::All(d) if d.is_empty()) {
         return None;
     }
-    let spans = spans(w, tw);
+    let size = Size { spans: spans(w, tw), w, h, tw, th };
     let mut out = vec![0u8; tw * th * 4];
-    // Output rows for one core at a time.
-    let rows = match from {
-        Samples::All(_) => 300_000 * th / (w * h),
-        Samples::Rows(j, _) => (j.grain() * th).div_ceil(h),
-    };
-    let rows = rows.clamp(1, th);
-    let first_of = |oy: usize| (oy * h).div_ceil(th);
-    let same = tw == w && th == h;
-    let band = |b: usize, out: &mut [u8]| {
-        let (first, n) = (b * rows, out.len() / (tw * 4));
-        let mut sum = (!same).then(|| (Shrink::new(&conv, &spans), vec![0u32; tw * 5]));
-        let mut oy = first;
-        let mut put = |y: usize, row: &[u8]| {
-            let line = &mut out[(oy - first) * tw * 4..][..tw * 4];
-            if let Some((sum, acc)) = &mut sum {
-                sum.add(row, acc);
-                if y + 1 < first_of(oy + 1) {
-                    return;
-                }
-                sum.settle(acc);
-                flush_row(acc, line);
-                acc.fill(0);
-            } else {
-                conv.convert(row, line);
-            }
-            oy += 1;
-        };
-        let want = first_of(first)..first_of(first + n);
-        match from {
-            Samples::All(d) => {
-                let mut short = Vec::new();
-                for y in want {
-                    let Some(row) = row_of(d, y, rb, &mut short) else { break };
-                    put(y, row);
-                }
-            }
-            Samples::Rows(j, broken) => {
+    match from {
+        Samples::All(d) => convert_lines(&conv, &size, d, 0, &mut out),
+        Samples::Rows(j, broken) => {
+            // Output rows for one core at a time.
+            let rows = (j.grain() * th).div_ceil(h).clamp(1, th);
+            let band = |b: usize, out: &mut [u8]| {
                 if broken.load(Relaxed) || cancel() {
                     return;
                 }
-                if j.each(want, &mut put).is_none() {
+                let first = b * rows;
+                let want = size.first(first)..size.first(first + out.len() / (tw * 4));
+                let mut lines = Lines::new(&conv, &size, first, out);
+                if j.each(want, &mut |y: usize, row: &[u8]| lines.put(y, row)).is_none() {
                     return broken.store(true, Relaxed);
                 }
-            }
+                lines.end();
+            };
+            _ = crate::jpeg::in_order(out.chunks_mut(rows * tw * 4), |b, out| Some(band(b, out)));
         }
-        match &mut sum {
-            // What there is of a row, if the data ended in it.
-            Some((sum, acc)) if oy < first + n => {
-                sum.settle(acc);
-                flush_row(acc, &mut out[(oy - first) * tw * 4..][..tw * 4]);
-            }
-            Some(_) => {}
-            None => premultiply(out, conv.opaque),
-        }
-    };
-    match from {
-        _ if rows == th => band(0, &mut out),
-        Samples::All(_) => out.par_chunks_mut(rows * tw * 4).enumerate().for_each(|(b, out)| band(b, out)),
-        Samples::Rows(..) => _ = crate::jpeg::in_order(out.chunks_mut(rows * tw * 4), |b, out| Some(band(b, out))),
     }
     Some(DecodedImage { width: tw as u32, height: th as u32, rgba: out, stencil: p.stencil, interpolate: false, part: WHOLE })
 }
@@ -947,52 +993,58 @@ fn convert_parallel(
     use std::sync::Mutex;
     let (w, h) = (p.w, p.h);
     let conv = RowConv::new(p, ncomp);
-    let spans = spans(w, tw);
     let rb = conv.row_bytes;
     if rb == 0 {
         return None;
     }
-    let acc = Mutex::new(vec![0u32; tw * th * 5]);
+    let size = Size { spans: spans(w, tw), w, h, tw, th };
+    let mut out = vec![0u8; tw * th * 4];
+    let lines: Vec<Mutex<&mut [u8]>> = out.chunks_mut(tw * 4).map(Mutex::new).collect();
+    // Lines that got some of their rows so far: what they add up to, and how
+    // many rows that is.
+    let begun: Mutex<HashMap<usize, (Vec<u32>, usize)>> = Mutex::new(HashMap::new());
     // Rows split across pieces: assembled here.
     let partial: Mutex<HashMap<usize, (Vec<u8>, usize)>> = Mutex::new(HashMap::new());
     let total_rows_bytes = (rb * h) as u64;
     let process = |rows: &mut dyn Iterator<Item = (usize, &[u8])>| {
-        let mut sum = Shrink::new(&conv, &spans);
-        let mut last = usize::MAX;
-        let mut local: Vec<u32> = Vec::new();
-        let mut lo = usize::MAX;
-        let flush_local = |local: &mut Vec<u32>, lo: usize| {
-            if lo != usize::MAX {
-                let mut g = acc.lock().unwrap();
-                for (d, s) in g[lo * tw * 5..lo * tw * 5 + local.len()].iter_mut().zip(local.iter()) {
-                    *d += *s;
+        let mut sum = Shrink::new(&conv, &size.spans);
+        let mut acc = vec![0u32; tw * 5];
+        let end = |sum: &mut Shrink, acc: &mut Vec<u32>, oy: usize, n: usize| {
+            sum.settle(acc);
+            let all = size.first(oy + 1) - size.first(oy);
+            if n < all {
+                let mut g = begun.lock().unwrap();
+                let Some((has, rows)) = g.get_mut(&oy) else {
+                    g.insert(oy, (std::mem::replace(acc, vec![0; tw * 5]), n));
+                    return;
+                };
+                has.iter_mut().zip(acc.iter()).for_each(|(a, b)| *a += b);
+                *rows += n;
+                if *rows < all {
+                    return acc.fill(0);
                 }
+                (*acc, _) = g.remove(&oy).unwrap();
             }
-            local.clear();
+            flush_row(acc, &mut lines[oy].lock().unwrap());
+            acc.fill(0);
         };
+        let mut now = None;
         for (y, row) in rows {
-            let oy = (y * th) / h;
-            if oy != last && last != usize::MAX {
-                let k = (last - lo) * tw * 5;
-                sum.settle(&mut local[k..k + tw * 5]);
-            }
-            last = oy;
-            if lo == usize::MAX || oy < lo || oy >= lo + local.len() / (tw * 5) {
-                // New output-row window.
-                if oy != lo + local.len() / (tw * 5).max(1) || lo == usize::MAX {
-                    flush_local(&mut local, lo);
-                    lo = oy;
+            let oy = y * th / h;
+            now = match now {
+                Some((o, n)) if o == oy => Some((o, n + 1)),
+                o => {
+                    if let Some((o, n)) = o {
+                        end(&mut sum, &mut acc, o, n);
+                    }
+                    Some((oy, 1))
                 }
-                local.resize(local.len() + tw * 5, 0);
-            }
-            let k = (oy - lo) * tw * 5;
-            sum.add(row, &mut local[k..k + tw * 5]);
+            };
+            sum.add(row, &mut acc);
         }
-        if last != usize::MAX {
-            let k = (last - lo) * tw * 5;
-            sum.settle(&mut local[k..k + tw * 5]);
+        if let Some((o, n)) = now {
+            end(&mut sum, &mut acc, o, n);
         }
-        flush_local(&mut local, lo);
     };
     let sink = |off: u64, bytes: &[u8]| {
         if off >= total_rows_bytes {
@@ -1039,11 +1091,10 @@ fn convert_parallel(
     for (y, (row, _)) in partial.into_inner().unwrap() {
         process(&mut std::iter::once((y, &row[..])));
     }
-    let acc = acc.into_inner().unwrap();
-    let mut out = vec![0u8; tw * th * 4];
-    for oy in 0..th {
-        flush_row(&acc[oy * tw * 5..(oy + 1) * tw * 5], &mut out[oy * tw * 4..(oy + 1) * tw * 4]);
+    for (oy, (acc, _)) in begun.into_inner().unwrap() {
+        flush_row(&acc, &mut lines[oy].lock().unwrap());
     }
+    drop(lines);
     Some(DecodedImage { width: tw as u32, height: th as u32, rgba: out, stencil: p.stencil, interpolate: false, part: WHOLE })
 }
 
@@ -1067,17 +1118,18 @@ fn enlarge(img: &mut DecodedImage, w: usize, h: usize) {
     };
     let (ax, ay) = (axis(w, iw), axis(h, ih));
     let src = img.rgba.as_chunks::<4>().0;
-    let mut out = Vec::with_capacity(w * h * 4);
-    for &(y0, y1, fy) in &ay {
-        for &(x0, x1, fx) in &ax {
+    use rayon::prelude::*;
+    let mut out = vec![0u8; w * h * 4];
+    out.par_chunks_mut(w * 4).zip(&ay).with_min_len(16).for_each(|(out, &(y0, y1, fy))| {
+        for (o, &(x0, x1, fx)) in out.as_chunks_mut::<4>().0.iter_mut().zip(&ax) {
             let (a, b, c, d) = (src[y0 * iw + x0], src[y0 * iw + x1], src[y1 * iw + x0], src[y1 * iw + x1]);
-            out.extend((0..4).map(|k| {
+            for k in 0..4 {
                 let top = a[k] as u32 * (256 - fx) + b[k] as u32 * fx;
                 let bot = c[k] as u32 * (256 - fx) + d[k] as u32 * fx;
-                ((top * (256 - fy) + bot * fy + 32768) >> 16) as u8
-            }));
+                o[k] = ((top * (256 - fy) + bot * fy + 32768) >> 16) as u8;
+            }
         }
-    }
+    });
     (img.width, img.height, img.rgba) = (w as u32, h as u32, out);
 }
 
@@ -1085,23 +1137,22 @@ fn enlarge(img: &mut DecodedImage, w: usize, h: usize) {
 fn apply_alpha(img: &mut DecodedImage, mask: &DecodedImage, stencil: bool) {
     let (w, h) = (img.width as usize, img.height as usize);
     let (mw, mh) = (mask.width as usize, mask.height as usize);
-    for y in 0..h {
-        let my = (y * mh / h).min(mh - 1);
-        for x in 0..w {
-            let mx = (x * mw / w).min(mw - 1);
-            let m = &mask.rgba[(my * mw + mx) * 4..(my * mw + mx) * 4 + 4];
-            let a = if stencil || mask.stencil {
-                // Stencil mask: its alpha is 255 where the image is painted.
-                m[3] as u32
-            } else {
-                m[0] as u32 // gray: r = g = b
-            };
-            let p = &mut img.rgba[(y * w + x) * 4..(y * w + x) * 4 + 4];
-            for c in p.iter_mut() {
-                *c = (*c as u32 * a / 255) as u8;
-            }
+    // Of a stencil its alpha, 255 where the image is painted; of a gray mask
+    // any color, they are the same.
+    let c = if stencil || mask.stencil { 3 } else { 0 };
+    let from: Vec<usize> = (0..w).map(|x| (x * mw / w).min(mw - 1)).collect();
+    use rayon::prelude::*;
+    img.rgba.par_chunks_mut(w * 4).with_min_len(16).enumerate().for_each(|(y, row)| {
+        let m = &mask.rgba[(y * mh / h).min(mh - 1) * mw * 4..][..mw * 4];
+        let mul = |p: &mut [u8; 4], a: u8| p.iter_mut().for_each(|c| *c = (*c as u32 * a as u32 / 255) as u8);
+        let row = row.as_chunks_mut::<4>().0;
+        let m = m.as_chunks::<4>().0;
+        if mw == w {
+            row.iter_mut().zip(m).for_each(|(p, m)| mul(p, m[c]));
+        } else {
+            row.iter_mut().zip(&from).for_each(|(p, &x)| mul(p, m[x][c]));
         }
-    }
+    });
 }
 
 #[cfg(test)]
@@ -1199,6 +1250,18 @@ mod tests {
                 let (doc, s) = make(&bad);
                 let got = decode_image(&doc, ImageSource::Stream(&s), None, Some((2000, 2000))).unwrap();
                 assert!(got.rgba == convert_rows(&p, &mut &v[..], w, h, ncomp).unwrap().rgba, "{cs}, broken");
+            }
+        }
+    }
+
+    #[test]
+    fn averages_are_exact() {
+        for n in (1..3000u32).chain([4096, 10007, 43690, 65521, 65535, 65536, 1 << 20]) {
+            for k in (0..255u32).step_by(if n < 300 { 1 } else { 50 }) {
+                let a = [k * n, k * n + n - 1, 255 * n, (k + 1) * n - n / 2 - 1, n];
+                let mut o = [0u8; 4];
+                flush_row(&a, &mut o);
+                assert_eq!(o.map(|o| o as u32), [a[0] / n, a[1] / n, a[2] / n, a[3] / n], "{a:?}");
             }
         }
     }
