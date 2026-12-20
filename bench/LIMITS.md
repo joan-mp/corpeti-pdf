@@ -129,6 +129,15 @@ starting the program.
   reading operators 10%, colors of images 8%, JPEG 8%; the rest is spread thin.
 - **Memory on maps**: 78-430 MB, where Poppler takes 30-160 MB.
 
+- **Pixels** (`bench/pixels.py`, nanoseconds each on one core): a solid color
+  0.02, blend modes 0.7 to 1.9, images 0.78, turned images 2.5, groups and soft
+  masks 1.4. To write a pixel to memory takes 0.07. Multiply took 4.7 until
+  2026-12-20, as the compiler had made no vectors of it, and nobody had looked.
+  Turned images are still read pixel by pixel.
+- **Less work is possible**, as others show: the best reader takes 1.24 CPU-s for
+  cebolla where this one takes 16.5, 2.3 for abismo (5.3), 0.69 for a far page of
+  infinito (1.75) and 0.055 for fractal (0.24), on another processor.
+
 ## Tried, without gain
 
 - Choosing sizes of parts so that all take as long (`even_out`), a shared list

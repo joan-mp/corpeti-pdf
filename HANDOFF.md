@@ -477,6 +477,22 @@ They showed what neither the arena nor the pdf.js corpus did; see
 - Measure memory of the viewer several times and interleaved: the same build
   peaks anywhere between 870 and 1,390 MB on infinito.
 
+### Vectors, night of 2026-12-20
+
+- `simd.rs` has `F16` and `D8` with a portable half; `blends.rs`, `shading.rs`
+  (`along`) and `sample.rs` (`stretch`) are written with them. Do not trust
+  plain loops to become vectors: linear gradients took 0.7 or 3.3 ns a pixel
+  depending on changes elsewhere. Run `bench/pixels.py OLD NEW` after changes to
+  drawing. Test the portable half with `RUSTFLAGS="-C target-cpu=x86-64-v3"`.
+- What is written in pieces and read as a whole makes the processor wait:
+  `clip.rs`, `sixteen`.
+- `surface.rs`, `cost`: blend modes and images count for what they take, so that
+  layers with them go to several cores.
+- `canvas.rs`, `composite`: elements of knockout groups. `draw_mask` is still
+  made for the whole layer, pixel by pixel, on the main thread.
+- Next: turned images (2.5 ns), soft masks and groups (1.4), then cebolla, which
+  takes 13 times the work of the best reader.
+
 ## 6. Known failure points (by priority)
 
 1. **Corpus differences not yet explained or fixed** (§3e). Known real ones:
