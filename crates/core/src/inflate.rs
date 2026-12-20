@@ -861,17 +861,32 @@ impl ChunkOut {
         if self.mskip == 0 {
             return;
         }
-        let resolved = self.m[self.mskip..].iter().map(|&v| if v < 256 { v as u8 } else { window[(v - MARK) as usize] });
+        let marked = &self.m[self.mskip..];
         if self.pskip == 0 {
-            self.p.extend(resolved);
+            unmark(marked, window, &mut self.p);
         } else {
-            debug_assert_eq!(self.pskip, resolved.len());
-            for (dst, b) in self.p[..self.pskip].iter_mut().zip(resolved) {
-                *dst = b;
-            }
+            debug_assert_eq!(self.pskip, marked.len());
+            let mut v = Vec::new();
+            unmark(marked, window, &mut v);
+            self.p[..self.pskip].copy_from_slice(&v);
             self.pskip = 0;
         }
     }
+}
+
+/// Append what `marked` stands for. Any number of them may be marks, in no
+/// order that could be foreseen, so all are looked up alike.
+fn unmark(marked: &[u16], window: &[u8], out: &mut Vec<u8>) {
+    let mut all = [0u8; 1 << 16];
+    for (i, b) in all[..256].iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    all[MARK as usize..].copy_from_slice(window);
+    out.reserve(marked.len());
+    let (eights, rest) = marked.as_chunks::<8>();
+    // Eight at a time are one write.
+    out.extend(eights.iter().flat_map(|e| e.map(|v| all[v as usize])));
+    out.extend(rest.iter().map(|&v| all[v as usize]));
 }
 
 /// The last 32 KiB of `window ++ output(c)`, resolving only what is needed.
@@ -886,7 +901,7 @@ fn next_window(c: &ChunkOut, window: &[u8]) -> Vec<u8> {
         w.extend_from_slice(&window[total..]);
     }
     let from = total.saturating_sub(WSIZE);
-    w.extend(marked[from..].iter().map(|&v| if v < 256 { v as u8 } else { window[(v - MARK) as usize] }));
+    unmark(&marked[from..], window, &mut w);
     w.extend_from_slice(plain);
     w
 }

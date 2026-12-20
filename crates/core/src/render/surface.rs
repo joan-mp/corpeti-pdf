@@ -138,6 +138,9 @@ impl Veil {
 
 
 const BAND: usize = 32;
+/// Bands that so many items begin in are cut into some of so many rows.
+const MANY: usize = 1024;
+const THIN: usize = 4;
 /// Lines queued before drawing: bounds the queue's memory.
 const MAX_LINES: usize = 1 << 18;
 const MAX_ITEMS: usize = 1 << 16;
@@ -253,6 +256,20 @@ struct Waiting {
     cost: usize,
     under: Option<Arc<Soon<Pixmap>>>,
     copies: Vec<Copy>,
+    /// What comes after `items`, not put behind them yet. That is for who
+    /// draws it: whoever queues has enough to do.
+    tails: Vec<Tail>,
+    /// How many items and path segments are in those.
+    more: (usize, usize),
+}
+
+struct Tail {
+    paths: UPath,
+    items: Vec<Item>,
+    /// How many clips there are before its own.
+    clips: u32,
+    /// Which its masks are.
+    masks: Vec<u32>,
 }
 
 thread_local! {
@@ -273,6 +290,7 @@ impl Surface {
         self.gather(true);
         let mut batches = self.record.take().unwrap();
         batches.push(self.waiting);
+        batches.iter_mut().for_each(|b| b.gather());
         Record { batches, part: self.part }
     }
 
@@ -613,7 +631,7 @@ fn long_stroke(path: &UPath, pen: &Pen, m: &Matrix, r: IRect, lines: &mut Vec<Li
 
 impl Waiting {
     fn full(&self) -> bool {
-        self.paths.len() + self.pending > MAX_LINES || self.items.len() >= MAX_ITEMS || self.masks.len() > MAX_MASKS || self.pixels > MAX_PIXELS
+        self.paths.len() + self.more.1 + self.pending > MAX_LINES || self.items.len() + self.more.0 >= MAX_ITEMS || self.masks.len() > MAX_MASKS || self.pixels > MAX_PIXELS
     }
 
     /// Whether it did not have that yet.
@@ -627,7 +645,6 @@ impl Waiting {
 
     /// Put what waits in another one behind.
     fn join(&mut self, mut o: Waiting) {
-        let shift = self.paths.join(&o.paths);
         let clips = self.clips.len() as u32;
         let masks: Vec<u32> = o.masks.drain(..).map(|m| {
             let known = self.masks.iter().rposition(|k| k.same(&m));
@@ -637,19 +654,9 @@ impl Waiting {
                 self.masks.len() - 1
             }) as u32
         }).collect();
-        self.items.reserve(o.items.len());
-        for mut it in o.items.drain(..) {
-            if let What::Path(p, ..) | What::Stroke(p, ..) = &mut it.what {
-                shift(p);
-            }
-            if it.through.clip != NONE {
-                it.through.clip += clips;
-            }
-            if it.through.mask != NONE {
-                it.through.mask = masks[it.through.mask as usize];
-            }
-            self.items.push(it);
-        }
+        self.more.0 += o.items.len();
+        self.more.1 += o.paths.len();
+        self.tails.push(Tail { paths: o.paths, items: o.items, clips, masks });
         self.clips.append(&mut o.clips);
         for (k, (bytes, lines)) in o.held.drain() {
             self.hold(k, bytes, lines);
@@ -658,6 +665,34 @@ impl Waiting {
         self.copies.append(&mut o.copies);
         self.under = self.under.take().or(o.under.take());
         self.cost += o.cost;
+    }
+
+    /// Put everything in one place.
+    fn gather(&mut self) {
+        self.items.reserve(self.more.0);
+        self.more = (0, 0);
+        for mut t in self.tails.drain(..) {
+            if self.items.is_empty() && t.clips == 0 && t.masks.iter().zip(0..).all(|(a, b)| *a == b) {
+                // As it is. What was there may have room for more.
+                if self.items.capacity() <= t.items.capacity() && self.paths.is_empty() {
+                    (self.items, self.paths) = (t.items, t.paths);
+                    continue;
+                }
+            }
+            let shift = self.paths.join(&t.paths);
+            for mut it in t.items.drain(..) {
+                if let What::Path(p, ..) | What::Stroke(p, ..) = &mut it.what {
+                    shift(p);
+                }
+                if it.through.clip != NONE {
+                    it.through.clip += t.clips;
+                }
+                if it.through.mask != NONE {
+                    it.through.mask = t.masks[it.through.mask as usize];
+                }
+                self.items.push(it);
+            }
+        }
     }
 
     fn draw(&mut self, pix: &mut Pixmap) {
@@ -671,6 +706,7 @@ impl Waiting {
 
     /// Make lines of all shapes.
     fn lines(&mut self) -> Vec<Vec<Line>> {
+        self.gather();
         let small = self.small();
         let paths = &self.paths;
         let flatten = |(i, items): (usize, &mut [Item])| {
@@ -766,40 +802,64 @@ impl Waiting {
                 k.fine.settle(px);
             }));
         } else {
-            let mut bands: Vec<Vec<u32>> = vec![Vec::new(); h.div_ceil(BAND)];
+            // What comes one after the other is often side by side, so that
+            // most of it is in one band: those are cut into thinner ones.
+            let mut many = vec![0; h.div_ceil(BAND)];
+            if last.is_none() {
+                items.iter().for_each(|it| many[it.r.y as usize / BAND] += 1);
+            }
+            let (mut tops, mut of) = (Vec::new(), vec![0; h]);
+            for (b, n) in many.into_iter().enumerate() {
+                let end = h.min((b + 1) * BAND);
+                for top in (b * BAND..end).step_by(if n >= MANY { THIN } else { BAND }) {
+                    of[top..end].fill(tops.len());
+                    tops.push(top);
+                }
+            }
+            let mut bands: Vec<Vec<u32>> = vec![Vec::new(); tops.len()];
             for (i, it) in items.iter().enumerate() {
-                for b in &mut bands[it.r.y as usize / BAND..=(it.r.y + it.r.h - 1) as usize / BAND] {
+                for b in &mut bands[of[it.r.y as usize]..=of[(it.r.y + it.r.h - 1) as usize]] {
                     b.push(i as u32);
                 }
             }
-            let draw = |b: usize, px: &mut [u8], list: &[u32], k: &mut Walk| {
+            let draw = |top: usize, px: &mut [u8], list: &[u32], k: &mut Walk| {
                 if list.is_empty() && last.is_none() {
                     return;
                 }
                 TOOLS.with_borrow_mut(|s| {
-                    let top = b * BAND;
-                    k.begin(top, w, px.len() / (w * 4));
-                    let solid: usize = list.iter().map(|&i| &items[i as usize]).filter(|i| i.hides()).map(|i| i.r.w as usize * (i.r.h as usize).min(BAND)).sum();
+                    let rows = px.len() / (w * 4);
+                    k.begin(top, w, rows);
+                    let solid: usize = list.iter().map(|&i| &items[i as usize]).filter(|i| i.hides()).map(|i| i.r.w as usize * (i.r.h as usize).min(rows)).sum();
                     if solid > px.len() / 4 * 3 {
                         draw_visible(&all, list, s, k, px, top);
                     } else {
                         for &i in list {
-                            items[i as usize].draw(s, k, &all, px, top, top + px.len() / (w * 4));
+                            items[i as usize].draw(s, k, &all, px, top, top + rows);
                         }
                     }
                     k.fine.settle(px);
                 });
             };
-            let px = px.par_chunks_mut(w * 4 * BAND).zip(&bands);
             match (&mut sheet, last) {
-                (Some(sheet), Some(last)) => px.zip(sheet.bands()).with_max_len(1).for_each(|((px, list), (b, part))| {
+                (Some(sheet), Some(last)) => px.par_chunks_mut(w * 4 * BAND).zip(&bands).zip(sheet.bands()).with_max_len(1).for_each(|((px, list), (b, part))| {
                     WALK.with_borrow_mut(|k| {
-                        draw(b, px, list, k);
+                        draw(b * BAND, px, list, k);
                         k.go(steps, clips.len() - 1);
                         k.write(part);
                     })
                 }),
-                _ => px.enumerate().with_max_len(1).for_each(|(b, (px, list))| WALK.with_borrow_mut(|k| draw(b, px, list, k))),
+                _ => {
+                    let (mut rest, mut parts) = (px, Vec::with_capacity(tops.len()));
+                    for (b, &top) in tops.iter().enumerate() {
+                        let end = tops.get(b + 1).map_or(h, |&t| t);
+                        let (part, more) = rest.split_at_mut((end - top) * w * 4);
+                        rest = more;
+                        if !bands[b].is_empty() {
+                            parts.push((top, part, &bands[b]));
+                        }
+                    }
+                    parts.into_par_iter().with_max_len(1).for_each(|(top, px, list)| WALK.with_borrow_mut(|k| draw(top, px, list, k)))
+                }
             }
         }
         if let (Some(s), Some(c)) = (sheet, last) {
