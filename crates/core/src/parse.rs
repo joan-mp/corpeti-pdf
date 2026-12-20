@@ -198,14 +198,37 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline]
     pub fn read_uint(&mut self) -> Option<u64> {
         let save = self.pos;
-        let t = self.token();
-        if t.is_empty() || !t.iter().all(|c| c.is_ascii_digit()) || t.len() > 19 {
+        let d = self.data;
+        let mut p = self.pos;
+        // Fast whitespace skip (comments fall back to skip_ws).
+        while p < d.len() && is_ws(d[p]) {
+            p += 1;
+        }
+        if p < d.len() && d[p] == b'%' {
+            self.pos = p;
+            self.skip_ws();
+            p = self.pos;
+        }
+        let start = p;
+        let mut v = 0u64;
+        while p < d.len() {
+            let dig = d[p].wrapping_sub(b'0');
+            if dig >= 10 {
+                break;
+            }
+            v = v.wrapping_mul(10).wrapping_add(dig as u64);
+            p += 1;
+        }
+        let n = p - start;
+        if n == 0 || n > 19 || (p < d.len() && is_regular(d[p])) {
             self.pos = save;
             return None;
         }
-        Some(t.iter().fold(0u64, |a, &c| a * 10 + (c - b'0') as u64))
+        self.pos = p;
+        Some(v)
     }
 
     /// `N G obj` header.

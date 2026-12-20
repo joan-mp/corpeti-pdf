@@ -12,7 +12,7 @@ use crate::object::{Dict, ObjRef, Object};
 use crate::parse::Parser;
 use crate::xref::Entry;
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// Inheritable page attributes.
@@ -70,7 +70,7 @@ impl Page {
 }
 
 struct FlatIndex {
-    pages: Vec<(ObjRef, u32)>,
+    pages: Vec<(u32, u32)>,
     attrs: Vec<Inherited>,
 }
 
@@ -134,8 +134,8 @@ impl PageTree {
         if flat.pages.len() != self.count() {
             self.count.store(flat.pages.len(), Ordering::Relaxed);
         }
-        let &(r, ai) = flat.pages.get(index).ok_or(Error::Missing("page"))?;
-        make_page(doc, index, Object::Ref(r), flat.attrs[ai as usize].clone()).ok_or(Error::Missing("page dict"))
+        let &(num, ai) = flat.pages.get(index).ok_or(Error::Missing("page"))?;
+        make_page(doc, index, Object::Ref(ObjRef::new(num, 0)), flat.attrs[ai as usize].clone()).ok_or(Error::Missing("page dict"))
     }
 }
 
@@ -228,16 +228,187 @@ fn make_page(doc: &Document, index: usize, obj: Object, mut inh: Inherited) -> O
 
 // ---------------------------------------------------------------- flat index
 
-/// Keep small branches inline. A deep binary tree can have as many branches
-/// as pages, and its object numbers need not have any relation to page order.
+/// Zero-allocation fast path for simple page/branch dictionaries when `tree`
+/// is true. Returns true if handled completely; returns false on any unusual
+/// construct (comments, escaped names, inheritable attributes, indirect /Kids,
+/// >16 kids, unknown keys) so the caller falls back to the full parser.
+fn fast_classify_dict(data: &[u8], mut pos: usize, num: u32, out: &mut Batch) -> bool {
+    let n = data.len();
+    while pos < n && crate::parse::is_ws(data[pos]) {
+        pos += 1;
+    }
+    if pos + 2 > n || data[pos] != b'<' || data[pos + 1] != b'<' {
+        return false;
+    }
+    let mut p = pos + 2;
+    let skip_ws = |p: &mut usize| -> bool {
+        while *p < n {
+            let c = data[*p];
+            if crate::parse::is_ws(c) {
+                *p += 1;
+            } else if c == b'%' {
+                return false;
+            } else {
+                break;
+            }
+        }
+        true
+    };
+    let read_name = |p: &mut usize| -> Option<&[u8]> {
+        if *p >= n || data[*p] != b'/' {
+            return None;
+        }
+        *p += 1;
+        let s = *p;
+        while *p < n && crate::parse::is_regular(data[*p]) {
+            if data[*p] == b'#' {
+                return None;
+            }
+            *p += 1;
+        }
+        Some(&data[s..*p])
+    };
+    let read_u32 = |p: &mut usize| -> Option<u32> {
+        if !skip_ws(p) {
+            return None;
+        }
+        let s = *p;
+        let mut v = 0u64;
+        while *p < n {
+            let dig = data[*p].wrapping_sub(b'0');
+            if dig >= 10 {
+                break;
+            }
+            v = v * 10 + dig as u64;
+            *p += 1;
+        }
+        if *p == s || *p - s > 9 || (*p < n && crate::parse::is_regular(data[*p])) {
+            return None;
+        }
+        Some(v as u32)
+    };
+    let mut has_kids = false;
+    let mut kids_buf = [0u32; 16];
+    let mut kids_len = 0usize;
+    loop {
+        if !skip_ws(&mut p) || p >= n {
+            return false;
+        }
+        if p + 1 < n && data[p] == b'>' && data[p + 1] == b'>' {
+            break;
+        }
+        let Some(key) = read_name(&mut p) else { return false };
+        match key {
+            b"Type" => {
+                if !skip_ws(&mut p) {
+                    return false;
+                }
+                let Some(ty) = read_name(&mut p) else { return false };
+                // /Type /Page is never a branch node (is_node returns false).
+                if ty == b"Page" {
+                    return true;
+                }
+            }
+            b"Count" => {
+                if read_u32(&mut p).is_none() {
+                    return false;
+                }
+            }
+            b"Parent" => {
+                if read_u32(&mut p).is_none() || read_u32(&mut p).is_none() || !skip_ws(&mut p) || p >= n || data[p] != b'R' {
+                    return false;
+                }
+                p += 1;
+                if p < n && crate::parse::is_regular(data[p]) {
+                    return false;
+                }
+            }
+            b"Kids" => {
+                if !skip_ws(&mut p) || p >= n || data[p] != b'[' {
+                    return false;
+                }
+                p += 1;
+                has_kids = true;
+                kids_len = 0;
+                loop {
+                    if !skip_ws(&mut p) || p >= n {
+                        return false;
+                    }
+                    if data[p] == b']' {
+                        p += 1;
+                        break;
+                    }
+                    if kids_len >= kids_buf.len() {
+                        return false;
+                    }
+                    let Some(knum) = read_u32(&mut p) else { return false };
+                    if read_u32(&mut p).is_none() || !skip_ws(&mut p) || p >= n || data[p] != b'R' {
+                        return false;
+                    }
+                    p += 1;
+                    if p < n && crate::parse::is_regular(data[p]) {
+                        return false;
+                    }
+                    kids_buf[kids_len] = knum;
+                    kids_len += 1;
+                }
+            }
+            _ => return false,
+        }
+    }
+    if has_kids {
+        if kids_len == 2 {
+            out.pairs.push((num, kids_buf[0], kids_buf[1]));
+        } else {
+            out.other.push(NodeRec { num, kids: kids_buf[..kids_len].to_vec(), attrs: None });
+        }
+    }
+    true
+}
+
+/// Compact 8-byte branch record packed into a single `u64` (so it can be
+/// populated in parallel via `&[AtomicU64]` with zero lock overhead).
+///
+/// Layout:
+/// - bits  0..30: `a` (left child / leaf page, up to ~1B objects)
+/// - bits 30..32: tag (0 = Leaf/Visited, 1 = Pair, 2 = Page, 3 = Other)
+/// - bits 32..64: `b` (right child / `nodes` index / 1 for Visited)
 #[derive(Clone, Copy)]
-enum Branch {
-    Leaf,
-    Visited,
-    Pair(u32, u32),
-    /// The same if the first is a page, as in trees that are lists.
-    Page(u32, u32),
-    Other(u32),
+#[repr(transparent)]
+struct Branch(u64);
+
+impl Branch {
+    const LEAF: Branch = Branch(0);
+    const VISITED: Branch = Branch(1u64 << 32);
+    const MASK: u32 = (1 << 30) - 1;
+    const TAG_PAIR: u64 = 1 << 30;
+    const TAG_PAGE: u64 = 2 << 30;
+    const TAG_OTHER: u64 = 3 << 30;
+
+    #[inline(always)]
+    fn pair(a: u32, b: u32) -> Branch {
+        Branch(Self::TAG_PAIR | (a as u64) | ((b as u64) << 32))
+    }
+    #[inline(always)]
+    fn page(a: u32, b: u32) -> Branch {
+        Branch(Self::TAG_PAGE | (a as u64) | ((b as u64) << 32))
+    }
+    #[inline(always)]
+    fn other(idx: u32) -> Branch {
+        Branch(Self::TAG_OTHER | ((idx as u64) << 32))
+    }
+    #[inline(always)]
+    fn tag(self) -> u32 {
+        ((self.0 >> 30) & 3) as u32
+    }
+    #[inline(always)]
+    fn a(self) -> u32 {
+        (self.0 as u32) & Self::MASK
+    }
+    #[inline(always)]
+    fn b(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
 }
 
 struct NodeRec {
@@ -298,38 +469,94 @@ fn build_flat(doc: &Document, root: Option<Arc<Dict>>) -> FlatIndex {
     let max = doc.max_object_number();
     let data = doc.data();
     let mut direct = Vec::new();
-    let mut owner = vec![0u32; max as usize];
-    let mut seen = vec![false; max as usize];
+    // Allocate via `vec![0; n]` (alloc_zeroed -> OS-zeroed anonymous pages)
+    // instead of a single-threaded `.map().collect()` loop.
+    let owner_buf = vec![0u32; max as usize];
+    // SAFETY: AtomicU32 has identical size, alignment, and validity as u32,
+    // and `owner_buf` is exclusively owned here and only mutated via `owner`.
+    let owner: &[AtomicU32] = unsafe { std::slice::from_raw_parts(owner_buf.as_ptr().cast(), owner_buf.len()) };
     let mut streams = Vec::new();
-    doc.with_xref(|x, data| {
+    let single = doc.with_xref(|x, data| {
+        if let Some((w, subs, sdata)) = x.single_stream() {
+            let esize = w[0] + w[1] + w[2];
+            if esize > 0 {
+                let seen_buf = vec![0u8; max as usize];
+                // SAFETY: AtomicU8 has identical size, alignment, and validity as u8.
+                let seen: &[AtomicU8] = unsafe { std::slice::from_raw_parts(seen_buf.as_ptr().cast(), seen_buf.len()) };
+                const CHUNK: u32 = 32768;
+                let tasks: Vec<(u32, u32, usize)> = subs
+                    .iter()
+                    .flat_map(|t| {
+                        let cnt = t.count.min(max.saturating_sub(t.first));
+                        let max_by_data = ((sdata.len().saturating_sub(t.data_off)) / esize) as u32;
+                        let cnt = cnt.min(max_by_data);
+                        (0..cnt).step_by(CHUNK as usize).map(move |off| (t.first + off, (cnt - off).min(CHUNK), t.data_off + off as usize * esize))
+                    })
+                    .collect();
+                let parts: Vec<(Vec<(usize, u32)>, Vec<u32>)> = tasks
+                    .into_par_iter()
+                    .map(|(first, count, doff)| {
+                        let mut d_local = Vec::new();
+                        let mut s_local = Vec::new();
+                        let mut p = doff;
+                        let dlen = data.len() as u64;
+                        for i in 0..count {
+                            let num = first + i;
+                            match crate::xref::Xref::decode_entry(&w, &sdata[p..p + esize]) {
+                                Entry::Offset { offset, .. } if offset < dlen => d_local.push((offset as usize, num)),
+                                Entry::InStream { stream, .. } if stream != 0 && stream < max => {
+                                    owner[num as usize].store(stream, Ordering::Relaxed);
+                                    if seen[stream as usize].swap(1, Ordering::Relaxed) == 0 {
+                                        s_local.push(stream);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            p += esize;
+                        }
+                        (d_local, s_local)
+                    })
+                    .collect();
+                for (mut d, mut s) in parts {
+                    direct.append(&mut d);
+                    streams.append(&mut s);
+                }
+                if !streams.is_empty() {
+                    direct.retain(|&(_, num)| seen[num as usize].load(Ordering::Relaxed) == 0);
+                }
+                return true;
+            }
+        }
+        let mut seen = vec![false; max as usize];
         x.for_each_live(data, max, |num, e| match e {
             Entry::Offset { offset, .. } if offset < data.len() as u64 => direct.push((offset as usize, num)),
             Entry::InStream { stream, .. } if stream != 0 && stream < max => {
-                owner[num as usize] = stream;
+                owner[num as usize].store(stream, Ordering::Relaxed);
                 if !std::mem::replace(&mut seen[stream as usize], true) {
                     streams.push(stream);
                 }
             }
             _ => {}
-        })
+        });
+        false
     });
-    drop(seen);
+    let _ = single;
     // Scan in file order so finished batches can discard their mmap pages.
     direct.par_sort_unstable();
-    streams.sort_unstable_by_key(|&s| match doc.xref_entry(s) {
+    streams.par_sort_unstable_by_key(|&s| match doc.xref_entry(s) {
         Some(Entry::Offset { offset, .. }) => offset,
         _ => u64::MAX,
     });
     crate::trace("flat: xref scan", t0);
 
-    let batches: Vec<Batch> = streams
+    let mut batches: Vec<Batch> = streams
         .par_chunks(16)
         .map(|chunk| {
             let mut out = Batch::default();
             for &sn in chunk {
                 let Some(stm) = doc.decode_objstm(sn) else { continue };
                 for (i, &(num, off)) in stm.index.iter().enumerate() {
-                    if owner.get(num as usize) != Some(&sn) {
+                    if owner.get(num as usize).is_none_or(|o| o.load(Ordering::Relaxed) != sn) {
                         continue;
                     }
                     let pos = stm.first + off as usize;
@@ -337,8 +564,13 @@ fn build_flat(doc: &Document, root: Option<Arc<Dict>>) -> FlatIndex {
                     // leaves. Only dictionaries that may contain /Kids matter.
                     // Escaped names (e.g. /#4Bids) need the full parser.
                     let end = stm.index.get(i + 1).map_or(stm.data.len(), |&(_, n)| stm.first + n as usize);
-                    if tree && stm.data.get(pos..end).is_some_and(|b| memchr::memchr2(b'K', b'#', b).is_none()) {
-                        continue;
+                    if tree {
+                        if stm.data.get(pos..end).is_some_and(|b| memchr::memchr2(b'K', b'#', b).is_none()) {
+                            continue;
+                        }
+                        if fast_classify_dict(&stm.data, pos, num, &mut out) {
+                            continue;
+                        }
                     }
                     out.classify(doc, num, &stm.parse_at(pos), tree);
                 }
@@ -363,6 +595,9 @@ fn build_flat(doc: &Document, root: Option<Arc<Dict>>) -> FlatIndex {
                 if !data[p.pos..].starts_with(b"<<") {
                     continue;
                 }
+                if tree && fast_classify_dict(data, p.pos, num, &mut out) {
+                    continue;
+                }
                 if let Ok(o) = p.parse_object(0) {
                     out.classify(doc, num, &o, tree);
                 }
@@ -371,7 +606,7 @@ fn build_flat(doc: &Document, root: Option<Arc<Dict>>) -> FlatIndex {
             out
         }))
         .collect();
-    drop(owner);
+    drop(owner_buf);
     drop(direct);
     crate::trace("flat: parallel parse", t0);
 
@@ -380,28 +615,48 @@ fn build_flat(doc: &Document, root: Option<Arc<Dict>>) -> FlatIndex {
         // No usable tree: every page object, in object-number order.
         let mut leaves: Vec<_> = batches.into_iter().flat_map(|b| b.leaves).collect();
         leaves.sort_unstable();
-        let pages = leaves.into_iter().map(|n| (ObjRef::new(n, 0), 0)).collect();
+        let pages = leaves.into_iter().map(|n| (n, 0)).collect();
         return FlatIndex { pages, attrs };
     }
-    let mut table = vec![Branch::Leaf; max as usize];
+    let mut table = vec![Branch::LEAF; max as usize];
     let mut nodes = Vec::new();
     // To tell pages from branches without looking them up all over the table.
-    let branch: Vec<AtomicU64> = (0..(max as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
+    let branch_buf = vec![0u64; (max as usize).div_ceil(64)];
+    // SAFETY: AtomicU64 has identical size, alignment, and validity as u64.
+    let branch: &[AtomicU64] = unsafe { std::slice::from_raw_parts(branch_buf.as_ptr().cast(), branch_buf.len()) };
     batches.par_iter().for_each(|b| {
         for n in b.pairs.iter().map(|p| p.0).chain(b.other.iter().map(|n| n.num)) {
             branch[n as usize / 64].fetch_or(1 << (n % 64), Ordering::Relaxed);
         }
     });
-    for batch in batches {
-        for (num, a, b) in batch.pairs {
-            let page = branch.get(a as usize / 64).is_some_and(|w| w.load(Ordering::Relaxed) >> (a % 64) & 1 == 0) && a < max;
-            table[num as usize] = if page { Branch::Page(a, b) } else { Branch::Pair(a, b) };
+    // Populate pair entries in parallel (each object number is unique across batches).
+    {
+        // SAFETY: Branch is #[repr(transparent)] over u64; AtomicU64 has identical layout.
+        let table_a: &[AtomicU64] = unsafe { std::slice::from_raw_parts(table.as_ptr().cast(), table.len()) };
+        batches.par_iter().for_each(|batch| {
+            for &(num, a, b) in &batch.pairs {
+                if a <= Branch::MASK {
+                    let page = branch.get(a as usize / 64).is_some_and(|w| w.load(Ordering::Relaxed) >> (a % 64) & 1 == 0) && a < max;
+                    let entry = if page { Branch::page(a, b) } else { Branch::pair(a, b) };
+                    table_a[num as usize].store(entry.0, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+    for batch in &mut batches {
+        for &(num, a, b) in &batch.pairs {
+            if a > Branch::MASK {
+                table[num as usize] = Branch::other(nodes.len() as u32);
+                nodes.push(NodeRec { num, kids: vec![a, b], attrs: None });
+            }
         }
-        for node in batch.other {
-            table[node.num as usize] = Branch::Other(nodes.len() as u32);
+        for node in batch.other.drain(..) {
+            table[node.num as usize] = Branch::other(nodes.len() as u32);
             nodes.push(node);
         }
     }
+    batches.into_par_iter().for_each(drop);
+    drop(branch_buf);
     crate::trace("flat: node table", t0);
 
     // Keep only pending siblings, not the entire path to the root. Mark
@@ -409,23 +664,27 @@ fn build_flat(doc: &Document, root: Option<Arc<Dict>>) -> FlatIndex {
     let told = root_count.clamp(0, max as i64) as usize;
     let mut pages = Vec::with_capacity(told);
     while let Some((num, ai)) = stack.pop() {
-        let Some(branch) = table.get_mut(num as usize) else { continue };
-        match *branch {
-            Branch::Leaf => pages.push((ObjRef::new(num, 0), ai)),
-            Branch::Visited => continue,
-            Branch::Pair(a, b) => {
-                *branch = Branch::Visited;
-                stack.push((b, ai));
-                stack.push((a, ai));
+        let Some(entry) = table.get_mut(num as usize) else { continue };
+        let b = *entry;
+        match b.tag() {
+            0 => {
+                if b.0 == 0 {
+                    pages.push((num, ai));
+                }
             }
-            Branch::Page(a, b) => {
-                *branch = Branch::Visited;
-                pages.push((ObjRef::new(a, 0), ai));
-                stack.push((b, ai));
+            1 => {
+                *entry = Branch::VISITED;
+                stack.push((b.b(), ai));
+                stack.push((b.a(), ai));
             }
-            Branch::Other(i) => {
-                *branch = Branch::Visited;
-                let node = &nodes[i as usize];
+            2 => {
+                *entry = Branch::VISITED;
+                pages.push((b.a(), ai));
+                stack.push((b.b(), ai));
+            }
+            _ => {
+                *entry = Branch::VISITED;
+                let node = &nodes[b.b() as usize];
                 let child_ai = if let Some(a) = &node.attrs {
                     let base = &attrs[ai as usize];
                     attrs.push(Inherited {
@@ -543,5 +802,31 @@ endobj", body.len());
         assert_eq!(doc.pages.count(), 2);
         assert_eq!(doc.pages.page(&doc, 0).unwrap().id.unwrap().num, 3);
         assert_eq!(doc.pages.page(&doc, 1).unwrap().id.unwrap().num, 5);
+    }
+
+    #[test]
+    fn parallel_chain_contraction_handles_cycles_and_shared_branches() {
+        // Build >4096 pair branches so parallel chain contraction runs,
+        // including a shared tail referenced twice (must only be emitted once)
+        // and a cycle at the end (must terminate cleanly).
+        let n = 4500usize;
+        let mut pdf = String::from("%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+        // Root points to chain head (obj 3) and also directly to an interior node (obj 2500).
+        writeln!(pdf, "2 0 obj << /Type /Pages /Kids [3 0 R 2500 0 R] >> endobj").unwrap();
+        for i in 0..n {
+            let num = 3 + i;
+            let leaf = 10000 + i;
+            // Last node loops back into obj 3000 (cycle).
+            let next = if i + 1 == n { 3000 } else { num + 1 };
+            writeln!(pdf, "{num} 0 obj << /Type /Pages /Kids [{leaf} 0 R {next} 0 R] >> endobj").unwrap();
+        }
+        for i in 0..n {
+            writeln!(pdf, "{} 0 obj << /Type /Page >> endobj", 10000 + i).unwrap();
+        }
+        let doc = Document::from_bytes(pdf.into_bytes()).unwrap();
+        assert_eq!(doc.pages.count(), n);
+        for i in [0, 1, 2496, 2497, 2498, 2997, n - 1] {
+            assert_eq!(doc.pages.page(&doc, i).unwrap().id.unwrap().num as usize, 10000 + i, "page {i}");
+        }
     }
 }

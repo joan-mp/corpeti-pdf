@@ -1241,7 +1241,8 @@ fn convert_parallel(
         let mut it = (first_full..last_full).map(|y| (y, &bytes[y * rb - off..(y + 1) * rb - off]));
         process(&mut it);
     };
-    let chunk = std::env::var("CORPETI_INFLATE_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(512usize << 10);
+    let default_chunk = (data.len() / 256).clamp(512usize << 10, 1usize << 20);
+    let chunk = std::env::var("CORPETI_INFLATE_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(default_chunk);
     crate::inflate::inflate_parallel_each(data, chunk, &sink, release, cancel);
     if cancel() {
         return None;

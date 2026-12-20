@@ -24,7 +24,9 @@ use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, OnceLock};
 
 const WSIZE: usize = 32768;
-const MARK: u16 = 0x8000;
+/// Markers start right after plain bytes (256..256+WSIZE) so the 32.25 KiB
+/// lookup table for `unmark_into` is contiguous and fits in L1d cache.
+const MARK: u16 = 256;
 
 // ------------------------------------------------------------------ bits
 
@@ -134,6 +136,12 @@ impl Codes {
     fn new() -> Box<Codes> {
         Box::new(Codes { lit: [ODD; 4096], dist: [ODD; 1024] })
     }
+}
+
+thread_local! {
+    /// Reused Huffman decode tables per thread: avoids a 20 KiB heap allocation
+    /// and memset on every small Flate stream (e.g. ObjStms, small forms).
+    static CODES_SCRATCH: std::cell::RefCell<Option<Box<Codes>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// How many codes there are of each length, if these are the lengths of a
@@ -606,17 +614,17 @@ enum End {
 /// at a boundary when the last 32 KiB of a marker-mode output holds no markers.
 fn decode_blocks<T: Sym>(br: &mut Bits, out: &mut Vec<T>, stop: u64, switch: Option<&dyn Fn(&[T]) -> bool>) -> (End, bool) {
     let mut last_check = out.len();
-    let mut codes = None;
-    loop {
+    let mut codes: Option<Box<Codes>> = None;
+    let res = loop {
         let at = br.bitpos();
         if at >= stop {
-            return (End::Boundary(at), false);
+            break (End::Boundary(at), false);
         }
         if let Some(clean) = switch {
             if out.len() >= 2 * WSIZE && out.len() - last_check >= WSIZE {
                 last_check = out.len();
                 if clean(&out[out.len() - WSIZE..]) {
-                    return (End::Boundary(at), true);
+                    break (End::Boundary(at), true);
                 }
             }
         }
@@ -631,12 +639,12 @@ fn decode_blocks<T: Sym>(br: &mut Bits, out: &mut Vec<T>, stop: u64, switch: Opt
                 let d = br.data;
                 let p = p as usize;
                 if p + 4 > d.len() {
-                    return (End::Error, false);
+                    break (End::Error, false);
                 }
                 let len = u16::from_le_bytes([d[p], d[p + 1]]) as usize;
                 let nlen = u16::from_le_bytes([d[p + 2], d[p + 3]]) as usize;
                 if len != !nlen & 0xFFFF || p + 4 + len > d.len() {
-                    return (End::Error, false);
+                    break (End::Error, false);
                 }
                 out.extend(d[p + 4..p + 4 + len].iter().map(|&b| T::lit(b as u32)));
                 br.seek(((p + 4 + len) * 8) as u64);
@@ -644,7 +652,7 @@ fn decode_blocks<T: Sym>(br: &mut Bits, out: &mut Vec<T>, stop: u64, switch: Opt
             }
             1 => huff_block(br, fixed_codes(), out),
             2 => {
-                let c = codes.get_or_insert_with(Codes::new);
+                let c = codes.get_or_insert_with(|| CODES_SCRATCH.with_borrow_mut(|s| s.take()).unwrap_or_else(Codes::new));
                 let known = read_dynamic(br).is_some_and(|(lens, lit, all)| {
                     build(&mut c.lit, &lens[..lit], TKind::Lit, LIT_BITS) && build(&mut c.dist, &lens[lit..all], TKind::Dist, DIST_BITS)
                 });
@@ -657,12 +665,16 @@ fn decode_blocks<T: Sym>(br: &mut Bits, out: &mut Vec<T>, stop: u64, switch: Opt
             _ => Err(()),
         };
         if ok.is_err() {
-            return (End::Error, false);
+            break (End::Error, false);
         }
         if fin == 1 {
-            return (End::Final(br.bitpos()), false);
+            break (End::Final(br.bitpos()), false);
         }
+    };
+    if let Some(c) = codes {
+        let _ = CODES_SCRATCH.try_with(|s| *s.borrow_mut() = Some(c));
     }
+    res
 }
 
 /// Whether a dynamic block could begin here.
@@ -782,6 +794,16 @@ struct Scratch {
     bytes: Vec<u8>,
 }
 
+static PREFILL: [u16; WSIZE] = {
+    let mut a = [0u16; WSIZE];
+    let mut i = 0;
+    while i < WSIZE {
+        a[i] = MARK + i as u16;
+        i += 1;
+    }
+    a
+};
+
 fn decode_chunk(data: &[u8], first: bool, from: u64, stop: u64, cancel: &AtomicBool, scratch: Scratch) -> Option<ChunkOut> {
     let span = (stop.min(data.len() as u64 * 8).saturating_sub(from) / 8) as usize;
     let guess = WSIZE + span * 8 + (1 << 16);
@@ -803,7 +825,7 @@ fn decode_chunk(data: &[u8], first: bool, from: u64, stop: u64, cancel: &AtomicB
         let c = find_block(data, search, stop)?;
         m.clear();
         m.reserve(4 * WSIZE);
-        m.extend((0..WSIZE as u16).map(|i| MARK + i));
+        m.extend_from_slice(&PREFILL);
         let mut br = Bits::new(data, c);
         let clean = |w: &[u16]| w.iter().all(|&v| v < 256);
         let (mut end, switched) = decode_blocks(&mut br, &mut m, stop, Some(&clean));
@@ -866,27 +888,66 @@ impl ChunkOut {
             unmark(marked, window, &mut self.p);
         } else {
             debug_assert_eq!(self.pskip, marked.len());
-            let mut v = Vec::new();
-            unmark(marked, window, &mut v);
-            self.p[..self.pskip].copy_from_slice(&v);
+            // The trailing WSIZE bytes are already clean and in place.
+            let n = self.pskip.saturating_sub(WSIZE);
+            unmark_into(&marked[..n], window, &mut self.p[..n]);
             self.pskip = 0;
         }
     }
 }
 
-/// Append what `marked` stands for. Any number of them may be marks, in no
-/// order that could be foreseen, so all are looked up alike.
-fn unmark(marked: &[u16], window: &[u8], out: &mut Vec<u8>) {
-    let mut all = [0u8; 1 << 16];
-    for (i, b) in all[..256].iter_mut().enumerate() {
-        *b = i as u8;
+thread_local! {
+    /// Per-thread 64 KiB lookup table where only [0..256] (identity) and
+    /// [MARK..MARK+WSIZE] (window) are ever touched (32.25 KiB contiguous L1d
+    /// footprint), while 65536 length eliminates all bounds checks / clamps.
+    static UNMARK_LUT: std::cell::RefCell<Box<[u8; 1 << 16]>> = std::cell::RefCell::new({
+        let mut t: Box<[u8; 1 << 16]> = vec![0u8; 1 << 16].into_boxed_slice().try_into().unwrap();
+        for i in 0..256 {
+            t[i] = i as u8;
+        }
+        t
+    });
+}
+
+/// Write what `marked` stands for directly into `out` (`out.len() == marked.len()`).
+fn unmark_into(marked: &[u16], window: &[u8], out: &mut [u8]) {
+    if marked.is_empty() {
+        return;
     }
-    all[MARK as usize..].copy_from_slice(window);
+    UNMARK_LUT.with_borrow_mut(|all| {
+        all[MARK as usize..MARK as usize + window.len()].copy_from_slice(window);
+        let (eights, rest) = marked.as_chunks::<8>();
+        let (oe, or) = out.as_chunks_mut::<8>();
+        for (d, e) in oe.iter_mut().zip(eights) {
+            *d = e.map(|v| all[v as usize]);
+        }
+        for (d, &v) in or.iter_mut().zip(rest) {
+            *d = all[v as usize];
+        }
+    });
+}
+
+/// Append what `marked` stands for without pre-zeroing.
+fn unmark(marked: &[u16], window: &[u8], out: &mut Vec<u8>) {
+    if marked.is_empty() {
+        return;
+    }
     out.reserve(marked.len());
-    let (eights, rest) = marked.as_chunks::<8>();
-    // Eight at a time are one write.
-    out.extend(eights.iter().flat_map(|e| e.map(|v| all[v as usize])));
-    out.extend(rest.iter().map(|&v| all[v as usize]));
+    let from = out.len();
+    UNMARK_LUT.with_borrow_mut(|all| {
+        all[MARK as usize..MARK as usize + window.len()].copy_from_slice(window);
+        let dst = &mut out.spare_capacity_mut()[..marked.len()];
+        let (eights, rest) = marked.as_chunks::<8>();
+        let (oe, or) = dst.as_chunks_mut::<8>();
+        for (d, e) in oe.iter_mut().zip(eights) {
+            *d = e.map(|v| std::mem::MaybeUninit::new(all[v as usize]));
+        }
+        for (d, &v) in or.iter_mut().zip(rest) {
+            d.write(all[v as usize]);
+        }
+    });
+    // SAFETY: all `marked.len()` elements in `spare_capacity_mut()[..marked.len()]` were initialized.
+    unsafe { out.set_len(from + marked.len()) };
 }
 
 /// The last 32 KiB of `window ++ output(c)`, resolving only what is needed.

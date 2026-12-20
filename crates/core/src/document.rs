@@ -415,7 +415,7 @@ impl Document {
 
     /// Decode an object stream without caching it.
     pub fn decode_objstm(&self, stream: u32) -> Option<ObjStm> {
-        let o = self.get(ObjRef::new(stream, 0));
+        let o = self.load_uncached(stream);
         let s = o.as_stream()?;
         let n = s.dict.get("N").and_then(|o| o.as_i64()).unwrap_or(0).max(0) as usize;
         let first = s.dict.get("First").and_then(|o| o.as_i64()).unwrap_or(0).max(0) as usize;
@@ -834,33 +834,40 @@ fn xref_stream_section(data: &[u8], d: &Dict, s: usize, len: usize) -> Option<Se
 /// Large xref streams are on the critical path to the first page. Decode
 /// independent blocks into the final table, using the existing sequential
 /// filters for predictors, small streams and unexpected output sizes.
-fn decode_xref(raw: &[u8], chain: &[FilterSpec], expected: usize) -> Arc<[u8]> {
-    if raw.len() >= 4 << 20
+fn decode_xref(raw: &[u8], chain: &[FilterSpec], expected: usize) -> Arc<Vec<u8>> {
+    if raw.len() >= 1 << 20
         && matches!(chain, [FilterSpec { filter: filters::Filter::Flate, params: None }])
         && expected <= raw.len().saturating_mul(8)
         && std::env::var_os("CORPETI_NO_PINFLATE").is_none()
     {
         // Do not trust /Size or /Index to allocate beyond a reasonable
-        // multiple of the compressed data. Workers can finish out of order.
-        let mut table = Arc::<[u8]>::from_iter(std::iter::repeat_n(0, expected));
-        let dst = Mutex::new(Arc::get_mut(&mut table).unwrap());
+        // multiple of the compressed data. Workers write disjoint ranges
+        // directly into an OS-zeroed buffer without a mutex or extra copy.
+        let mut table = vec![0u8; expected];
+        let base = table.as_mut_ptr() as usize;
+        let cap = table.len();
         let written = crate::inflate::inflate_parallel_each(
             raw,
             256 << 10,
             &|offset, bytes| {
                 let start = offset as usize;
-                if let Some(part) = dst.lock().get_mut(start..start.saturating_add(bytes.len())) {
-                    part.copy_from_slice(bytes);
+                let end = start.saturating_add(bytes.len());
+                if end <= cap {
+                    // SAFETY: `inflate_parallel_each` delivers non-overlapping
+                    // `[offset, offset + bytes.len())` chunks within `0..cap`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), (base + start) as *mut u8, bytes.len());
+                    }
                 }
             },
             &|_| {},
             &|| false,
         );
         if written == expected as u64 {
-            return table;
+            return Arc::new(table);
         }
     }
-    Arc::from(filters::decode_bytes(raw, chain))
+    Arc::new(filters::decode_bytes(raw, chain))
 }
 
 /// Rebuild the xref by scanning the whole file for `N G obj`.
@@ -1071,7 +1078,7 @@ mod tests {
         assert!(compressed.len() >= 4 << 20);
         let chain = [FilterSpec { filter: filters::Filter::Flate, params: None }];
         for expected in [data.len(), data.len() - 7, data.len() + 7] {
-            assert!(decode_xref(&compressed, &chain, expected).as_ref() == data);
+            assert!(*decode_xref(&compressed, &chain, expected) == data);
         }
     }
 }

@@ -31,7 +31,7 @@ pub struct StreamSub {
 
 pub enum Section {
     Table(Vec<TableSub>),
-    Stream { w: [usize; 3], subs: Vec<StreamSub>, data: Arc<[u8]> },
+    Stream { w: [usize; 3], subs: Vec<StreamSub>, data: Arc<Vec<u8>> },
     Map(HashMap<u32, Entry>),
 }
 
@@ -49,6 +49,21 @@ impl Xref {
             }
         }
         None
+    }
+
+    /// Single-section xref stream metadata for parallel scanning.
+    pub fn single_stream(&self) -> Option<([usize; 3], &[StreamSub], &[u8])> {
+        if self.sections.len() == 1 {
+            if let Section::Stream { w, subs, data } = &self.sections[0] {
+                return Some((*w, subs, data));
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    pub fn decode_entry(w: &[usize; 3], e: &[u8]) -> Entry {
+        decode_stream_entry(w, e)
     }
 
     /// Visit the live entry of every object number below `max`, newest
@@ -202,12 +217,25 @@ fn section_get(s: &Section, file: &[u8], num: u32) -> Option<Entry> {
     }
 }
 
-#[inline]
+#[inline(always)]
+fn read_be(e: &[u8], p: usize, n: usize) -> u64 {
+    match n {
+        0 => 0,
+        1 => e[p] as u64,
+        2 => u16::from_be_bytes([e[p], e[p + 1]]) as u64,
+        3 => ((e[p] as u64) << 16) | ((e[p + 1] as u64) << 8) | e[p + 2] as u64,
+        4 => u32::from_be_bytes([e[p], e[p + 1], e[p + 2], e[p + 3]]) as u64,
+        5 => ((e[p] as u64) << 32) | u32::from_be_bytes([e[p + 1], e[p + 2], e[p + 3], e[p + 4]]) as u64,
+        6 => ((u16::from_be_bytes([e[p], e[p + 1]]) as u64) << 32) | u32::from_be_bytes([e[p + 2], e[p + 3], e[p + 4], e[p + 5]]) as u64,
+        _ => e[p..p + n].iter().fold(0u64, |a, &b| a << 8 | b as u64),
+    }
+}
+
+#[inline(always)]
 fn decode_stream_entry(w: &[usize; 3], e: &[u8]) -> Entry {
-    let rd = |p: usize, n: usize| -> u64 { e[p..p + n].iter().fold(0u64, |a, &b| a << 8 | b as u64) };
-    let ty = if w[0] == 0 { 1 } else { rd(0, w[0]) };
-    let f1 = rd(w[0], w[1]);
-    let f2 = rd(w[0] + w[1], w[2]);
+    let ty = if w[0] == 0 { 1 } else { read_be(e, 0, w[0]) };
+    let f1 = read_be(e, w[0], w[1]);
+    let f2 = read_be(e, w[0] + w[1], w[2]);
     match ty {
         0 => Entry::Free,
         1 => Entry::Offset { offset: f1, gen: f2 as u16 },
