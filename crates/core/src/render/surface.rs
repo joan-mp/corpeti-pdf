@@ -6,7 +6,7 @@
 
 use super::canvas::{over, IRect, SoftMask};
 use super::clip::{Clip, Sheet, Walk, MAX_CHAIN, WALK};
-use super::fill::{div255, Colors, Ink, Cov, Line, Scratch, Shape, SolidBlend};
+use super::fill::{div255, Colors, Ink, Cov, Line, Outline, Scratch, Shape, SolidBlend};
 use super::later::{after, Due, Later, Soon};
 use super::sample::{Drawn, Image, Place, Samples, Texels};
 use super::path::{Piece, UPath};
@@ -594,6 +594,15 @@ impl Surface {
     }
 }
 
+/// A stroke that is worth several cores.
+fn long_stroke(path: &UPath, pen: &Pen, m: &Matrix, r: IRect, lines: &mut Vec<Line>) -> Option<Shape> {
+    let Some(parts) = pen.parts(path) else {
+        return pen.outline(path).and_then(|u| Shape::new(u.segments(), m, r, false, lines));
+    };
+    let outline = |p: &super::pen::Part| pen.outline_part(p).map(|u| (p.line, Outline::new(u.segments(), m, r)));
+    Shape::of_parts(parts.par_iter().with_max_len(4).filter_map(outline).collect(), r, lines)
+}
+
 impl Waiting {
     fn full(&self) -> bool {
         self.paths.len() + self.pending > MAX_LINES || self.items.len() >= MAX_ITEMS || self.masks.len() > MAX_MASKS || self.pixels > MAX_PIXELS
@@ -661,6 +670,7 @@ impl Waiting {
             for it in items {
                 let shape = match &it.what {
                     What::Path(p, m, even_odd) => Shape::new(paths.part(p), m, it.r, *even_odd, &mut lines),
+                    What::Stroke(p, pen, m) if p.len() >= super::pen::LONG => long_stroke(&paths.copy(p), pen, m, it.r, &mut lines),
                     What::Stroke(p, pen, m) => pen.outline(&paths.copy(p)).and_then(|u| Shape::new(u.segments(), m, it.r, false, &mut lines)),
                     _ => continue,
                 };

@@ -91,6 +91,31 @@ impl Shape {
         }
         let from = lines.len();
         let subs = flatten(path, m, rect, lines);
+        Self::of(subs, from, rect, even_odd, lines)
+    }
+
+    /// The same for what is filled together but comes in parts, each with the
+    /// number of what it is a part of. Those are one after the other there,
+    /// or in any order.
+    pub fn of_parts(parts: Vec<(usize, Outline)>, rect: IRect, lines: &mut Vec<Line>) -> Option<Shape> {
+        let from = lines.len();
+        lines.reserve(parts.iter().map(|p| p.1.lines.len()).sum());
+        let mut subs: Vec<Sub> = Vec::new();
+        for (k, p) in parts {
+            lines.extend_from_slice(&p.lines);
+            while subs.len() <= k {
+                subs.push(Sub { bounds: Rect::EMPTY, area: 0.0 });
+            }
+            for s in p.subs {
+                subs[k].area += s.area;
+                subs[k].bounds = subs[k].bounds.union(&s.bounds);
+            }
+        }
+        subs.retain(|s| s.area != 0.0);
+        Self::of(subs, from, rect, false, lines)
+    }
+
+    fn of(subs: Vec<Sub>, from: usize, rect: IRect, even_odd: bool, lines: &mut Vec<Line>) -> Option<Shape> {
         let own = &mut lines[from..];
         if own.is_empty() {
             return None;
@@ -104,7 +129,7 @@ impl Shape {
         // Worth it when a band sees few of them.
         let sorted = own.len() > 64 && rows.len() > BAND16;
         if sorted {
-            own.sort_unstable_by(|a, b| a.y0.min(a.y1).total_cmp(&b.y0.min(b.y1)));
+            by_row(own, rows.start, rows.end);
         }
         let exact = area_is_coverage(&subs, even_odd);
         // Only what is left of everything, once from top to bottom.
@@ -189,6 +214,43 @@ impl Shape {
             }
             top += n;
         }
+    }
+}
+
+/// Put lines in order of the row they begin in.
+fn by_row(lines: &mut [Line], first: usize, end: usize) {
+    let row = |l: &Line| l.y0.min(l.y1) as usize;
+    if lines.len() < (end - first) / 4 {
+        return lines.sort_by_key(row);
+    }
+    let mut at = vec![0u32; end - first + 2];
+    // Lines along the lower border begin right after the last row.
+    let k = |l: &Line| row(l).clamp(first, end) - first;
+    lines.iter().for_each(|l| at[k(l) + 1] += 1);
+    let mut sum = 0;
+    at.iter_mut().for_each(|a| {
+        sum += *a;
+        *a = sum;
+    });
+    let old = lines.to_vec();
+    for l in old {
+        let a = &mut at[k(&l)];
+        lines[*a as usize] = l;
+        *a += 1;
+    }
+}
+
+/// Lines of a part of a path.
+pub struct Outline {
+    lines: Vec<Line>,
+    subs: Vec<Sub>,
+}
+
+impl Outline {
+    pub fn new(path: impl Iterator<Item = Seg>, m: &Matrix, rect: IRect) -> Outline {
+        let mut lines = Vec::new();
+        let subs = if rect.w <= 0 || rect.h <= 0 { Vec::new() } else { flatten(path, m, rect, &mut lines) };
+        Outline { lines, subs }
     }
 }
 
@@ -857,15 +919,28 @@ pub fn scale(p: u32, k: u32) -> u32 {
 }
 
 #[cfg(test)]
+pub use tests::{raster, raster_parts};
+
+#[cfg(test)]
 mod tests {
     use super::super::path::UPath;
     use super::*;
 
-    fn raster(p: &UPath, m: &Matrix, r: IRect, eo: bool) -> Vec<u8> {
-        let mut out = vec![0u8; (r.w * r.h) as usize];
+    pub fn raster(p: &UPath, m: &Matrix, r: IRect, eo: bool) -> Vec<u8> {
         let mut lines = Vec::new();
-        let Some(shape) = Shape::new(p.segments(), m, r, eo, &mut lines) else { return out };
-        shape.draw(&mut Scratch::default(), &lines, 0..r.h as usize, &mut |x, y, _, c| {
+        paint(Shape::new(p.segments(), m, r, eo, &mut lines), &lines, r)
+    }
+
+    pub fn raster_parts(p: &[(usize, UPath)], m: &Matrix, r: IRect) -> Vec<u8> {
+        let mut lines = Vec::new();
+        let parts = p.iter().map(|(n, p)| (*n, Outline::new(p.segments(), m, r))).collect();
+        paint(Shape::of_parts(parts, r, &mut lines), &lines, r)
+    }
+
+    fn paint(shape: Option<Shape>, lines: &[Line], r: IRect) -> Vec<u8> {
+        let mut out = vec![0u8; (r.w * r.h) as usize];
+        let Some(shape) = shape else { return out };
+        shape.draw(&mut Scratch::default(), lines, 0..r.h as usize, &mut |x, y, _, c| {
             let o = y * r.w as usize + x;
             match c {
                 Cov::Run(n, k) => out[o..o + n].fill(k),
