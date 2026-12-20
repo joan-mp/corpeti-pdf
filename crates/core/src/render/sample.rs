@@ -4,6 +4,7 @@ use super::canvas::IRect;
 use super::later::{Due, Soon};
 use super::fill::{mix_colors, Cov, Ink};
 use crate::geom::Matrix;
+use crate::simd::stretch;
 use std::sync::Arc;
 
 /// Premultiplied RGBA, wherever it is kept.
@@ -156,6 +157,22 @@ impl<'a> Samples<'a> {
         let (x, y) = ((self.x + at) as f64 + 0.5, self.y as f64 + 0.5);
         let half = if self.image.smooth { 0.5 } else { 0.0 };
         let (u, v) = m.apply(x, y);
+        // Neighbors come from next to each other, unless it is turned or made
+        // much smaller.
+        let near = |v: f64| v > -1e6 && v < 1e6;
+        if m.b == 0.0 && w >= 32 && m.a.abs() < 2.0 && near(u) && near(v) {
+            let (x, y) = (fixed(u - half), fixed(v - half));
+            let step = (m.a * (1 << F) as f64).round() as i64;
+            // The first one that is needed, but none beyond the end.
+            let first = (x.min(x + step * (N - 1) as i64) >> F).clamp(0, w as i64 - 32);
+            let row = |d: i64| -> &[[u8; 4]; 32] {
+                let y = ((y >> F) + d).clamp(0, h as i64 - 1);
+                self.px[(y * w as i64 + first) as usize..].first_chunk().unwrap()
+            };
+            let at = (x - (first << F)).clamp(-(1 << 24), 1 << 24) as i32;
+            *out = stretch([row(0), row(1)], at, step as i32, 31, self.image.smooth, (y >> (F - 8) & 255) as u32);
+            return;
+        }
         let (xs, fx) = along(u - half, m.a);
         let (ys, fy) = along(v - half, m.b);
         // SAFETY: `x` and `y` are kept within the image, of which `px` has
@@ -183,6 +200,12 @@ impl<'a> Samples<'a> {
             out[i] = between(a, b, fy[i]).to_le_bytes();
         }
     }
+}
+
+/// In 1/65536.
+#[inline(always)]
+fn fixed(v: f64) -> i64 {
+    (v * (1 << F) as f64).floor() as i64
 }
 
 /// Whole and 1/256 parts of sixteen steps from `from` on.
@@ -245,10 +268,16 @@ mod tests {
 
     #[test]
     fn reads_what_is_there() {
-        let (w, h) = (9u32, 7u32);
-        let px: Vec<u8> = (0..w * h).flat_map(|i| [(i * 3) as u8, (i * 4) as u8, i as u8, 255]).collect();
+        // Narrower and wider than what is read at once.
+        for (w, h) in [(9u32, 7u32), (32, 7), (47, 7)] {
+            reads(w, h);
+        }
+    }
+
+    fn reads(w: u32, h: u32) {
+        let px: Vec<u8> = (0..w * h).flat_map(|i| [(i % w * 5) as u8, (i / w * 30) as u8, (i % w * 2 + i / w) as u8, 255]).collect();
         let want = |x: f64, y: f64, smooth: bool| -> [f64; 4] {
-            let t = |x: f64, y: f64, c: usize| px[(y.clamp(0.0, 6.0) as usize * 9 + x.clamp(0.0, 8.0) as usize) * 4 + c] as f64;
+            let t = |x: f64, y: f64, c: usize| px[(y.clamp(0.0, h as f64 - 1.0) as usize * w as usize + x.clamp(0.0, w as f64 - 1.0) as usize) * 4 + c] as f64;
             std::array::from_fn(|c| {
                 if !smooth {
                     return t(x.floor(), y.floor(), c);
@@ -259,7 +288,7 @@ mod tests {
                 (t(a, b, c) * (1.0 - f) + t(a + 1.0, b, c) * f) * (1.0 - g) + (t(a, b + 1.0, c) * (1.0 - f) + t(a + 1.0, b + 1.0, c) * f) * g
             })
         };
-        for to_image in [Matrix::IDENTITY, Matrix::new(0.31, 0.1, -0.2, 0.17, -1.3, 2.2), Matrix::new(-1.7, 0.0, 0.0, 0.4, 12.0, -1.0), Matrix::new(5000.0, 0.0, 0.0, 0.4, -20000.0, -1.0)] {
+        for to_image in [Matrix::IDENTITY, Matrix::new(0.31, 0.1, -0.2, 0.17, -1.3, 2.2), Matrix::new(-1.7, 0.0, 0.0, 0.4, 12.0, -1.0), Matrix::new(-0.9, 0.0, 0.0, 0.4, 40.0, -1.0), Matrix::new(1.04, 0.0, 0.0, 0.9, -3.23, -1.0), Matrix::new(5000.0, 0.0, 0.0, 0.4, -20000.0, -1.0)] {
             for smooth in [false, true] {
                 let im = Image { px: Arc::new(px.clone()), size: (w, h), to_image, smooth, alpha: 255, tint: None };
                 for y in 0..20 {

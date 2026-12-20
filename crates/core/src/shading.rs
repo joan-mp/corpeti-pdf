@@ -6,6 +6,7 @@ use crate::document::Document;
 use crate::function::Function;
 use crate::geom::{Matrix, Rect};
 use crate::object::{Dict, Object, Stream};
+use crate::simd::{all8, bits, D8, M8};
 use rayon::prelude::*;
 use std::sync::Arc;
 
@@ -34,23 +35,13 @@ pub struct IRect {
     pub h: i32,
 }
 
-#[inline(always)]
-fn pick(c: bool, a: f64, b: f64) -> f64 {
-    if c {
-        a
-    } else {
-        b
-    }
-}
-
 /// Colors that change along one number, as `f` gives it for a point of the
-/// shading, and whether there is any color there. Eight pixels at a time and
-/// without branches: the compiler makes vectors of it.
-fn along(rect: IRect, inv: &Matrix, bbox: Option<Rect>, lut: &[[u8; 4]], out: &mut [u8], cancel: &(dyn Fn() -> bool + Sync), f: impl Fn(f64, f64) -> (f64, bool) + Sync) {
+/// shading, and whether there is any color there.
+fn along(rect: IRect, inv: &Matrix, bbox: Option<Rect>, lut: &[[u8; 4]], out: &mut [u8], cancel: &(dyn Fn() -> bool + Sync), f: impl Fn(D8, D8) -> (D8, M8) + Sync) {
     const N: usize = 8;
     let lut: &[[u8; 4]; 1024] = lut.try_into().unwrap();
     let b = bbox.unwrap_or(Rect { x0: f64::NEG_INFINITY, y0: f64::NEG_INFINITY, x1: f64::INFINITY, y1: f64::INFINITY });
-    let w = rect.w as usize;
+    let (w, v) = (rect.w as usize, D8::splat);
     // Short rows are not worth a task each.
     let rows = (4096 / w.max(1)).max(1);
     out.par_chunks_mut(w * 4 * rows).enumerate().for_each(|(task, part)| {
@@ -60,18 +51,19 @@ fn along(rect: IRect, inv: &Matrix, bbox: Option<Rect>, lut: &[[u8; 4]], out: &m
         for (row, line) in part.as_chunks_mut::<4>().0.chunks_mut(w).enumerate() {
             let py = rect.y as f64 + (task * rows + row) as f64 + 0.5;
             for (i, px) in line.chunks_mut(N).enumerate() {
-                let (mut at, mut any) = ([0i32; N], [false; N]);
-                for k in 0..N {
-                    let (x, y) = inv.apply((rect.x + (i * N + k) as i32) as f64 + 0.5, py);
-                    let (s, ok) = f(x, y);
-                    let s = pick(s > 0.0, s, 0.0);
-                    let s = pick(s < 1.0, s, 1.0);
-                    // SAFETY: between 0.5 and 1023.5.
-                    at[k] = unsafe { (s * 1023.0 + 0.5).to_int_unchecked() };
-                    any[k] = ok & (x >= b.x0) & (x <= b.x1) & (y >= b.y0) & (y <= b.y1);
+                let px_at = rect.x as f64 + (i * N) as f64 + 0.5;
+                let x = D8::splat(px_at) + D8::load(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+                // As `Matrix::apply`.
+                let (x, y) = (v(inv.a) * x + v(inv.c * py) + v(inv.e), v(inv.b) * x + v(inv.d * py) + v(inv.f));
+                let (s, ok) = f(x, y);
+                let any = ok & v(b.x0).le(x) & x.le(v(b.x1)) & v(b.y0).le(y) & y.le(v(b.y1));
+                let any = bits(any);
+                if any == 0 {
+                    continue;
                 }
+                let at = (s.max(v(0.0)).min(v(1.0)) * v(1023.0) + v(0.5)).whole();
                 for (k, px) in px.iter_mut().enumerate() {
-                    if any[k] {
+                    if any >> k & 1 != 0 {
                         *px = lut[at[k] as usize & 1023];
                     }
                 }
@@ -232,10 +224,11 @@ impl Shading {
                 let (dx, dy) = (x1 - x0, y1 - y0);
                 let den = dx * dx + dy * dy;
                 let lut = self.lut(domain[0], domain[1], 1024);
-                let [before, after] = *extend;
+                let v = D8::splat;
+                let [before, after] = extend.map(|e| all8(!e));
                 along(rect, &inv, bbox, &lut, out, cancel, |x, y| {
-                    let s = if den == 0.0 { 0.0 } else { ((x - x0) * dx + (y - y0) * dy) / den };
-                    (s, !(s < 0.0) & !(s > 1.0) | (s < 0.0) & before | (s > 1.0) & after)
+                    let s = if den == 0.0 { v(0.0) } else { ((x - v(x0)) * v(dx) + (y - v(y0)) * v(dy)) / v(den) };
+                    (s, !(s.lt(v(0.0)) & before | v(1.0).lt(s) & after))
                 });
                 true
             }
@@ -244,27 +237,28 @@ impl Shading {
                 let lut = self.lut(domain[0], domain[1], 1024);
                 let (cdx, cdy, dr) = (x1 - x0, y1 - y0, r1 - r0);
                 let a = cdx * cdx + cdy * cdy - dr * dr;
-                let [before, after] = *extend;
+                let v = D8::splat;
+                let [before, after] = extend.map(all8);
                 // Solve |p - c(s)| = r(s) for the largest s with r(s) >= 0.
-                let terms = move |x: f64, y: f64| {
-                    let (pdx, pdy) = (x - x0, y - y0);
-                    (pdx * cdx + pdy * cdy + r0 * dr, pdx * pdx + pdy * pdy - r0 * r0)
+                let terms = move |x: D8, y: D8| {
+                    let (px, py) = (x - v(x0), y - v(y0));
+                    (px * v(cdx) + py * v(cdy) + v(r0 * dr), px * px + py * py - v(r0 * r0))
                 };
-                let good = move |s: f64| (r0 + s * dr >= 0.0) & ((s >= 0.0) | before) & ((s <= 1.0) | after);
+                let good = move |s: D8| v(0.0).le(v(r0) + s * v(dr)) & (v(0.0).le(s) | before) & (s.le(v(1.0)) | after);
                 if a.abs() < 1e-12 {
                     along(rect, &inv, bbox, &lut, out, cancel, |x, y| {
                         let (b, c) = terms(x, y);
-                        let s = c / (2.0 * b);
-                        (s, (b.abs() > 1e-12) & good(s))
+                        let s = c / (v(2.0) * b);
+                        (s, (v(1e-12).lt(b) | b.lt(v(-1e-12))) & good(s))
                     });
                 } else {
                     along(rect, &inv, bbox, &lut, out, cancel, |x, y| {
                         let (b, c) = terms(x, y);
                         // Not a number if there is no solution; then neither is good.
-                        let sq = (b * b - a * c).sqrt();
-                        let (p, q) = ((b + sq) / a, (b - sq) / a);
+                        let sq = (b * b - v(a) * c).sqrt();
+                        let (p, q) = ((b + sq) / v(a), (b - sq) / v(a));
                         let (gp, gq) = (good(p), good(q));
-                        (pick(gp & (!gq | (p >= q)), p, q), gp | gq)
+                        (D8::pick(gp & (!gq | q.le(p)), p, q), gp | gq)
                     });
                 }
                 true

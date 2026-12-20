@@ -1,115 +1,352 @@
-//! Sixteen floats at once. Loops over plain arrays vectorize, but a value
-//! carried from one step to the next tends to live on the stack, where each
-//! step waits for the store of the one before. This one stays in a register.
-
-use std::ops::{Add, Mul, Sub};
+//! Sixteen floats or eight doubles at once. Loops over plain arrays may become
+//! vectors, or not: whether they do changes with code that has nothing to do
+//! with them, and what does not is ten times as slow. Also, a value carried
+//! from one step to the next tends to live on the stack, where each step waits
+//! for the store of the one before. These stay in registers.
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
 mod imp {
     use std::arch::x86_64::*;
-    #[derive(Clone, Copy)]
-    pub struct F16(__m512);
-    // SAFETY, of all below: the module is only there with AVX-512.
+
+    macro_rules! vector {
+        ($name:ident, $v:ty, $e:ty, $n:literal, $mask:ident, $set:ident, $load:ident, $store:ident, $max:ident, $min:ident, $fma:ident, $add:ident, $sub:ident, $mul:ident, $div:ident, $sqrt:ident, $cmp:ident, $blend:ident) => {
+            #[derive(Clone, Copy)]
+            pub struct $name(pub(super) $v);
+            // SAFETY, of all below: the module is only there with AVX-512.
+            impl $name {
+                #[inline(always)]
+                pub fn splat(v: $e) -> $name {
+                    $name(unsafe { $set(v) })
+                }
+                #[inline(always)]
+                pub fn load(a: &[$e; $n]) -> $name {
+                    $name(unsafe { $load(a.as_ptr()) })
+                }
+                #[inline(always)]
+                pub fn store(self, a: &mut [$e; $n]) {
+                    unsafe { $store(a.as_mut_ptr(), self.0) }
+                }
+                /// The other one, if one is not a number.
+                #[inline(always)]
+                pub fn max(self, o: $name) -> $name {
+                    $name(unsafe { $max(self.0, o.0) })
+                }
+                #[inline(always)]
+                pub fn min(self, o: $name) -> $name {
+                    $name(unsafe { $min(self.0, o.0) })
+                }
+                /// self * b + c
+                #[inline(always)]
+                pub fn mul_add(self, b: $name, c: $name) -> $name {
+                    $name(unsafe { $fma(self.0, b.0, c.0) })
+                }
+                #[inline(always)]
+                pub(super) fn add_(self, o: $name) -> $name {
+                    $name(unsafe { $add(self.0, o.0) })
+                }
+                #[inline(always)]
+                pub(super) fn sub_(self, o: $name) -> $name {
+                    $name(unsafe { $sub(self.0, o.0) })
+                }
+                #[inline(always)]
+                pub(super) fn mul_(self, o: $name) -> $name {
+                    $name(unsafe { $mul(self.0, o.0) })
+                }
+                #[inline(always)]
+                pub(super) fn div_(self, o: $name) -> $name {
+                    $name(unsafe { $div(self.0, o.0) })
+                }
+                #[inline(always)]
+                pub fn sqrt(self) -> $name {
+                    $name(unsafe { $sqrt(self.0) })
+                }
+                /// No for what is not a number, as in all of these.
+                #[inline(always)]
+                pub fn lt(self, o: $name) -> $mask {
+                    unsafe { $cmp::<_CMP_LT_OQ>(self.0, o.0) }
+                }
+                #[inline(always)]
+                pub fn le(self, o: $name) -> $mask {
+                    unsafe { $cmp::<_CMP_LE_OQ>(self.0, o.0) }
+                }
+                #[inline(always)]
+                pub fn same(self, o: $name) -> $mask {
+                    unsafe { $cmp::<_CMP_EQ_OQ>(self.0, o.0) }
+                }
+                #[inline(always)]
+                pub fn pick(m: $mask, yes: $name, no: $name) -> $name {
+                    $name(unsafe { $blend(m, no.0, yes.0) })
+                }
+            }
+        };
+    }
+    /// Yes or no for each.
+    pub type M16 = __mmask16;
+    pub type M8 = __mmask8;
+    vector!(F16, __m512, f32, 16, M16, _mm512_set1_ps, _mm512_loadu_ps, _mm512_storeu_ps, _mm512_max_ps, _mm512_min_ps, _mm512_fmadd_ps, _mm512_add_ps, _mm512_sub_ps, _mm512_mul_ps, _mm512_div_ps, _mm512_sqrt_ps, _mm512_cmp_ps_mask, _mm512_mask_blend_ps);
+    vector!(D8, __m512d, f64, 8, M8, _mm512_set1_pd, _mm512_loadu_pd, _mm512_storeu_pd, _mm512_max_pd, _mm512_min_pd, _mm512_fmadd_pd, _mm512_add_pd, _mm512_sub_pd, _mm512_mul_pd, _mm512_div_pd, _mm512_sqrt_pd, _mm512_cmp_pd_mask, _mm512_mask_blend_pd);
+
+    /// The four bytes of each number.
+    #[inline(always)]
+    pub fn bytes(p: &[u32; 16]) -> [F16; 4] {
+        // SAFETY: as above.
+        unsafe {
+            let (p, low) = (_mm512_loadu_si512(p.as_ptr().cast()), _mm512_set1_epi32(255));
+            let f = |v| F16(_mm512_cvtepi32_ps(v));
+            [f(_mm512_and_si512(p, low)), f(_mm512_and_si512(_mm512_srli_epi32::<8>(p), low)), f(_mm512_and_si512(_mm512_srli_epi32::<16>(p), low)), f(_mm512_srli_epi32::<24>(p))]
+        }
+    }
+
+    /// Back again, without their fractions. All have to be in 0..256.
+    #[inline(always)]
+    pub fn unbytes(v: [F16; 4]) -> [u32; 16] {
+        let mut out = [0; 16];
+        // SAFETY: as above.
+        unsafe {
+            let i = |k: usize| _mm512_cvttps_epi32(v[k].0);
+            let (a, b) = (_mm512_or_si512(i(0), _mm512_slli_epi32::<8>(i(1))), _mm512_or_si512(_mm512_slli_epi32::<16>(i(2)), _mm512_slli_epi32::<24>(i(3))));
+            _mm512_storeu_si512(out.as_mut_ptr().cast(), _mm512_or_si512(a, b));
+        }
+        out
+    }
+
+    /// Sixteen pixels that lie `step` apart in two rows, from `at` on, in
+    /// 1/65536 of a pixel. Both neighbors are kept in 0..=most, which is below
+    /// 32, and mixed, if `smooth`; `down` / 256 of the lower row too.
+    #[inline(always)]
+    pub fn stretch(rows: [&[[u8; 4]; 32]; 2], at: i32, step: i32, most: i32, smooth: bool, down: u32) -> [[u8; 4]; 16] {
+        let mut out = [[0; 4]; 16];
+        // SAFETY: as above, and each row has both halves.
+        unsafe {
+            let n = |v: i32| _mm512_set1_epi32(v);
+            let count = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+            let x = _mm512_add_epi32(n(at), _mm512_mullo_epi32(count, n(step)));
+            let left = _mm512_srai_epi32::<16>(x);
+            let keep = |v| _mm512_min_epi32(_mm512_max_epi32(v, _mm512_setzero_si512()), n(most));
+            let (i, k) = (keep(left), keep(_mm512_add_epi32(left, n(1))));
+            let part = |row: &[[u8; 4]; 32]| (_mm512_loadu_si512(row.as_ptr().cast()), _mm512_loadu_si512(row.as_ptr().add(16).cast()));
+            let (a, b) = part(rows[0]);
+            let mut v = _mm512_permutex2var_epi32(a, i, b);
+            if smooth {
+                // Two channels at a time, in 16 bits each.
+                let m = n(0x00ff00ff);
+                let mix = |p, q, f| {
+                    let g = _mm512_sub_epi16(_mm512_set1_epi16(256), f);
+                    let two = |p, q| _mm512_add_epi16(_mm512_add_epi16(_mm512_mullo_epi16(p, g), _mm512_mullo_epi16(q, f)), _mm512_set1_epi16(128));
+                    let low = _mm512_srli_epi16::<8>(two(_mm512_and_si512(p, m), _mm512_and_si512(q, m)));
+                    let high = two(_mm512_srli_epi16::<8>(p), _mm512_srli_epi16::<8>(q));
+                    _mm512_or_si512(low, _mm512_andnot_si512(m, high))
+                };
+                let f = _mm512_and_si512(_mm512_srli_epi32::<8>(x), n(255));
+                let f = _mm512_or_si512(f, _mm512_slli_epi32::<16>(f));
+                let (c, d) = part(rows[1]);
+                let top = mix(v, _mm512_permutex2var_epi32(a, k, b), f);
+                let low = mix(_mm512_permutex2var_epi32(c, i, d), _mm512_permutex2var_epi32(c, k, d), f);
+                v = mix(top, low, _mm512_set1_epi16(down as i16));
+            }
+            _mm512_storeu_si512(out.as_mut_ptr().cast(), v);
+        }
+        out
+    }
+
     impl F16 {
         #[inline(always)]
-        pub fn splat(v: f32) -> F16 {
-            F16(unsafe { _mm512_set1_ps(v) })
+        pub fn from_bytes(b: &[u8; 16]) -> F16 {
+            // SAFETY: as above.
+            F16(unsafe { _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(b.as_ptr().cast()))) })
         }
+    }
+
+    impl D8 {
+        /// Without the fractions. All have to fit.
         #[inline(always)]
-        pub fn load(a: &[f32; 16]) -> F16 {
-            F16(unsafe { _mm512_loadu_ps(a.as_ptr()) })
+        pub fn whole(self) -> [i32; 8] {
+            let mut out = [0; 8];
+            // SAFETY: as above.
+            unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), _mm512_cvttpd_epi32(self.0)) }
+            out
         }
-        #[inline(always)]
-        pub fn store(self, a: &mut [f32; 16]) {
-            unsafe { _mm512_storeu_ps(a.as_mut_ptr(), self.0) }
-        }
-        #[inline(always)]
-        pub fn max(self, o: F16) -> F16 {
-            F16(unsafe { _mm512_max_ps(self.0, o.0) })
-        }
-        #[inline(always)]
-        pub fn min(self, o: F16) -> F16 {
-            F16(unsafe { _mm512_min_ps(self.0, o.0) })
-        }
-        /// self * b + c
-        #[inline(always)]
-        pub fn mul_add(self, b: F16, c: F16) -> F16 {
-            F16(unsafe { _mm512_fmadd_ps(self.0, b.0, c.0) })
-        }
-        #[inline(always)]
-        pub(super) fn add(self, o: F16) -> F16 {
-            F16(unsafe { _mm512_add_ps(self.0, o.0) })
-        }
-        #[inline(always)]
-        pub(super) fn sub(self, o: F16) -> F16 {
-            F16(unsafe { _mm512_sub_ps(self.0, o.0) })
-        }
-        #[inline(always)]
-        pub(super) fn mul(self, o: F16) -> F16 {
-            F16(unsafe { _mm512_mul_ps(self.0, o.0) })
-        }
-        #[inline(always)]
-        pub fn recip_half(self) -> F16 {
-            F16(unsafe { _mm512_div_ps(_mm512_set1_ps(0.5), self.0) })
-        }
+    }
+
+    #[inline(always)]
+    pub fn bits(m: M8) -> u8 {
+        m
+    }
+    #[inline(always)]
+    pub fn all8(yes: bool) -> M8 {
+        if yes { 0xff } else { 0 }
     }
 }
 
 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
 mod imp {
+    use std::array::from_fn;
+    use std::ops::{BitAnd, BitOr, Not};
+
+    /// Yes or no for each.
     #[derive(Clone, Copy)]
-    #[repr(align(64))]
-    pub struct F16([f32; 16]);
+    pub struct Mask<const N: usize>([bool; N]);
+    pub type M16 = Mask<16>;
+    pub type M8 = Mask<8>;
+    impl<const N: usize> BitAnd for Mask<N> {
+        type Output = Self;
+        #[inline(always)]
+        fn bitand(self, o: Self) -> Self {
+            Mask(from_fn(|i| self.0[i] & o.0[i]))
+        }
+    }
+    impl<const N: usize> BitOr for Mask<N> {
+        type Output = Self;
+        #[inline(always)]
+        fn bitor(self, o: Self) -> Self {
+            Mask(from_fn(|i| self.0[i] | o.0[i]))
+        }
+    }
+    impl<const N: usize> Not for Mask<N> {
+        type Output = Self;
+        #[inline(always)]
+        fn not(self) -> Self {
+            Mask(self.0.map(|b| !b))
+        }
+    }
+
+    macro_rules! vector {
+        ($name:ident, $e:ty, $n:literal, $mask:ident) => {
+            #[derive(Clone, Copy)]
+            #[repr(align(64))]
+            pub struct $name(pub(super) [$e; $n]);
+            impl $name {
+                #[inline(always)]
+                fn zip(self, o: $name, f: impl Fn($e, $e) -> $e) -> $name {
+                    $name(from_fn(|i| f(self.0[i], o.0[i])))
+                }
+                #[inline(always)]
+                pub fn splat(v: $e) -> $name {
+                    $name([v; $n])
+                }
+                #[inline(always)]
+                pub fn load(a: &[$e; $n]) -> $name {
+                    $name(*a)
+                }
+                #[inline(always)]
+                pub fn store(self, a: &mut [$e; $n]) {
+                    *a = self.0
+                }
+                /// The other one, if one is not a number.
+                #[inline(always)]
+                pub fn max(self, o: $name) -> $name {
+                    self.zip(o, |a, b| if a > b { a } else { b })
+                }
+                #[inline(always)]
+                pub fn min(self, o: $name) -> $name {
+                    self.zip(o, |a, b| if a < b { a } else { b })
+                }
+                /// self * b + c
+                #[inline(always)]
+                pub fn mul_add(self, b: $name, c: $name) -> $name {
+                    self.mul_(b).add_(c)
+                }
+                #[inline(always)]
+                pub(super) fn add_(self, o: $name) -> $name {
+                    self.zip(o, |a, b| a + b)
+                }
+                #[inline(always)]
+                pub(super) fn sub_(self, o: $name) -> $name {
+                    self.zip(o, |a, b| a - b)
+                }
+                #[inline(always)]
+                pub(super) fn mul_(self, o: $name) -> $name {
+                    self.zip(o, |a, b| a * b)
+                }
+                #[inline(always)]
+                pub(super) fn div_(self, o: $name) -> $name {
+                    self.zip(o, |a, b| a / b)
+                }
+                #[inline(always)]
+                pub fn sqrt(self) -> $name {
+                    $name(self.0.map(|v| v.sqrt()))
+                }
+                /// No for what is not a number, as in all of these.
+                #[inline(always)]
+                pub fn lt(self, o: $name) -> $mask {
+                    Mask(from_fn(|i| self.0[i] < o.0[i]))
+                }
+                #[inline(always)]
+                pub fn le(self, o: $name) -> $mask {
+                    Mask(from_fn(|i| self.0[i] <= o.0[i]))
+                }
+                #[inline(always)]
+                pub fn same(self, o: $name) -> $mask {
+                    Mask(from_fn(|i| self.0[i] == o.0[i]))
+                }
+                #[inline(always)]
+                pub fn pick(m: $mask, yes: $name, no: $name) -> $name {
+                    $name(from_fn(|i| if m.0[i] { yes.0[i] } else { no.0[i] }))
+                }
+            }
+        };
+    }
+    vector!(F16, f32, 16, M16);
+    vector!(D8, f64, 8, M8);
+
+    /// The four bytes of each number.
+    #[inline(always)]
+    pub fn bytes(p: &[u32; 16]) -> [F16; 4] {
+        from_fn(|c| F16(from_fn(|i| (p[i] >> (8 * c) & 255) as f32)))
+    }
+
+    /// Back again, without their fractions. All have to be in 0..256.
+    #[inline(always)]
+    pub fn unbytes(v: [F16; 4]) -> [u32; 16] {
+        from_fn(|i| (0..4).fold(0, |p, c| p | (v[c].0[i] as u32) << (8 * c)))
+    }
+
+    /// Sixteen pixels that lie `step` apart in two rows, from `at` on, in
+    /// 1/65536 of a pixel. Both neighbors are kept in 0..=most, which is below
+    /// 32, and mixed, if `smooth`; `down` / 256 of the lower row too.
+    #[inline(always)]
+    pub fn stretch(rows: [&[[u8; 4]; 32]; 2], at: i32, step: i32, most: i32, smooth: bool, down: u32) -> [[u8; 4]; 16] {
+        from_fn(|n| {
+            let x = at + step * n as i32;
+            let i = |d: i32| ((x >> 16) + d).clamp(0, most) as usize & 31;
+            if !smooth {
+                return rows[0][i(0)];
+            }
+            let f = x as u32 >> 8 & 255;
+            let mix = |a: u32, b: u32, f: u32| (a * (256 - f) + b * f + 128) >> 8;
+            from_fn(|c| {
+                let t = |r: usize, d: i32| rows[r][i(d)][c] as u32;
+                mix(mix(t(0, 0), t(0, 1), f), mix(t(1, 0), t(1, 1), f), down) as u8
+            })
+        })
+    }
+
     impl F16 {
         #[inline(always)]
-        fn zip(self, o: F16, f: impl Fn(f32, f32) -> f32) -> F16 {
-            F16(std::array::from_fn(|i| f(self.0[i], o.0[i])))
+        pub fn from_bytes(b: &[u8; 16]) -> F16 {
+            F16(b.map(|b| b as f32))
         }
+    }
+
+    impl D8 {
+        /// Without the fractions. All have to fit.
         #[inline(always)]
-        pub fn splat(v: f32) -> F16 {
-            F16([v; 16])
+        pub fn whole(self) -> [i32; 8] {
+            self.0.map(|v| v as i32)
         }
-        #[inline(always)]
-        pub fn load(a: &[f32; 16]) -> F16 {
-            F16(*a)
-        }
-        #[inline(always)]
-        pub fn store(self, a: &mut [f32; 16]) {
-            *a = self.0
-        }
-        #[inline(always)]
-        pub fn max(self, o: F16) -> F16 {
-            self.zip(o, |a, b| if a > b { a } else { b })
-        }
-        #[inline(always)]
-        pub fn min(self, o: F16) -> F16 {
-            self.zip(o, |a, b| if a < b { a } else { b })
-        }
-        /// self * b + c
-        #[inline(always)]
-        pub fn mul_add(self, b: F16, c: F16) -> F16 {
-            self.mul(b).add(c)
-        }
-        #[inline(always)]
-        pub(super) fn add(self, o: F16) -> F16 {
-            self.zip(o, |a, b| a + b)
-        }
-        #[inline(always)]
-        pub(super) fn sub(self, o: F16) -> F16 {
-            self.zip(o, |a, b| a - b)
-        }
-        #[inline(always)]
-        pub(super) fn mul(self, o: F16) -> F16 {
-            self.zip(o, |a, b| a * b)
-        }
-        #[inline(always)]
-        pub fn recip_half(self) -> F16 {
-            F16(self.0.map(|v| 0.5 / v))
-        }
+    }
+
+    #[inline(always)]
+    pub fn bits(m: M8) -> u8 {
+        (0..8).fold(0, |b, i| b | (m.0[i] as u8) << i)
+    }
+    #[inline(always)]
+    pub fn all8(yes: bool) -> M8 {
+        Mask([yes; 8])
     }
 }
 
-pub use imp::F16;
+pub use imp::{all8, bits, bytes, stretch, unbytes, D8, F16, M8};
 
 impl F16 {
     #[inline(always)]
@@ -118,26 +355,28 @@ impl F16 {
         self.store(&mut a);
         a
     }
+    #[inline(always)]
+    pub fn recip_half(self) -> F16 {
+        F16::splat(0.5) / self
+    }
 }
 
-impl Add for F16 {
-    type Output = F16;
-    #[inline(always)]
-    fn add(self, o: F16) -> F16 {
-        F16::add(self, o)
-    }
+macro_rules! operators {
+    ($name:ident) => {
+        operators!($name, Add, add, add_);
+        operators!($name, Sub, sub, sub_);
+        operators!($name, Mul, mul, mul_);
+        operators!($name, Div, div, div_);
+    };
+    ($name:ident, $op:ident, $f:ident, $by:ident) => {
+        impl std::ops::$op for $name {
+            type Output = $name;
+            #[inline(always)]
+            fn $f(self, o: $name) -> $name {
+                self.$by(o)
+            }
+        }
+    };
 }
-impl Sub for F16 {
-    type Output = F16;
-    #[inline(always)]
-    fn sub(self, o: F16) -> F16 {
-        F16::sub(self, o)
-    }
-}
-impl Mul for F16 {
-    type Output = F16;
-    #[inline(always)]
-    fn mul(self, o: F16) -> F16 {
-        F16::mul(self, o)
-    }
-}
+operators!(F16);
+operators!(D8);

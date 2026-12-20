@@ -1,144 +1,113 @@
-//! Blend modes other than normal, sixteen pixels at a time. Plain loops over
-//! arrays, without branches: the compiler makes vectors of them. Formulas
-//! for premultiplied colors as Skia has them.
+//! Blend modes other than normal, sixteen pixels at a time. Formulas for
+//! premultiplied colors as Skia has them.
 
+use crate::simd::{bytes, unbytes, F16};
 use tiny_skia::BlendMode;
 
-type V = [f32; 16];
+type V = F16;
 
 #[inline(always)]
-fn each(f: impl Fn(usize) -> f32) -> V {
-    let mut v = [0.0; 16];
-    for i in 0..16 {
-        v[i] = f(i);
-    }
-    v
-}
-
-#[inline(always)]
-fn pick(c: bool, a: f32, b: f32) -> f32 {
-    if c {
-        a
-    } else {
-        b
-    }
+fn v(x: f32) -> V {
+    V::splat(x)
 }
 
 #[inline(always)]
 fn parts(p: &[u32; 16]) -> [V; 4] {
-    std::array::from_fn(|c| each(|i| (p[i] >> (8 * c) & 255) as f32 * (1.0 / 255.0)))
+    bytes(p).map(|c| c * v(1.0 / 255.0))
 }
 
 /// Color by color, given source, backdrop and their alphas.
 #[inline(always)]
-fn apart(s: &[V; 4], d: &[V; 4], f: impl Fn(f32, f32, f32, f32) -> f32) -> [V; 4] {
-    let mut o: [V; 4] = std::array::from_fn(|c| each(|i| f(s[c][i], d[c][i], s[3][i], d[3][i])));
-    o[3] = each(|i| s[3][i] + d[3][i] * (1.0 - s[3][i]));
-    o
+fn apart(s: &[V; 4], d: &[V; 4], f: impl Fn(V, V, V, V) -> V) -> [V; 4] {
+    let c = |k: usize| f(s[k], d[k], s[3], d[3]);
+    [c(0), c(1), c(2), s[3] + d[3] * (v(1.0) - s[3])]
 }
 
 #[inline(always)]
-fn lum(c: &[V; 3], i: usize) -> f32 {
-    c[0][i] * 0.30 + c[1][i] * 0.59 + c[2][i] * 0.11
+fn lum(c: &[V; 3]) -> V {
+    c[0] * v(0.30) + c[1] * v(0.59) + c[2] * v(0.11)
 }
 
 #[inline(always)]
-fn low(c: &[V; 3], i: usize) -> f32 {
-    c[0][i].min(c[1][i]).min(c[2][i])
+fn low(c: &[V; 3]) -> V {
+    c[0].min(c[1]).min(c[2])
 }
 
 #[inline(always)]
-fn high(c: &[V; 3], i: usize) -> f32 {
-    c[0][i].max(c[1][i]).max(c[2][i])
+fn high(c: &[V; 3]) -> V {
+    c[0].max(c[1]).max(c[2])
 }
 
 #[inline(always)]
-fn times(c: &[V; 4], a: &V) -> [V; 3] {
-    std::array::from_fn(|k| each(|i| c[k][i] * a[i]))
+fn times(c: &[V; 4], a: V) -> [V; 3] {
+    [c[0] * a, c[1] * a, c[2] * a]
 }
 
 /// All colors together: `c` gets the saturation `sat`, if any, and the
 /// luminosity `l`.
 #[inline(always)]
 fn together(s: &[V; 4], d: &[V; 4], mut c: [V; 3], sat: Option<V>, l: V) -> [V; 4] {
-    let (sa, da) = (&s[3], &d[3]);
+    let (sa, da, one) = (s[3], d[3], v(1.0));
     if let Some(sat) = sat {
-        let (mn, mx) = (each(|i| low(&c, i)), each(|i| high(&c, i)));
-        c = std::array::from_fn(|k| each(|i| pick(mx[i] == mn[i], 0.0, (c[k][i] - mn[i]) * sat[i] / (mx[i] - mn[i]))));
+        let (mn, mx) = (low(&c), high(&c));
+        c = c.map(|c| V::pick(mx.same(mn), v(0.0), (c - mn) * sat / (mx - mn)));
     }
-    let diff = each(|i| l[i] - lum(&c, i));
-    c = std::array::from_fn(|k| each(|i| c[k][i] + diff[i]));
-    let (mn, mx, l) = (each(|i| low(&c, i)), each(|i| high(&c, i)), each(|i| lum(&c, i)));
-    let mut o = [[0.0; 16]; 4];
-    for k in 0..3 {
-        o[k] = each(|i| {
-            let (v, a) = (c[k][i], sa[i] * da[i]);
-            let v = pick(mn[i] >= 0.0, v, l[i] + (v - l[i]) * l[i] / (l[i] - mn[i]));
-            let v = pick(mx[i] > a, l[i] + (v - l[i]) * (a - l[i]) / (mx[i] - l[i]), v).max(0.0);
-            s[k][i] * (1.0 - da[i]) + d[k][i] * (1.0 - sa[i]) + v
-        });
-    }
-    o[3] = each(|i| sa[i] + da[i] - sa[i] * da[i]);
-    o
+    let diff = l - lum(&c);
+    c = c.map(|c| c + diff);
+    let (mn, mx, l) = (low(&c), high(&c), lum(&c));
+    let a = sa * da;
+    let o = |k: usize| {
+        let x = c[k];
+        let x = V::pick(v(0.0).le(mn), x, l + (x - l) * l / (l - mn));
+        let x = V::pick(a.lt(mx), l + (x - l) * (a - l) / (mx - l), x).max(v(0.0));
+        s[k] * (one - da) + d[k] * (one - sa) + x
+    };
+    [o(0), o(1), o(2), sa + da - sa * da]
 }
 
 /// Blend `s` with `d`, as much of it as `k` says.
 pub fn blend(mode: BlendMode, s: &[u32; 16], d: &mut [u32; 16], k: &[u8; 16]) {
     let (s, b) = (&parts(s), &parts(d));
     let rgb = |c: &[V; 4]| [c[0], c[1], c[2]];
-    let sat = |c: &[V; 4], by: &V| {
-        let c = rgb(c);
-        each(|i| (high(&c, i) - low(&c, i)) * by[i])
-    };
-    let light = |c: &[V; 4], by: &V| {
-        let c = rgb(c);
-        each(|i| lum(&c, i) * by[i])
-    };
+    let sat = |c: &[V; 4], by: V| (high(&rgb(c)) - low(&rgb(c))) * by;
+    let light = |c: &[V; 4], by: V| lum(&rgb(c)) * by;
+    let (none, one, two, four) = (v(0.0), v(1.0), v(2.0), v(4.0));
     use BlendMode::*;
     let o = match mode {
-        Multiply => apart(s, b, |s, d, sa, da| s * (1.0 - da) + d * (1.0 - sa) + s * d),
+        Multiply => apart(s, b, |s, d, sa, da| s * (one - da) + d * (one - sa) + s * d),
         Screen => apart(s, b, |s, d, _, _| s + d - s * d),
         Darken => apart(s, b, |s, d, sa, da| s + d - (s * da).max(d * sa)),
         Lighten => apart(s, b, |s, d, sa, da| s + d - (s * da).min(d * sa)),
-        Difference => apart(s, b, |s, d, sa, da| s + d - 2.0 * (s * da).min(d * sa)),
-        Exclusion => apart(s, b, |s, d, _, _| s + d - 2.0 * s * d),
-        HardLight => apart(s, b, |s, d, sa, da| s * (1.0 - da) + d * (1.0 - sa) + pick(2.0 * s <= sa, 2.0 * s * d, sa * da - 2.0 * (da - d) * (sa - s))),
-        Overlay => apart(s, b, |s, d, sa, da| s * (1.0 - da) + d * (1.0 - sa) + pick(2.0 * d <= da, 2.0 * s * d, sa * da - 2.0 * (da - d) * (sa - s))),
+        Difference => apart(s, b, |s, d, sa, da| s + d - two * (s * da).min(d * sa)),
+        Exclusion => apart(s, b, |s, d, _, _| s + d - two * s * d),
+        HardLight => apart(s, b, |s, d, sa, da| s * (one - da) + d * (one - sa) + V::pick((two * s).le(sa), two * s * d, sa * da - two * (da - d) * (sa - s))),
+        Overlay => apart(s, b, |s, d, sa, da| s * (one - da) + d * (one - sa) + V::pick((two * d).le(da), two * s * d, sa * da - two * (da - d) * (sa - s))),
         ColorBurn => apart(s, b, |s, d, sa, da| {
-            let mixed = sa * (da - da.min((da - d) * sa / s)) + s * (1.0 - da) + d * (1.0 - sa);
-            pick(d == da, d + s * (1.0 - da), pick(s == 0.0, d * (1.0 - sa), mixed))
+            let mixed = sa * (da - da.min((da - d) * sa / s)) + s * (one - da) + d * (one - sa);
+            V::pick(d.same(da), d + s * (one - da), V::pick(s.same(none), d * (one - sa), mixed))
         }),
         ColorDodge => apart(s, b, |s, d, sa, da| {
-            let mixed = sa * da.min(d * sa / (sa - s)) + s * (1.0 - da) + d * (1.0 - sa);
-            pick(d == 0.0, s * (1.0 - da), pick(s == sa, s + d * (1.0 - sa), mixed))
+            let mixed = sa * da.min(d * sa / (sa - s)) + s * (one - da) + d * (one - sa);
+            V::pick(d.same(none), s * (one - da), V::pick(s.same(sa), s + d * (one - sa), mixed))
         }),
         SoftLight => apart(s, b, |s, d, sa, da| {
-            let m = pick(da > 0.0, d / da, 0.0);
-            let dark = d * (sa + (2.0 * s - sa) * (1.0 - m));
-            let m4 = 4.0 * m;
-            let g = pick(4.0 * d <= da, (m4 * m4 + m4) * (m - 1.0) + 7.0 * m, m.max(0.0).sqrt() - m);
-            let light = d * sa + da * (2.0 * s - sa) * g;
-            s * (1.0 - da) + d * (1.0 - sa) + pick(2.0 * s <= sa, dark, light)
+            let m = V::pick(none.lt(da), d / da, none);
+            let dark = d * (sa + (two * s - sa) * (one - m));
+            let m4 = four * m;
+            let g = V::pick((four * d).le(da), (m4 * m4 + m4) * (m - one) + v(7.0) * m, m.max(none).sqrt() - m);
+            let light = d * sa + da * (two * s - sa) * g;
+            s * (one - da) + d * (one - sa) + V::pick((two * s).le(sa), dark, light)
         }),
-        Hue => together(s, b, times(s, &s[3]), Some(sat(b, &s[3])), light(b, &s[3])),
-        Saturation => together(s, b, times(b, &s[3]), Some(sat(s, &b[3])), light(b, &s[3])),
-        Color => together(s, b, times(s, &b[3]), None, light(b, &s[3])),
-        Luminosity => together(s, b, times(b, &s[3]), None, light(s, &b[3])),
-        _ => apart(s, b, |s, d, sa, _| s + d * (1.0 - sa)),
+        Hue => together(s, b, times(s, s[3]), Some(sat(b, s[3])), light(b, s[3])),
+        Saturation => together(s, b, times(b, s[3]), Some(sat(s, b[3])), light(b, s[3])),
+        Color => together(s, b, times(s, b[3]), None, light(b, s[3])),
+        Luminosity => together(s, b, times(b, s[3]), None, light(s, b[3])),
+        _ => apart(s, b, |s, d, sa, _| s + d * (one - sa)),
     };
-    let mut out = [0u32; 16];
-    for c in 0..4 {
-        for i in 0..16 {
-            let k = k[i] as f32 * (1.0 / 255.0);
-            let v = b[c][i] + (o[c][i] - b[c][i]) * k;
-            // Not a number becomes 0 here. A plain conversion makes a vector.
-            let v = pick(v > 0.0, v, 0.0);
-            let v = pick(v < 1.0, v, 1.0) * 255.0 + 0.5;
-            // SAFETY: between 0.5 and 255.5.
-            out[i] |= (unsafe { v.to_int_unchecked::<i32>() } as u32) << (8 * c);
-        }
-    }
-    *d = out;
+    let k = F16::from_bytes(k) * v(1.0 / 255.0);
+    // Not a number becomes 0.
+    let mix = |c: usize| (b[c] + (o[c] - b[c]) * k).max(none).min(one) * v(255.0) + v(0.5);
+    *d = unbytes([mix(0), mix(1), mix(2), mix(3)]);
 }
 
 #[cfg(test)]

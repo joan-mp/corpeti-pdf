@@ -476,6 +476,20 @@ impl Walk {
     }
 }
 
+/// The first sixteen, or all and nothing after them. In one piece if it can
+/// be: what is written bit by bit takes long to be read as a whole.
+#[inline(always)]
+pub(super) fn sixteen<T: Copy + Default>(a: &[T]) -> [T; 16] {
+    match a.first_chunk() {
+        Some(a) => *a,
+        None => {
+            let mut v = [T::default(); 16];
+            v[..a.len()].copy_from_slice(a);
+            v
+        }
+    }
+}
+
 /// A long run of pixels that are all inside, if not the longest: in steps
 /// of 16.
 fn full_run(cov: &[u8]) -> (usize, usize) {
@@ -659,13 +673,14 @@ impl Fine {
         }
         for (i, px) in px[from..from + n].chunks_mut(16).enumerate() {
             let at = i * 16;
-            let mut k = [0u8; 16];
-            match cov {
-                Cov::Run(_, c) => k[..px.len()].fill(c),
-                Cov::Cells(c) => k[..px.len()].copy_from_slice(&c[at..at + px.len()]),
-            }
+            // Beyond the end it does not matter what they are.
+            let mut k = match cov {
+                Cov::Run(_, c) => [c; 16],
+                Cov::Cells(c) => sixteen(&c[at..]),
+            };
             if let Some(c) = clip {
-                k.iter_mut().zip(&c[at..]).for_each(|(k, &c)| *k = super::fill::div255(*k as u16 * c as u16) as u8);
+                let c = sixteen(&c[at..]);
+                k = std::array::from_fn(|i| super::fill::div255(k[i] as u16 * c[i] as u16) as u8);
             }
             if k == [0; 16] {
                 continue;
@@ -675,12 +690,10 @@ impl Fine {
             if s == [0; 16] {
                 continue;
             }
-            let mut d = [0u32; 16];
-            d.iter_mut().zip(&*px).for_each(|(d, p)| *d = u32::from_le_bytes(*p));
+            let mut d = sixteen(px).map(u32::from_le_bytes);
             if let Some(u) = under {
                 let own = d;
-                let mut below = [0u32; 16];
-                below.iter_mut().zip(u[at * 4..].as_chunks::<4>().0).for_each(|(b, u)| *b = u32::from_le_bytes(*u));
+                let mut below = sixteen(&u.as_chunks::<4>().0[at..]).map(u32::from_le_bytes);
                 super::blends::blend(BlendMode::SourceOver, &own, &mut below, &[255; 16]);
                 d = below;
                 super::blends::blend(mode, &s, &mut d, &k);
@@ -697,7 +710,11 @@ impl Fine {
                 continue;
             }
             super::blends::blend(mode, &s, &mut d, &k);
-            px.iter_mut().zip(d).for_each(|(p, d)| *p = d.to_le_bytes());
+            let d = d.map(u32::to_le_bytes);
+            match <&mut [[u8; 4]; 16]>::try_from(&mut *px) {
+                Ok(px) => *px = d,
+                Err(_) => px.copy_from_slice(&d[..px.len()]),
+            }
         }
     }
 

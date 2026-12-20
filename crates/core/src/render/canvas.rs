@@ -11,6 +11,7 @@ use super::sample::{Coming, Image, Place, Texels};
 use super::surface::{Drawing, Paint as Ink, Picture, Surface, Through, Veil};
 use crate::geom::Matrix;
 use crate::hash::HashMap;
+use rayon::prelude::*;
 use std::sync::Arc;
 use tiny_skia::{BlendMode, FillRule, Mask, Pixmap, PixmapPaint, Transform};
 
@@ -445,63 +446,22 @@ impl Canvas {
         };
         let blends = blend != BlendMode::SourceOver && !self.top().isolated();
         let under = blends.then(|| self.make_backdrop(self.layers.len() - 1));
+        under.iter().for_each(|u| u.wait());
+        let under = under.as_ref().map(|u| u.get().unwrap().data());
         let l = self.layers.last_mut().unwrap();
-        let (n, lw) = (r.w as usize * 4, lr.w as usize * 4);
-        let at = |y: usize| (r.y - lr.y) as usize * lw + y * lw + (r.x - lr.x) as usize * 4;
-        let px = l.pix.px().data_mut();
-        // What it is drawn on: the group so far, or nothing in a knockout.
-        let mut own = Pixmap::new(r.w as u32, r.h as u32).unwrap();
-        if !l.knockout {
-            for (y, o) in own.data_mut().chunks_exact_mut(n).enumerate() {
-                o.copy_from_slice(&px[at(y)..at(y) + n]);
-            }
-        }
-        let paint = PixmapPaint { opacity: 1.0, blend_mode: blend, quality: tiny_skia::FilterQuality::Nearest };
-        let new = if blends {
-            let under = under.as_ref().unwrap();
-            under.wait();
-            let under = under.get().unwrap().data();
-            let mut t = Pixmap::new(r.w as u32, r.h as u32).unwrap();
-            for (y, (t, o)) in t.data_mut().chunks_exact_mut(n).zip(own.data().chunks_exact(n)).enumerate() {
-                t.copy_from_slice(&under[at(y)..at(y) + n]);
-                over(t, o);
-            }
-            t.draw_pixmap(0, 0, e.as_ref(), &paint, Transform::identity(), None);
-            // Take the backdrop out again.
-            for (y, row) in t.data_mut().chunks_exact_mut(n).enumerate() {
-                let i = y * n;
-                let rows = row.as_chunks_mut::<4>().0.iter_mut().zip(under[at(y)..at(y) + n].as_chunks::<4>().0);
-                for ((t, b), (o, e)) in rows.zip(own.data()[i..i + n].as_chunks::<4>().0.iter().zip(e.data()[i..i + n].as_chunks::<4>().0)) {
-                    let a = 255 - div255((255 - o[3] as u32) * (255 - e[3] as u32));
-                    for c in 0..3 {
-                        t[c] = (t[c] as i32 - div255(b[c] as u32 * (255 - a)) as i32).clamp(0, a as i32) as u8;
-                    }
-                    t[3] = a as u8;
-                }
-            }
-            t
-        } else {
-            own.draw_pixmap(0, 0, e.as_ref(), &paint, Transform::identity(), None);
-            own
-        };
-        for (y, row) in new.data().chunks_exact(n).enumerate() {
-            let d = &mut px[at(y)..at(y) + n];
-            if l.knockout {
-                // It replaces what was there as far as its shape goes.
-                let f = &shape[y * r.w as usize..];
-                for ((d, s), &f) in d.as_chunks_mut::<4>().0.iter_mut().zip(row.as_chunks::<4>().0).zip(f) {
-                    for c in 0..4 {
-                        d[c] = (div255(d[c] as u32 * (255 - f as u32)) + s[c] as u32).min(255) as u8;
-                    }
-                }
-            } else {
-                d.copy_from_slice(row);
-            }
-        }
+        let (w, lw) = (r.w as usize, lr.w as usize);
+        let (x, top) = ((r.x - lr.x) as usize, (r.y - lr.y) as usize);
+        let knockout = l.knockout;
+        let rows = l.pix.px().data_mut().par_chunks_exact_mut(lw * 4).enumerate().skip(top).take(r.h as usize);
+        rows.zip(shape.par_chunks_exact(w)).with_min_len((16384 / w).max(1)).for_each(|((y, px), shape)| {
+            let px = &mut px.as_chunks_mut::<4>().0[x..x + w];
+            let e = &e.data().as_chunks::<4>().0[(y - top) * w..][..w];
+            let under = under.map(|u| &u.as_chunks::<4>().0[y * lw + x..][..w]);
+            composite(px, e, under, knockout.then_some(shape), blend);
+        });
         if let Some(total) = &mut l.shape {
-            for (y, f) in shape.chunks_exact(r.w as usize).enumerate() {
-                let a = ((r.y - lr.y) as usize + y) * lr.w as usize + (r.x - lr.x) as usize;
-                for (t, &f) in total[a..].iter_mut().zip(f) {
+            for (total, f) in total.chunks_exact_mut(lw).skip(top).zip(shape.chunks_exact(w)) {
+                for (t, &f) in total[x..x + w].iter_mut().zip(f) {
                     *t = (255 - div255((255 - *t as u32) * (255 - f as u32))) as u8;
                 }
             }
@@ -756,6 +716,51 @@ impl Canvas {
     /// canvas of its own).
     pub fn set_knockout(&mut self, on: bool) {
         self.layers.last_mut().unwrap().knockout = on;
+    }
+}
+
+/// A row of an element `e` onto its group `px`. `under` is what is below the
+/// group, if it has to blend with that. In a knockout group it replaces what
+/// was there as far as its shape goes.
+fn composite(px: &mut [[u8; 4]], e: &[[u8; 4]], under: Option<&[[u8; 4]]>, shape: Option<&[u8]>, mode: BlendMode) {
+    const N: usize = 16;
+    let load = |from: &[[u8; 4]]| super::clip::sixteen(from).map(u32::from_le_bytes);
+    for (k, px) in px.chunks_mut(N).enumerate() {
+        let at = k * N;
+        let e = load(&e[at..]);
+        let shape = shape.map(|f| &f[at..at + px.len()]);
+        if e == [0; N] && shape.is_none_or(|f| f.iter().all(|&f| f == 0)) {
+            continue;
+        }
+        // What it is drawn on: the group so far, or nothing in a knockout.
+        let own = if shape.is_some() { [0; N] } else { load(px) };
+        let mut new = own;
+        match under {
+            None => super::blends::blend(mode, &e, &mut new, &[255; N]),
+            Some(u) => {
+                let u = load(&u[at..]);
+                new = u;
+                super::blends::blend(BlendMode::SourceOver, &own, &mut new, &[255; N]);
+                super::blends::blend(mode, &e, &mut new, &[255; N]);
+                // Take the backdrop out again.
+                for i in 0..N {
+                    let rest = div255((255 - (own[i] >> 24)) * (255 - (e[i] >> 24)));
+                    let a = 255 - rest;
+                    let part = |c: u32| ((new[i] >> c & 255) as i32 - div255((u[i] >> c & 255) * rest) as i32).clamp(0, a as i32) as u32;
+                    new[i] = part(0) | part(8) << 8 | part(16) << 16 | a << 24;
+                }
+            }
+        }
+        if let Some(f) = shape {
+            for ((d, n), &f) in px.iter_mut().zip(&new).zip(f) {
+                let n = n.to_le_bytes();
+                for c in 0..4 {
+                    d[c] = (div255(d[c] as u32 * (255 - f as u32)) + n[c] as u32).min(255) as u8;
+                }
+            }
+        } else {
+            px.iter_mut().zip(new).for_each(|(d, n)| *d = n.to_le_bytes());
+        }
     }
 }
 
