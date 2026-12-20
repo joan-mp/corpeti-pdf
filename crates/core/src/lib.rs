@@ -28,6 +28,8 @@ mod mesh;
 pub mod shading;
 mod simd;
 mod small;
+#[cfg(target_os = "linux")]
+mod big;
 pub mod text;
 pub mod xref;
 

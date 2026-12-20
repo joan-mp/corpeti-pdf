@@ -94,6 +94,7 @@ fn arena(args: &[String]) {
 static ALLOC: corpeti_core::alloc::Large = corpeti_core::alloc::Large;
 
 fn main() {
+    corpeti_core::alloc::start();
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
         Some("info") => {

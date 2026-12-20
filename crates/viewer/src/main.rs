@@ -278,6 +278,7 @@ impl ApplicationHandler<Event> for Shell {
 static ALLOC: corpeti_core::alloc::Large = corpeti_core::alloc::Large;
 
 fn main() {
+    corpeti_core::alloc::start();
     let start = Instant::now();
     let mut args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     match args.first().map(|s| s.as_str()) {

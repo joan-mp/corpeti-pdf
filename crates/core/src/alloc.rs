@@ -1,9 +1,10 @@
 //! The system's allocator, but small blocks are kept apart (see `small`), and
-//! large ones are asked for in pages of 2 MB.
-//! Each page is handed out on first touch, and all threads of a program
-//! queue for that: with twenty of them, a page of 4 KB takes longer to get
-//! than to fill.
+//! large ones come in pages of 2 MB (see `big`). Each page is handed out on
+//! first touch, and all threads of a program queue for that: with twenty of
+//! them, a page of 4 KB takes longer to get than to fill.
 
+#[cfg(target_os = "linux")]
+use crate::big;
 use crate::small;
 use std::alloc::{GlobalAlloc, Layout, System};
 
@@ -29,6 +30,18 @@ pub(crate) fn advise(p: *mut u8, len: usize) {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn advise(_: *mut u8, _: usize) {}
 
+/// To be called before anything else. glibc learns from the large blocks it
+/// sees freed which ones not to give back each time; it sees none here, and
+/// would get new pages for the middle ones over and over.
+pub fn start() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: it may be called at any time.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, big::FROM as i32);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 2 * big::FROM as i32);
+    }
+}
+
 /// Give back what is free, where there is a lot of it in one place. Takes a
 /// while after a lot was freed: for when there is nothing else to do.
 pub fn trim() {
@@ -41,13 +54,26 @@ pub fn trim() {
     }
 }
 
-// SAFETY: blocks are the system's or of `small`, and which they are can be told
-// from their layout.
+/// Whether `big` has it.
+#[inline(always)]
+fn large(l: &Layout) -> bool {
+    #[cfg(target_os = "linux")]
+    return l.size() >= big::FROM && l.align() <= 4096;
+    #[cfg(not(target_os = "linux"))]
+    return false;
+}
+
+// SAFETY: blocks are the system's, of `small` or of `big`, and which they are
+// can be told from their layout.
 unsafe impl GlobalAlloc for Large {
     #[inline]
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         if small::fits(&l) {
             return small::alloc(l.size());
+        }
+        #[cfg(target_os = "linux")]
+        if large(&l) {
+            return big::alloc(l.size());
         }
         let p = System.alloc(l);
         advise(p, l.size());
@@ -62,6 +88,10 @@ unsafe impl GlobalAlloc for Large {
             }
             return p;
         }
+        #[cfg(target_os = "linux")]
+        if large(&l) {
+            return big::alloc(l.size());
+        }
         let p = System.alloc_zeroed(l);
         advise(p, l.size());
         p
@@ -71,13 +101,19 @@ unsafe impl GlobalAlloc for Large {
         if small::fits(&l) {
             return small::dealloc(p, l.size());
         }
+        #[cfg(target_os = "linux")]
+        if large(&l) {
+            return big::dealloc(p, l.size());
+        }
         System.dealloc(p, l)
     }
     #[inline]
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
         let new = Layout::from_size_align_unchecked(n, l.align());
         match (small::fits(&l), small::fits(&new)) {
-            (false, false) => {
+            #[cfg(target_os = "linux")]
+            (false, false) if large(&l) && large(&new) => big::realloc(p, l.size(), n),
+            (false, false) if !large(&l) && !large(&new) => {
                 let p = System.realloc(p, l, n);
                 advise(p, n);
                 p
