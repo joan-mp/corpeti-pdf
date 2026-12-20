@@ -43,7 +43,7 @@ pub struct ResourceCache {
     /// Forms that are known to have no text, when drawn at this depth of
     /// nesting or deeper.
     pub(crate) wordless: Mutex<HashMap<ObjRef, u32>>,
-    pub(crate) glyphs: Mutex<GlyphCache>,
+    pub(crate) glyphs: Glyphs,
     pub(crate) shadings: Mutex<ShadingCache>,
     pub(crate) tiles: Mutex<TileCache>,
     /// Mean color of each colored tiling pattern.
@@ -143,24 +143,35 @@ pub(crate) struct GlyphMask {
 }
 
 #[derive(Default)]
-pub(crate) struct GlyphCache {
+struct GlyphCache {
     map: HashMap<GlyphKey, Arc<GlyphMask>>,
     bytes: usize,
 }
 
+/// In parts, each with its own lock: many cores draw text at once.
+#[derive(Default)]
+pub(crate) struct Glyphs([parking_lot::RwLock<GlyphCache>; 16]);
+
 const GLYPH_BUDGET: usize = 64 << 20;
 
-impl GlyphCache {
-    pub(crate) fn get(&self, k: &GlyphKey) -> Option<Arc<GlyphMask>> {
-        self.map.get(k).cloned()
+impl Glyphs {
+    fn part(&self, k: &GlyphKey) -> &parking_lot::RwLock<GlyphCache> {
+        use std::hash::BuildHasher;
+        // Bits that the tables have no use for.
+        let h = std::hash::BuildHasherDefault::<crate::hash::Quick>::default().hash_one(k);
+        &self.0[(h >> 40) as usize % self.0.len()]
     }
-    pub(crate) fn put(&mut self, k: GlyphKey, v: Arc<GlyphMask>) {
-        self.bytes += v.cov.len() + 64;
-        if self.bytes > GLYPH_BUDGET {
-            self.map.clear();
-            self.bytes = v.cov.len() + 64;
+    pub(crate) fn get(&self, k: &GlyphKey) -> Option<Arc<GlyphMask>> {
+        self.part(k).read().map.get(k).cloned()
+    }
+    pub(crate) fn put(&self, k: GlyphKey, v: Arc<GlyphMask>) {
+        let mut c = self.part(&k).write();
+        c.bytes += v.cov.len() + 64;
+        if c.bytes > GLYPH_BUDGET / self.0.len() {
+            c.map.clear();
+            c.bytes = v.cov.len() + 64;
         }
-        self.map.insert(k, v);
+        c.map.insert(k, v);
     }
 }
 

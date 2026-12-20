@@ -1539,7 +1539,7 @@ impl<'a> Interp<'a> {
         let slot = slot % GLYPHS;
         let near = self.glyphs[slot].as_ref().filter(|s| s.0 == key).map(|s| s.1.clone());
         let hit = near.or_else(|| {
-            let m = self.cache.glyphs.lock().get(&key)?;
+            let m = self.cache.glyphs.get(&key)?;
             self.glyphs[slot] = Some((key, m.clone()));
             Some(m)
         });
@@ -1563,7 +1563,8 @@ impl<'a> Interp<'a> {
                     super::GlyphMask { dx: r.x, dy: r.y, w: r.w, h: r.h, cov }
                 };
                 let m = Arc::new(m);
-                self.cache.glyphs.lock().put(key, m.clone());
+                self.cache.glyphs.put(key, m.clone());
+                self.glyphs[slot] = Some((key, m.clone()));
                 m
             }
         };
