@@ -2,10 +2,11 @@
 
 The claim to prove: speed is limited by the processor, not by our code. A
 case counts as proven when its time is within about 1.5x of a floor worked out
-from measured hardware speeds. **As of 2026-12-20 that is
-shown for no case.** Enigma was held to be one until its floor turned out to
-be that of a wasteful method. Eight cases keep all cores busy, the second
-question below, which says nothing about how much of that work is needed.
+from measured hardware speeds. **As of 2026-12-20 that is shown for one
+calculation, the loop of enigma, and for no whole page of another kind.** Even
+there it holds for the method, not for every method there could be. Eight cases
+keep all cores busy, the second question below, which says nothing about how
+much of that work is needed.
 
 ## Measured on this machine (Zen 5, 4 cores at 5.09 and 6 at 3.32 GHz)
 
@@ -15,6 +16,8 @@ question below, which says nothing about how much of that work is needed.
 | Write / copy / read, one core | 59 / 23.4 / 46.7 GB/s |
 | Write / copy / read, all cores | 75 / 34.4 / 75-77 GB/s |
 | AES-256 decryption, one core | 7.8 GB/s |
+| 512-bit multiplications (with or without an addition) | 1.00 a cycle, for both threads of a core together, on fast and slow cores |
+| 512-bit additions | 1.00 a cycle, besides |
 | 512-bit arithmetic, all cores | 6.8x one core at 10 threads, 8.5x at 20 |
 
 ## Cases
@@ -26,17 +29,27 @@ and is all of the processor doing it?
 
 | Case | Time | Floor | Ratio | State |
 |---|---|---|---|---|
-| enigma | 1.22 s | 0.47 s | 2.6 | not reached, see below |
+| enigma, its loop | 3.05 cycles a round | 3 | 1.02 | at the limit of its method, see below |
+| enigma, all | 0.69 s | 0.47 s | 1.5 | 0.08 s to compile it; clocks below their top |
 | all others | | not worked out | | open |
 
-**enigma**: 10^5 rounds for 10^6 pixels. A round is 5 operations, 3 of which
-need the multiplier, and a core does one such 512-bit operation per cycle. We
-calculate in 64 bits: 3 cycles for 8 pixels, 3.75 x 10^10 cycles, at 40.3 GHz
-over all cores 0.93 s. But all numbers in it are whole and below 2^24, so 32
-bits do, for 16 pixels at once: 0.47 s. Such a loop written by hand, with two
-corrections of the remainder that could be had for less, takes 0.98 s, and the
-GPU 0.59 s. `psc` knows the ranges of values, so it could choose 32 bits by
-itself.
+**enigma**: 10^5 rounds for 10^6 pixels, y' = (y * y + x + key) mod 4093. All
+numbers are whole and below 2^24, which `psc/narrow.rs` proves, so they are
+calculated in 32 bits, 16 pixels at once. A round is 5 operations: one
+multiplication for the square and two for the remainder, which a core can only
+do one at a time with 512 bits, and two additions beside them. That makes 3
+cycles for 16 pixels, 1.875 x 10^10 for the page. `perf stat` counts 3.81 x
+10^10 over the two threads of each core, 1.905 x 10^10 per core with reading
+and compiling the function: the multipliers do next to nothing but this.
+
+It takes 0.59 s and not 0.47 because the cores do not keep their top clocks when all of them
+are at it: 32 GHz together, not 40. Before that come 0.08 s of reading and
+compiling, most of it on one thread.
+
+This is the limit of the method, not of the problem. In 16 bits, with the high
+and the low half of each product calculated apart, it would be 4
+multiplications for 32 pixels, 2 cycles for 16. That only does for remainders
+of numbers below 2^16, and nothing but this page has them, so it is not done.
 
 No such floor holds for every possible method: somebody may find one that
 needs less work. A row can only say that a given method runs as fast as the
@@ -53,7 +66,7 @@ than a 7.9th, but for what the second thread of each core adds.
 | gigapixel | 13.75 | 1.523 | 1.741 | 0.9 |
 | park_north_manitou | 0.12 | 0.014 | 0.016 | 0.9 |
 | scan_ankara_1924 | 0.26 | 0.035 | 0.033 | 1.1 |
-| enigma | 8.05 | 1.221 | 1.019 | 1.2 |
+| enigma | 4.22 | 0.690 | 0.534 | 1.3 |
 | topo_scan_1984 | 0.23 | 0.035 | 0.029 | 1.2 |
 | ovillo | 0.90 | 0.146 | 0.114 | 1.3 |
 | geology_arkansas | 1.84 | 0.316 | 0.233 | 1.4 |
@@ -124,14 +137,13 @@ A trial of 2026-12-20, with the same results bit for bit on both:
 | Job | GPU | All cores |
 |---|---|---|
 | Starting it, before anything else | 37-49 ms | 0 |
-| 10^5 rounds of whole numbers below 2^24 for 10^6 pixels (as enigma) | 590 ms | 980 ms, 1220 as we do it |
+| 10^5 rounds of whole numbers below 2^24 for 10^6 pixels (as enigma) | 590 ms | 590 ms since `psc/narrow.rs` (1140 before) |
 | Shrinking 64 million pixels to 1 million | 5 ms, and 41 to copy them | 4 ms |
 | 48 transparent layers of 2560 x 1600 | 37 ms, and 2-3 to copy each | 10 ms |
 
-It has 1.7 times the arithmetic, but the same memory as the processor, and
-pixels are mostly memory. Most pages are done before it would have started. It
-pays for long calculations per pixel, half a second and up, which no real
-document here has. Phones and separate graphics cards may tell otherwise, as
+Even at long calculations it only draws level with the cores now, and
+pixels are mostly memory. Most pages are done before it would
+have started. Phones and separate graphics cards may tell otherwise, as
 may the energy it takes: not measured.
 
 ## Real maps, 2000 pixels, against Poppler

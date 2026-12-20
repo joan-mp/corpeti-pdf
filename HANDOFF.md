@@ -78,7 +78,7 @@ The workspace `Cargo.toml` has three crates. `.cargo/config.toml` sets
 | `content.rs` | content-stream lexer; `OpStream` trait; `produce` / `PipedOps` lex on a producer thread for contents ≥ 256 KB |
 | `image.rs` | `decode_image` and `decode_image_cancellable`; `RowConv`; box-filter downsampling while decoding; `convert_parallel` (sink-mode parallel inflate plus parallel downsample for big Flate images); JPEG, JPX and JBIG2 |
 | `color.rs`, `function.rs` | colour spaces, PDF functions (types 0, 2, 3, 4) |
-| `ps.rs`, `psc.rs` | PostScript calculator: interpreter, and `psc`, which compiles to SSA with loop rerolling and Brent cycle detection |
+| `ps.rs`, `psc.rs` | PostScript calculator: interpreter, and `psc`, which compiles to SSA with loop rerolling and Brent cycle detection; `psc/narrow.rs` proves when a loop can run in 32 bits |
 | `shading.rs`, `mesh.rs` | shading types 1–3; types 4–7 with 16 samples per pixel, front to back, in parallel tiles |
 | `font/` | own CFF engine (`cff.rs`), Type 1, TrueType, Type 3, CMaps, encodings, std14 substitutes; `fallback.rs` takes codes of composite fonts that are not embedded to Unicode and finds a system font; `Font.uid` for glyph caching |
 | `render/mod.rs` | `Renderer`; `Cancel`; `ResourceCache` (image LRU, `ImpostorCache` 256 MB, `GlyphCache` 64 MB) |

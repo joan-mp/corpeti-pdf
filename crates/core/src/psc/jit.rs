@@ -1,16 +1,19 @@
 //! Machine code for x86-64 with AVX-512: values stay in registers, and
 //! several groups of eight points advance together, so that the units have
-//! work while a group waits for its last result.
+//! work while a group waits for its last result. Code for 32 bits has groups
+//! of sixteen, and rounds towards zero.
 
 use super::code::{allocate, order, Lin, A, P};
 
 /// f(state, rounds, table, constants, room for what finds no register)
-type Run = unsafe extern "sysv64" fn(*mut f64, u64, *const f64, *const f64, *mut f64);
+type Run = unsafe extern "sysv64" fn(*mut u8, u64, *const u8, *const u8, *mut f64);
 
 pub struct Jit {
     map: memmap2::Mmap,
-    consts: Vec<f64>,
-    /// Groups of eight points.
+    /// The bits of numbers of the size the code is for.
+    consts: Vec<u8>,
+    half: bool,
+    /// Groups of as many points as a register has.
     groups: usize,
     n_in: usize,
     n_out: usize,
@@ -51,11 +54,25 @@ const SPREAD: Opc = (0x19, 2, 1);
 const BLEND: Opc = (0x65, 2, 1);
 const ROUND: Opc = (0x09, 3, 1);
 
-struct Asm(Vec<u8>);
+/// What an instruction for 64-bit numbers is for those of 32 bits.
+fn halved((code, map, pp): Opc) -> Opc {
+    match (code, map) {
+        (0xDB | 0xEF, 1) => (code, map, pp),
+        (_, 1) => (code, map, 0),
+        (0x19, 2) => (0x18, map, pp),
+        (0x09, 3) => (0x08, map, pp),
+        _ => (code, map, pp),
+    }
+}
+
+/// The code, and whether it is for numbers of 32 bits.
+struct Asm(Vec<u8>, bool);
 
 impl Asm {
     /// op dst, src, rm, with mask `k` (and zeros where it is off).
-    fn evex(&mut self, (code, map, pp): Opc, dst: u8, src: u8, rm: Loc, k: u8, zero: bool) {
+    fn evex(&mut self, o: Opc, dst: u8, src: u8, rm: Loc, k: u8, zero: bool) {
+        let one = o == SPREAD;
+        let (code, map, pp) = if self.1 { halved(o) } else { o };
         let (x, b, bcst) = match rm {
             Loc::Reg(r) => (r >> 4 & 1, r >> 3 & 1, false),
             Loc::Mem(base, _, s) => (0, base >> 3 & 1, s),
@@ -63,14 +80,15 @@ impl Asm {
         let not = |bit: u8| (bit & 1) ^ 1;
         self.0.push(0x62);
         self.0.push(not(dst >> 3) << 7 | not(x) << 6 | not(b) << 5 | not(dst >> 4) << 4 | map);
-        self.0.push(1 << 7 | (!src & 15) << 3 | 1 << 2 | pp);
+        self.0.push((!self.1 as u8) << 7 | (!src & 15) << 3 | 1 << 2 | pp);
         self.0.push((zero as u8) << 7 | 2 << 5 | (bcst as u8) << 4 | not(src >> 4) << 3 | k);
         self.0.push(code);
         match rm {
             Loc::Reg(r) => self.0.push(0xC0 | (dst & 7) << 3 | r & 7),
             Loc::Mem(base, at, s) => {
-                // One number is addressed in units of 8, all in units of 64.
-                let unit = if s || (code, map) == (SPREAD.0, SPREAD.1) { 8 } else { 64 };
+                // One number is addressed in units of its size, all in
+                // units of 64.
+                let unit = if s || one { self.size() } else { 64 };
                 let m = (dst & 7) << 3 | base & 7;
                 if at % unit == 0 && (-128..128).contains(&(at / unit)) {
                     self.0.extend([0x40 | m, (at / unit) as i8 as u8]);
@@ -80,6 +98,10 @@ impl Asm {
                 }
             }
         }
+    }
+    /// Bytes of a number.
+    fn size(&self) -> i32 {
+        if self.1 { 4 } else { 8 }
     }
     fn op(&mut self, o: Opc, dst: u8, src: u8, rm: Loc) {
         self.evex(o, dst, src, rm, 0, false)
@@ -109,7 +131,8 @@ impl Asm {
 }
 
 impl Jit {
-    pub fn new(l: &Lin, row: usize) -> Option<Jit> {
+    /// `half`: for numbers of 32 bits.
+    pub fn new(l: &Lin, row: usize, half: bool) -> Option<Jit> {
         if !std::arch::is_x86_feature_detected!("avx512f") || l.ins.len() > 1 << 20 || l.ins.iter().any(|i| matches!(i.p, P::Call(_))) {
             return None;
         }
@@ -123,9 +146,17 @@ impl Jit {
         let held = if masks.count * groups <= 7 { 7 } else { 5 };
         let spill = (need * groups).saturating_sub(VALUES) * 64;
 
-        let mut consts = l.consts.clone();
-        let sign = consts.len() as i32 * 8;
-        consts.extend([-0.0, f64::from_bits(!0 >> 1)]);
+        let mut c = Asm(Vec::with_capacity(l.ins.len() * groups * 10 + 1024), half);
+        let size = c.size();
+        let mut consts = Vec::with_capacity((l.consts.len() + 2) * size as usize);
+        let sign = l.consts.len() as i32 * size;
+        if half {
+            l.consts.iter().for_each(|&v| consts.extend((v as f32).to_le_bytes()));
+            [1u32 << 31, !0 >> 1].iter().for_each(|v| consts.extend(v.to_le_bytes()));
+        } else {
+            l.consts.iter().for_each(|&v| consts.extend(v.to_le_bytes()));
+            [1u64 << 63, !0 >> 1].iter().for_each(|v| consts.extend(v.to_le_bytes()));
+        }
         let place = |p: u32, g: usize| {
             let r = p as usize * groups + g;
             if r < VALUES {
@@ -136,8 +167,8 @@ impl Jit {
         };
         let loc = |a: A, g: usize| match a {
             A::V(v) => place(nums.of[v as usize], g),
-            A::C(c) => Loc::Mem(RCX, c as i32 * 8, true),
-            A::T(t) => Loc::Mem(RDX, t as i32 * 8, true),
+            A::C(c) => Loc::Mem(RCX, c as i32 * size, true),
+            A::T(t) => Loc::Mem(RDX, t as i32 * size, true),
         };
         let kreg = |a: A, g: usize| match a {
             A::V(v) => Some(masks.of[v as usize] as usize * groups + g + 1),
@@ -157,7 +188,6 @@ impl Jit {
         };
         let slot = |s: usize, g: usize| Loc::Mem(RDI, ((s * groups + g) * 64) as i32, false);
 
-        let mut c = Asm(Vec::with_capacity(l.ins.len() * groups * 10 + 1024));
         let put = |c: &mut Asm, to: Loc, from: Loc| match to {
             Loc::Reg(r) => c.mov(r, from),
             Loc::Mem(..) => {
@@ -167,6 +197,19 @@ impl Jit {
         };
         for s in 0..l.n_in {
             (0..groups).for_each(|g| put(&mut c, place(s as u32, g), slot(s, g)));
+        }
+        // What rounding is set to goes behind all else in the room, and then
+        // comes the one that goes towards zero.
+        let control = spill + (masks.count * groups + 1) * 8;
+        let set = |c: &mut Asm, op: &[u8], at: usize| {
+            c.0.extend(op);
+            c.0.extend((at as i32).to_le_bytes());
+        };
+        if half {
+            set(&mut c, &[0x41, 0x0F, 0xAE, 0x98], control); // stmxcsr [r8 + control]
+            set(&mut c, &[0x41, 0xC7, 0x80], control + 4); // mov dword [r8 + control + 4], ...
+            c.0.extend(0x7F80u32.to_le_bytes());
+            set(&mut c, &[0x41, 0x0F, 0xAE, 0x90], control + 4); // ldmxcsr
         }
         let head = c.0.len();
         for (i, ins) in l.ins.iter().enumerate() {
@@ -222,7 +265,7 @@ impl Jit {
                     }
                     P::Neg | P::Abs => {
                         let a = c.reg(x(0), TMP[1]);
-                        let (o, at) = if ins.p == P::Neg { (XOR, sign) } else { (AND, sign + 8) };
+                        let (o, at) = if ins.p == P::Neg { (XOR, sign) } else { (AND, sign + size) };
                         c.op(o, d, a, Loc::Mem(RCX, at, true));
                     }
                     P::Sqrt => c.op(SQRT, d, 0, x(0)),
@@ -284,7 +327,7 @@ impl Jit {
         }
         if row > 0 {
             c.0.extend([0x48, 0x81, 0xC2]); // add rdx, row
-            c.0.extend((row as i32 * 8).to_le_bytes());
+            c.0.extend((row as i32 * size).to_le_bytes());
         }
         c.0.extend([0x48, 0xFF, 0xCE, 0x0F, 0x85]); // dec rsi; jnz head
         let back = head as i64 - (c.0.len() as i64 + 4);
@@ -295,20 +338,25 @@ impl Jit {
                 c.op(STORE, r, 0, slot(s, g));
             });
         }
+        if half {
+            set(&mut c, &[0x41, 0x0F, 0xAE, 0x90], control);
+        }
         c.0.extend([0xC5, 0xF8, 0x77, 0xC3]); // vzeroupper; ret
 
         // Written first, then made to run: never both at once.
         let mut map = memmap2::MmapMut::map_anon(c.0.len()).ok()?;
         map.copy_from_slice(&c.0);
         let spill = spill / 8 + masks.count * groups + 2;
-        Some(Jit { map: map.make_exec().ok()?, consts, groups, n_in: l.n_in, n_out: l.outs.len(), row, spill })
+        Some(Jit { map: map.make_exec().ok()?, consts, half, groups, n_in: l.n_in, n_out: l.outs.len(), row, spill })
     }
 
     pub fn lanes(&self) -> usize {
-        self.groups * 8
+        self.groups * if self.half { 16 } else { 8 }
     }
 
-    pub fn run(&self, st: &mut [f64], rounds: usize, table: &[f64], spill: &mut Vec<f64>) {
+    /// `T` is the kind of number the code is for.
+    pub fn run<T: Copy>(&self, st: &mut [T], rounds: usize, table: &[T], spill: &mut Vec<f64>) {
+        assert!(size_of::<T>() == if self.half { 4 } else { 8 });
         assert!(st.len() >= self.n_in.max(self.n_out) * self.lanes() && table.len() >= self.row * rounds);
         if rounds == 0 {
             return;
@@ -321,7 +369,7 @@ impl Jit {
         // it was made with, and `spill`.
         unsafe {
             let f: Run = std::mem::transmute(self.map.as_ptr());
-            f(st.as_mut_ptr(), rounds as u64, table.as_ptr(), self.consts.as_ptr(), spill.as_mut_ptr())
+            f(st.as_mut_ptr().cast(), rounds as u64, table.as_ptr().cast(), self.consts.as_ptr(), spill.as_mut_ptr())
         }
     }
 }

@@ -19,6 +19,8 @@
 use crate::ps::{Node, OpCode, V};
 mod code;
 #[cfg(target_arch = "x86_64")]
+mod narrow;
+#[cfg(target_arch = "x86_64")]
 mod jit;
 
 pub use code::sin_deg;
@@ -573,6 +575,8 @@ struct Room {
     regs: Vec<[f64; code::LANES]>,
     #[cfg(target_arch = "x86_64")]
     spill: Vec<f64>,
+    #[cfg(target_arch = "x86_64")]
+    half: Vec<f32>,
 }
 
 thread_local! {
@@ -584,7 +588,7 @@ impl Kernel {
     fn new(l: &Lin, row: usize, native: bool) -> Kernel {
         let (n_out, width) = (l.outs.len(), l.n_in.max(l.outs.len()).max(1));
         #[cfg(target_arch = "x86_64")]
-        if let Some(j) = native.then(|| jit::Jit::new(l, row)).flatten() {
+        if let Some(j) = native.then(|| jit::Jit::new(l, row, false)).flatten() {
             return Kernel { n_out, width, lanes: j.lanes(), code: Code::Native(j) };
         }
         let _ = (row, native);
@@ -607,9 +611,128 @@ struct Columns {
 }
 
 enum Seg {
-    /// Kernels with how often each runs on its own results, and its table.
-    Straight(Vec<(Kernel, usize, Vec<f64>)>),
+    Straight(Vec<Stage>),
     Loop { body: Kernel, count: u64, core: Vec<usize>, acc: Vec<usize> },
+}
+
+/// A kernel with how often it runs on its own results, and its table.
+struct Stage {
+    kernel: Kernel,
+    rounds: usize,
+    table: Vec<f64>,
+    #[cfg(target_arch = "x86_64")]
+    half: Option<Half>,
+}
+
+/// The same in 32 bits, for points whose values are in `state`.
+#[cfg(target_arch = "x86_64")]
+struct Half {
+    jit: jit::Jit,
+    table: Vec<f32>,
+    state: Vec<narrow::Whole>,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Half {
+    /// Rounds that make up for going to 32 bits and back.
+    const ROUNDS: usize = 64;
+    /// Rounds in 64 bits after which the values may be in `state`.
+    const TRIES: usize = 8;
+
+    fn new(body: &Lin, rounds: usize, table: &[f64]) -> Option<Half> {
+        if rounds < Self::ROUNDS + Self::TRIES {
+            return None;
+        }
+        let row = table.len() / rounds;
+        let n = narrow::narrow(body, table, row)?;
+        let jit = jit::Jit::new(&n.lin, row, true)?;
+        Some(Half { jit, table: table.iter().map(|&v| v as f32).collect(), state: n.state })
+    }
+
+    /// Run on points `at` of the columns `v`, from round `from` on. Not if
+    /// they have other values than this is for.
+    fn run(&self, v: &mut [f64], pts: usize, at: std::ops::Range<usize>, from: usize, rounds: usize, room: &mut Room) -> bool {
+        let w = self.jit.lanes();
+        room.half.clear();
+        for (c, is) in v.chunks_exact(pts).zip(&self.state) {
+            let c = &c[at.clone()];
+            if !c.iter().all(|&v| is.has(v)) {
+                return false;
+            }
+            room.half.extend((0..w).map(|l| c[if l < c.len() { l } else { 0 }] as f32));
+        }
+        let row = self.table.len() / rounds;
+        self.jit.run(&mut room.half, rounds - from, &self.table[from * row..], &mut room.spill);
+        for (c, h) in v.chunks_exact_mut(pts).zip(room.half.chunks_exact(w)) {
+            c[at.clone()].iter_mut().zip(h).for_each(|(c, &h)| *c = h as f64);
+        }
+        true
+    }
+}
+
+impl Stage {
+    fn new(p: &Part, native: bool) -> Stage {
+        let (body, table, rounds) = match p {
+            Part::Once(l) => (l, &[][..], 1),
+            Part::Table { body, table, count } => (body, &table[..], *count),
+        };
+        Stage {
+            kernel: Kernel::new(body, table.len() / rounds, native),
+            rounds,
+            table: table.to_vec(),
+            #[cfg(target_arch = "x86_64")]
+            half: native.then(|| Half::new(body, rounds, table)).flatten(),
+        }
+    }
+
+    /// Rounds `rounds` for points `at` of the columns `from`, into `to`.
+    fn run(&self, from: &[f64], to: &mut [f64], pts: usize, at: std::ops::Range<usize>, rounds: std::ops::Range<usize>, s: &mut Scratch) {
+        let (k, lanes) = (&self.kernel, self.kernel.lanes);
+        let row = self.table.len() / self.rounds;
+        s.st.resize((k.width * lanes).max(s.st.len()), 0.0);
+        let st = &mut s.st[..k.width * lanes];
+        for first in at.clone().step_by(lanes) {
+            let n = lanes.min(at.end - first);
+            for (st, c) in st.chunks_exact_mut(lanes).zip(from.chunks_exact(pts)) {
+                st[..n].copy_from_slice(&c[first..first + n]);
+                // The rest of the block repeats a point: whatever there was
+                // before could be slow to calculate with.
+                let x = st[0];
+                st[n..].fill(x);
+            }
+            k.run(st, rounds.len(), &self.table[rounds.start * row..], &mut s.room);
+            for (st, c) in st.chunks_exact(lanes).zip(to.chunks_exact_mut(pts)) {
+                c[first..first + n].copy_from_slice(&st[..n]);
+            }
+        }
+    }
+
+    /// All rounds for all points.
+    fn run_all(&self, from: Vec<f64>, pts: usize, s: &mut Scratch) -> Vec<f64> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(h) = &self.half {
+            let (mut v, w) = (from, h.jit.lanes());
+            let mut next = vec![0.0; v.len()];
+            for first in (0..pts).step_by(w) {
+                let at = first..(first + w).min(pts);
+                let fits = (0..Half::TRIES).any(|done| {
+                    h.run(&mut v, pts, at.clone(), done, self.rounds, &mut s.room) || {
+                        self.run(&v, &mut next, pts, at.clone(), done..done + 1, s);
+                        v.chunks_exact_mut(pts).zip(next.chunks_exact(pts)).for_each(|(v, n)| v[at.clone()].copy_from_slice(&n[at.clone()]));
+                        false
+                    }
+                });
+                if !fits {
+                    self.run(&v, &mut next, pts, at.clone(), Half::TRIES..self.rounds, s);
+                    v.chunks_exact_mut(pts).zip(next.chunks_exact(pts)).for_each(|(v, n)| v[at.clone()].copy_from_slice(&n[at.clone()]));
+                }
+            }
+            return v;
+        }
+        let mut to = vec![0.0; self.kernel.n_out * pts];
+        self.run(&from, &mut to, pts, 0..pts, 0..self.rounds, s);
+        to
+    }
 }
 
 impl std::fmt::Debug for Compiled {
@@ -684,11 +807,7 @@ impl Compiled {
         let straight = |from: &[u32], known: &[Range], to: &[u32]| -> Option<Seg> {
             let mut parts = Vec::new();
             code::split(Lin::build(&g, from, known, to)?, &mut parts);
-            let kernel = |p: &Part| match p {
-                Part::Once(l) => (Kernel::new(l, 0, native), 1, Vec::new()),
-                Part::Table { body, table, count } => (Kernel::new(body, table.len() / count, native), *count, table.clone()),
-            };
-            Some(Seg::Straight(parts.iter().map(kernel).collect()))
+            Some(Seg::Straight(parts.iter().map(|p| Stage::new(p, native)).collect()))
         };
         let known: Vec<Range> = domain.iter().map(|d| if d.0 <= d.1 { Range { lo: d.0, hi: d.1, int: false } } else { Range::ANY }).collect();
         let build = || -> Option<Vec<Seg>> {
@@ -716,7 +835,7 @@ impl Compiled {
     /// Number of loops found (diagnostics).
     pub fn loops(&self) -> usize {
         let tables = |s: &Seg| match s {
-            Seg::Straight(k) => k.iter().filter(|k| k.1 > 1).count(),
+            Seg::Straight(k) => k.iter().filter(|k| k.rounds > 1).count(),
             Seg::Loop { .. } => 1,
         };
         self.segs.iter().map(tables).sum()
@@ -733,7 +852,7 @@ impl Compiled {
         SCRATCH.with_borrow_mut(|s| {
             for seg in &self.segs {
                 match seg {
-                    Seg::Straight(k) => run_straight(k, &mut cur, s),
+                    Seg::Straight(k) => k.iter().for_each(|k| cur.v = k.run_all(std::mem::take(&mut cur.v), pts, s)),
                     Seg::Loop { body, count, core, acc } => run_loop(body, *count, core, acc, &mut cur, s),
                 }
             }
@@ -744,31 +863,6 @@ impl Compiled {
                 *o = cur.v[j * pts + p];
             }
         }
-    }
-}
-
-fn run_straight(kernels: &[(Kernel, usize, Vec<f64>)], cur: &mut Columns, s: &mut Scratch) {
-    let pts = cur.pts;
-    for (k, rounds, table) in kernels {
-        let lanes = k.lanes;
-        let mut next = vec![0.0; k.n_out * pts];
-        s.st.resize((k.width * lanes).max(s.st.len()), 0.0);
-        let st = &mut s.st[..k.width * lanes];
-        for from in (0..pts).step_by(lanes) {
-            let n = lanes.min(pts - from);
-            for (st, c) in st.chunks_exact_mut(lanes).zip(cur.v.chunks_exact(pts)) {
-                st[..n].copy_from_slice(&c[from..from + n]);
-                // The rest of the block repeats a point: whatever there was
-                // before could be slow to calculate with.
-                let x = st[0];
-                st[n..].fill(x);
-            }
-            k.run(st, *rounds, table, &mut s.room);
-            for (st, c) in st.chunks_exact(lanes).zip(next.chunks_exact_mut(pts)) {
-                c[from..from + n].copy_from_slice(&st[..n]);
-            }
-        }
-        cur.v = next;
     }
 }
 
@@ -1130,6 +1224,42 @@ mod tests {
         }
     }
 
+    /// Small whole numbers are calculated in 32 bits; what does not fit
+    /// there is not, be it from the start or only at first.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn rounds_of_small_whole_numbers() {
+        if !std::arch::is_x86_feature_detected!("avx512f") {
+            return;
+        }
+        let rounds = [
+            ("dup dup mul KEY add 3 -1 roll add 4093 mod", true),
+            ("dup dup mul KEY add 3 -1 roll add 4095 mod", true),
+            ("dup dup mul KEY add 3 -1 roll add 5000 mod", false),
+            ("exch KEY mul 1 index add 911 mod exch dup 300 gt { 300 sub } { 5 add } ifelse", false),
+            ("KEY 2 index sub abs 3 1 roll 2 copy lt { exch } if 3 -1 roll mul 1021 mod", true),
+            ("KEY sub 61 mul neg abs 777 mod exch 2 index add 99 idiv exch", true),
+            ("KEY 2 index sub 777 mod 3 1 roll add -7 mod", false),
+            ("KEY 0.5 add add 777 cvi exch cvi exch mod", false),
+        ];
+        let mut wrong = Vec::new();
+        for (round, half) in rounds {
+            let mut s = String::from("{ cvi exch cvi exch ");
+            (0..300u64).for_each(|i| s += &format!("{round}\n").replace("KEY", &(i * 7919 % 4093).to_string()));
+            s += "}";
+            for (lo, hi) in [(0.0, 900.0), (-3.0, 40000.0)] {
+                let c = Compiled::compile_for(&parse(s.as_bytes()).unwrap(), &[(lo, hi); 3], 2, true).unwrap();
+                let is = c.segs.iter().any(|s| matches!(s, Seg::Straight(k) if k.iter().any(|k| k.half.is_some())));
+                wrong.extend((is != half).then_some(round));
+                let mut inputs = spread(500, 3, lo, hi);
+                check(&s, 3, 3, &inputs);
+                inputs[0] = vec![-0.0, -0.4, 0.0];
+                check(&s, 3, 3, &inputs[..1]);
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
     #[test]
     fn divisions_of_any_sign() {
         let mut pts = spread(300, 2, -40.0, 40.0);
@@ -1199,7 +1329,7 @@ mod tests {
             #[cfg(target_arch = "x86_64")]
             if std::arch::is_x86_feature_detected!("avx512f") {
                 let c = Compiled::compile_for(&parse(s.as_bytes()).unwrap(), &[(-5.0, 5.0); 3], 3, true).unwrap();
-                assert!(c.segs.iter().all(|s| matches!(s, Seg::Straight(k) if k.iter().all(|k| matches!(k.0.code, Code::Native(_))))));
+                assert!(c.segs.iter().all(|s| matches!(s, Seg::Straight(k) if k.iter().all(|k| matches!(k.kernel.code, Code::Native(_))))));
             }
         }
     }
