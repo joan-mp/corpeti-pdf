@@ -9,6 +9,7 @@
 use super::canvas::IRect;
 use super::path::Seg;
 use crate::geom::{Matrix, Rect};
+use crate::simd::{bits16, F16};
 
 #[derive(Clone, Copy)]
 pub struct Line {
@@ -36,8 +37,7 @@ const BAND16: usize = 16;
 
 /// Sample positions (1/16 pixel, plus a half step): every row and column once.
 /// How far into its pixel each sample is.
-#[allow(dead_code)]
-const SX: [f32; 16] = {
+pub const SX: [f32; 16] = {
     let mut t = [0.0; 16];
     let mut k = 0;
     while k < 16 {
@@ -46,7 +46,7 @@ const SX: [f32; 16] = {
     }
     t
 };
-const SY: [f32; 16] = {
+pub const SY: [f32; 16] = {
     let rev = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
     let mut s = [0.0; 16];
     let mut i = 0;
@@ -214,6 +214,65 @@ impl Shape {
             }
             top += n;
         }
+    }
+}
+
+/// Where the outline of a shape crosses the 16 sample lines of each row of a
+/// band, going down and going up.
+#[derive(Default)]
+pub struct Crossings {
+    pub x: [Vec<Wide>; 2],
+    /// Which there are.
+    pub seen: [Vec<u16>; 2],
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(align(64))]
+pub struct Wide(pub [f32; 16]);
+
+impl Shape {
+    /// Work out the crossings of `rows`. False if a sample line is crossed
+    /// twice in the same direction: then it takes more to tell the inside.
+    pub fn cross(&self, lines: &[Line], rows: std::ops::Range<usize>, out: &mut Crossings) -> bool {
+        let v = F16::splat;
+        let n = rows.len();
+        for (x, seen) in out.x.iter_mut().zip(&mut out.seen) {
+            if x.len() < n {
+                x.resize(n, Wide::default());
+            }
+            seen.clear();
+            seen.resize(n, 0);
+        }
+        let (top, end) = (rows.start as f32, rows.end as f32);
+        for l in &lines[self.lines.clone()] {
+            let up = l.y0 > l.y1;
+            let (lo, hi) = if up { (l.y1, l.y0) } else { (l.y0, l.y1) };
+            if lo >= end {
+                if self.sorted {
+                    break;
+                }
+                continue;
+            }
+            if hi <= top {
+                continue;
+            }
+            let slope = (l.x1 - l.x0) / (l.y1 - l.y0);
+            let (left, right) = (l.x0.min(l.x1), l.x0.max(l.x1));
+            let (x, seen) = (&mut out.x[up as usize], &mut out.seen[up as usize]);
+            for r in (lo.max(top) as usize)..(hi.min(end).ceil() as usize) {
+                let y = v(r as f32) + F16::load(&SY);
+                let here = v(lo).le(y) & y.lt(v(hi));
+                let m = bits16(here);
+                let r = r - rows.start;
+                if seen[r] & m != 0 {
+                    return false;
+                }
+                seen[r] |= m;
+                let at = (y - v(l.y0)).mul_add(v(slope), v(l.x0)).max(v(left)).min(v(right));
+                F16::pick(here, at, F16::load(&x[r].0)).store(&mut x[r].0);
+            }
+        }
+        true
     }
 }
 

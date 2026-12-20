@@ -7,9 +7,10 @@
 //! leave nothing between them; samples can.
 
 use super::canvas::IRect;
-use super::fill::{scale, Cov, Line, Scratch, Shape, Ink};
+use super::fill::{scale, Cov, Crossings, Ink, Line, Scratch, Shape, Wide, SX};
 use super::path::UPath;
 use crate::geom::Matrix;
+use crate::simd::{bits16, mask16, F16};
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,6 +44,9 @@ pub struct Clip {
 struct Whole {
     mask: Arc<Mask>,
     samples: Vec<u16>,
+    /// Where each row begins and ends, for bands that have that.
+    ends: Vec<[Wide; 2]>,
+    spans: Vec<bool>,
 }
 
 impl Drop for Clip {
@@ -123,9 +127,9 @@ impl Clip {
             return w;
         }
         let mut out = Sheet::new(self.size);
-        out.bands(BAND).for_each(|(b, part)| {
+        out.bands().for_each(|(b, part)| {
             WALK.with_borrow_mut(|w| {
-                w.begin(b * BAND, self.size.0 as usize, part.1.len() / self.size.0 as usize);
+                w.begin(b * BAND, self.size.0 as usize, part.ends.len());
                 w.go(self);
                 w.write(part);
             })
@@ -136,7 +140,7 @@ impl Clip {
 
     /// Keep the whole, and let go of how it came to be.
     pub fn finish(&self, s: Sheet) {
-        let _ = self.whole.set(Whole { mask: mask(s.cov, self.size), samples: s.samples });
+        let _ = self.whole.set(Whole { mask: mask(s.cov, self.size), samples: s.samples, ends: s.ends, spans: s.spans });
         let before = self.parent.lock().unwrap().take();
         drop(before);
     }
@@ -160,18 +164,28 @@ pub struct Sheet {
     w: usize,
     cov: Vec<u8>,
     samples: Vec<u16>,
+    ends: Vec<[Wide; 2]>,
+    spans: Vec<bool>,
 }
 
-type Part<'a> = (&'a mut [u8], &'a mut [u16]);
+pub struct Part<'a> {
+    cov: &'a mut [u8],
+    samples: &'a mut [u16],
+    ends: &'a mut [[Wide; 2]],
+    spans: &'a mut bool,
+}
 
 impl Sheet {
     pub fn new(size: (u32, u32)) -> Sheet {
         let n = size.0 as usize * size.1 as usize;
-        Sheet { w: size.0 as usize, cov: vec![0; n], samples: vec![0; n] }
+        let h = size.1 as usize;
+        Sheet { w: size.0 as usize, cov: vec![0; n], samples: vec![0; n], ends: vec![NOWHERE; h], spans: vec![false; h.div_ceil(BAND)] }
     }
-    pub fn bands(&mut self, rows: usize) -> impl IndexedParallelIterator<Item = (usize, Part<'_>)> {
-        let n = self.w * rows;
-        self.cov.par_chunks_mut(n).zip(self.samples.par_chunks_mut(n)).enumerate()
+    /// For each `BAND` of rows.
+    pub fn bands(&mut self) -> impl IndexedParallelIterator<Item = (usize, Part<'_>)> {
+        let n = self.w * BAND;
+        let parts = self.cov.par_chunks_mut(n).zip(self.samples.par_chunks_mut(n)).zip(self.ends.par_chunks_mut(BAND)).zip(&mut self.spans);
+        parts.map(|(((cov, samples), ends), spans)| Part { cov, samples, ends, spans }).enumerate()
     }
 }
 
@@ -184,6 +198,82 @@ struct State {
     reach: Vec<(u32, u32)>,
     /// And some that are, completely.
     core: Vec<(u32, u32)>,
+    /// Most shapes are entered and left once along any line. As long as all
+    /// are, this is where each of the 16 sample lines of a row begins and
+    /// ends, and coverage is only made of it at the edges of rows that
+    /// something is drawn in, once.
+    spans: bool,
+    ends: Vec<[Wide; 2]>,
+    made: Vec<bool>,
+}
+
+const NOWHERE: [Wide; 2] = [Wide([f32::INFINITY; 16]), Wide([f32::NEG_INFINITY; 16])];
+
+impl State {
+    /// Cut row `y` down to what lies between `a` and `b`.
+    #[inline(always)]
+    fn limit(&mut self, y: usize, a: F16, b: F16) {
+        let v = F16::splat;
+        let [l, r] = &mut self.ends[y];
+        let (a, b) = (F16::load(&l.0).max(a), F16::load(&r.0).min(b));
+        let some = a.lt(b);
+        let (a, b) = (F16::pick(some, a, v(f32::INFINITY)), F16::pick(some, b, v(f32::NEG_INFINITY)));
+        a.store(&mut l.0);
+        b.store(&mut r.0);
+        self.made[y] = false;
+        let (from, to) = (a.least(), b.most());
+        if from >= to {
+            return self.nothing(y);
+        }
+        self.reach[y] = (from as u32, to.ceil() as u32);
+        let (from, to) = (a.most(), b.least());
+        self.core[y] = if from.ceil() < to.floor() { (from.ceil() as u32, to as u32) } else { (0, 0) };
+    }
+
+    fn nothing(&mut self, y: usize) {
+        (self.reach[y], self.core[y]) = ((0, 0), (0, 0));
+        if self.spans {
+            (self.ends[y], self.made[y]) = (NOWHERE, true);
+        }
+    }
+
+    /// Coverage and samples of the edges of row `y`.
+    fn make(&mut self, y: usize, w: usize) {
+        let v = F16::splat;
+        self.made[y] = true;
+        let (l, r) = (F16::load(&self.ends[y][0].0), F16::load(&self.ends[y][1].0));
+        let ((a, b), (c, d)) = (self.reach[y], self.core[y]);
+        let (c, d) = if c < d { (c, d) } else { (b, b) };
+        for x in (a..c).chain(d..b) {
+            let p = v(x as f32);
+            let area = (r.min(p + v(1.0)) - l.max(p)).max(v(0.0)).sum();
+            let at = p + F16::load(&SX);
+            let i = y * w + x as usize;
+            self.cov[i] = (area * (255.0 / 16.0) + 0.5) as u8;
+            self.samples[i] = bits16(l.le(at) & at.lt(r));
+        }
+    }
+
+    /// Go on with coverage and samples of all pixels.
+    fn give_up_spans(&mut self, w: usize) {
+        self.fill(w);
+        self.spans = false;
+    }
+
+    /// Coverage and samples of all pixels.
+    fn fill(&mut self, w: usize) {
+        if !self.spans {
+            return;
+        }
+        for y in 0..self.reach.len() {
+            if !self.made[y] {
+                self.make(y, w);
+            }
+            let (a, b) = self.core[y];
+            self.cov[y * w + a as usize..y * w + b as usize].fill(255);
+            self.samples[y * w + a as usize..y * w + b as usize].fill(!0);
+        }
+    }
 }
 
 /// Goes from clip to clip within a band of rows.
@@ -199,6 +289,7 @@ pub struct Walk {
     new: Vec<u8>,
     new_samples: Vec<u16>,
     edges: Vec<(u32, u32, u32)>,
+    crossings: Crossings,
     pub fine: Fine,
 }
 
@@ -229,6 +320,9 @@ impl Walk {
             v.clear();
             v.resize(self.rows, (0, 0));
         }
+        s.spans = false;
+        s.ends.resize(self.rows, NOWHERE);
+        s.made.resize(self.rows, false);
         s
     }
 
@@ -265,13 +359,25 @@ impl Walk {
                 let r = way.last().map_or(c.rect, |n| n.rect);
                 let fork = way.is_empty();
                 let mut s = self.state();
+                let whole = c.whole.get();
+                // Bands are the same everywhere but in tests.
+                let aligned = self.top % BAND == 0 && self.rows <= BAND;
+                s.spans = whole.is_none_or(|w| aligned && w.spans[self.top / BAND]);
+                if s.spans {
+                    (0..self.rows).for_each(|y| s.nothing(y));
+                }
                 for y in self.within(&r) {
                     let (a, b) = (r.x.max(0) as usize, ((r.x + r.w) as usize).min(self.w));
                     if a >= b {
                         break;
                     }
                     let (i, at) = (y * self.w, (y + self.top) * self.w);
-                    match c.whole.get() {
+                    match whole {
+                        Some(w) if s.spans => {
+                            s.ends[y] = w.ends[self.top + y];
+                            s.limit(y, F16::splat(a as f32), F16::splat(b as f32));
+                            continue;
+                        }
                         Some(w) => {
                             s.cov[i + a..i + b].copy_from_slice(&w.mask.data()[at + a..at + b]);
                             s.samples[i + a..i + b].copy_from_slice(&w.samples[at + a..at + b]);
@@ -279,8 +385,7 @@ impl Walk {
                             s.core[y] = ((a + f) as u32, (a + t) as u32);
                         }
                         None => {
-                            s.cov[i + a..i + b].fill(255);
-                            s.samples[i + a..i + b].fill(!0);
+                            s.ends[y] = [Wide([a as f32; 16]), Wide([b as f32; 16])];
                             s.core[y] = (a as u32, b as u32);
                         }
                     }
@@ -300,7 +405,15 @@ impl Walk {
                 // Come back to that: go on with a copy.
                 let mut s = self.state();
                 let old = &self.stack.last().unwrap().1;
-                for y in self.within(&c.rect) {
+                s.spans = old.spans;
+                if s.spans {
+                    // All of it is cheap enough.
+                    s.ends.copy_from_slice(&old.ends);
+                    s.reach.copy_from_slice(&old.reach);
+                    s.core.copy_from_slice(&old.core);
+                    s.made.fill(false);
+                }
+                for y in self.within(&c.rect).filter(|_| !old.spans) {
                     let cut = |v: (u32, u32)| {
                         let (a, b) = (v.0.max(c.rect.x.max(0) as u32), v.1.min((c.rect.x + c.rect.w).max(0) as u32));
                         if a < b {
@@ -326,6 +439,44 @@ impl Walk {
         let (w, r) = (self.w, c.rect);
         let s = &mut self.stack.last_mut().unwrap().1;
         let (shape, lines) = c.shape();
+        if s.spans && c.soft {
+            let Some(shape) = shape else {
+                return (0..self.rows).for_each(|y| s.nothing(y));
+            };
+            let rows = (r.y.max(0) as usize).max(self.top)..((r.y + r.h).max(0) as usize).min(self.top + self.rows);
+            if rows.is_empty() {
+                return (0..self.rows).for_each(|y| s.nothing(y));
+            }
+            if shape.cross(lines, rows.start - r.y as usize..rows.end - r.y as usize, &mut self.crossings) {
+                let v = F16::splat;
+                let (left, right) = (v(r.x as f32), v((r.x + r.w) as f32));
+                for y in 0..self.rows {
+                    if !rows.contains(&(y + self.top)) {
+                        s.nothing(y);
+                        continue;
+                    }
+                    if s.reach[y].0 >= s.reach[y].1 {
+                        continue;
+                    }
+                    let k = y + self.top - rows.start;
+                    let Crossings { x: [down, up], seen: [m, n] } = &self.crossings;
+                    let (m, n) = (m[k], n[k]);
+                    let (d, u) = (F16::load(&down[k].0), F16::load(&up[k].0));
+                    // What lies to the right is not there: if there is only
+                    // one, all is inside from there on.
+                    let (a, b) = if m & n == 0xffff {
+                        (d.min(u), d.max(u))
+                    } else {
+                        let has = |m: u16, x: F16, or: f32| F16::pick(mask16(m), x, v(or));
+                        let a = has(m, d, f32::INFINITY).min(has(n, u, f32::INFINITY));
+                        (a, has(m & n, d.max(u), f32::INFINITY))
+                    };
+                    s.limit(y, a + left, (b + left).min(right));
+                }
+                return;
+            }
+        }
+        s.give_up_spans(w);
         let rows = {
             let (a, b) = ((r.y.max(0) as usize).max(self.top), ((r.y + r.h).max(0) as usize).min(self.top + self.rows));
             a.min(b)..b
@@ -443,9 +594,12 @@ impl Walk {
     /// The part of x..x + n inside in row `y` of the layer, in up to three
     /// pieces: `f(from, to, coverage and samples)`, None if all is inside.
     #[inline]
-    pub fn inside(&self, x: usize, y: usize, n: usize, mut f: impl FnMut(usize, usize, Option<(&[u8], &[u16])>)) {
-        let s = &self.stack.last().unwrap().1;
+    pub fn inside(&mut self, x: usize, y: usize, n: usize, mut f: impl FnMut(usize, usize, Option<(&[u8], &[u16])>)) {
+        let s = &mut self.stack.last_mut().unwrap().1;
         let y = y - self.top;
+        if s.spans && !s.made[y] {
+            s.make(y, self.w);
+        }
         let (a, b) = (x.max(s.reach[y].0 as usize), (x + n).min(s.reach[y].1 as usize));
         if a >= b {
             return;
@@ -466,8 +620,13 @@ impl Walk {
     }
 
     /// What there is, for the whole width.
-    pub fn write(&self, (cov, samples): Part<'_>) {
-        let s = &self.stack.last().unwrap().1;
+    pub fn write(&mut self, Part { cov, samples, ends, spans }: Part<'_>) {
+        let s = &mut self.stack.last_mut().unwrap().1;
+        s.fill(self.w);
+        *spans = s.spans;
+        if s.spans {
+            ends.copy_from_slice(&s.ends);
+        }
         for (y, r) in s.reach.iter().enumerate() {
             let (a, b) = (y * self.w + r.0 as usize, y * self.w + r.1 as usize);
             cov[a..b].copy_from_slice(&s.cov[a..b]);
@@ -874,17 +1033,17 @@ mod tests {
                 all.push(cut(&from, &poly(&p)));
             }
             let mut w = Walk::default();
-            w.begin(16, 90, 32);
+            w.begin(BAND, 90, 32);
             let mut got = Vec::new();
             for _ in 0..60 {
                 let i = rnd(0.0, all.len() as f64) as usize;
                 w.go(&all[i]);
-                let (mut c, mut s) = (vec![0; 90 * 32], vec![0; 90 * 32]);
-                w.write((&mut c, &mut s));
+                let (mut c, mut s) = (vec![0u8; 90 * 32], vec![0u16; 90 * 32]);
+                w.write(Part { cov: &mut c, samples: &mut s, ends: &mut [NOWHERE; 32], spans: &mut false });
                 // As seen by what is drawn.
                 let mut seen = vec![0; 90 * 32];
                 for y in 0..32 {
-                    w.inside(3, 16 + y, 80, |a, b, m| match m {
+                    w.inside(3, BAND + y, 80, |a, b, m| match m {
                         Some((m, _)) => seen[y * 90 + a..y * 90 + b].copy_from_slice(m),
                         None => seen[y * 90 + a..y * 90 + b].fill(255),
                     });
@@ -893,7 +1052,7 @@ mod tests {
                 got.push((i, c));
             }
             for (i, c) in got {
-                assert!(all[i].mask().data()[16 * 90..48 * 90] == c[..], "clip {i}");
+                assert!(all[i].mask().data()[BAND * 90..(BAND + 32) * 90] == c[..], "clip {i}");
             }
         }
     }

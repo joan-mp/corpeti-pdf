@@ -173,6 +173,31 @@ mod imp {
         m
     }
     #[inline(always)]
+    pub fn bits16(m: M16) -> u16 {
+        m
+    }
+    #[inline(always)]
+    pub fn mask16(b: u16) -> M16 {
+        b
+    }
+    impl F16 {
+        #[inline(always)]
+        pub fn least(self) -> f32 {
+            // SAFETY: as above.
+            unsafe { _mm512_reduce_min_ps(self.0) }
+        }
+        #[inline(always)]
+        pub fn most(self) -> f32 {
+            // SAFETY: as above.
+            unsafe { _mm512_reduce_max_ps(self.0) }
+        }
+        #[inline(always)]
+        pub fn sum(self) -> f32 {
+            // SAFETY: as above.
+            unsafe { _mm512_reduce_add_ps(self.0) }
+        }
+    }
+    #[inline(always)]
     pub fn all8(yes: bool) -> M8 {
         if yes { 0xff } else { 0 }
     }
@@ -337,6 +362,28 @@ mod imp {
     }
 
     #[inline(always)]
+    pub fn bits16(m: M16) -> u16 {
+        (0..16).fold(0, |b, i| b | (m.0[i] as u16) << i)
+    }
+    #[inline(always)]
+    pub fn mask16(b: u16) -> M16 {
+        Mask(from_fn(|i| b >> i & 1 != 0))
+    }
+    impl F16 {
+        #[inline(always)]
+        pub fn least(self) -> f32 {
+            self.0.into_iter().fold(f32::INFINITY, |a, b| if b < a { b } else { a })
+        }
+        #[inline(always)]
+        pub fn most(self) -> f32 {
+            self.0.into_iter().fold(f32::NEG_INFINITY, |a, b| if b > a { b } else { a })
+        }
+        #[inline(always)]
+        pub fn sum(self) -> f32 {
+            self.0.iter().sum()
+        }
+    }
+    #[inline(always)]
     pub fn bits(m: M8) -> u8 {
         (0..8).fold(0, |b, i| b | (m.0[i] as u8) << i)
     }
@@ -346,7 +393,7 @@ mod imp {
     }
 }
 
-pub use imp::{all8, bits, bytes, stretch, unbytes, D8, F16, M8};
+pub use imp::{all8, bits, bits16, bytes, mask16, stretch, unbytes, D8, F16, M8};
 
 impl F16 {
     #[inline(always)]

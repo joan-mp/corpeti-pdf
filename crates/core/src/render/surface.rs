@@ -790,7 +790,7 @@ impl Waiting {
             };
             let px = px.par_chunks_mut(w * 4 * BAND).zip(&bands);
             match (&mut sheet, last) {
-                (Some(sheet), Some(last)) => px.zip(sheet.bands(BAND)).with_max_len(1).for_each(|((px, list), (b, part))| {
+                (Some(sheet), Some(last)) => px.zip(sheet.bands()).with_max_len(1).for_each(|((px, list), (b, part))| {
                     WALK.with_borrow_mut(|k| {
                         draw(b, px, list, k);
                         k.go(last);
@@ -975,8 +975,6 @@ impl Item {
             k.go(&q.clips[self.through.clip as usize]);
         }
         let mut fine = std::mem::take(&mut k.fine);
-        let kept = &mut *k;
-        let k = &*kept;
         let mask = (self.through.mask != NONE).then(|| &q.masks[self.through.mask as usize]);
         let mut seen: Vec<u8> = Vec::new();
         let under = q.under.filter(|_| self.through.under);
@@ -1038,7 +1036,7 @@ impl Item {
                 }
             }
         }
-        kept.fine = fine;
+        k.fine = fine;
     }
 }
 
