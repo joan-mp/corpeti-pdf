@@ -12,9 +12,13 @@ pub const FROM: usize = 2 << 20;
 /// Large pages of the system.
 const PAGE: usize = 2 << 20;
 
-/// In whole pages, also where those have 64 KB.
+/// In whole pages, also where those have 64 KB. The end gets a large page if
+/// it takes most of one: in small ones it would be hundreds of faults.
 #[inline]
 fn room(size: usize) -> usize {
+    if size % PAGE > PAGE / 4 * 3 {
+        return size.next_multiple_of(PAGE);
+    }
     (size + 0xffff) & !0xffff
 }
 

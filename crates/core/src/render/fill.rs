@@ -32,6 +32,8 @@ struct Sub {
 }
 
 const GROUP: usize = 8;
+/// Lines a shape may have for its rows to be looked at one by one.
+const FEW: usize = 8;
 const BAND: usize = 64;
 const BAND16: usize = 16;
 
@@ -142,6 +144,127 @@ impl Shape {
     /// Rasterize the given rows, calling `emit(x, y, n, coverage)` left to
     /// right, top to bottom. Uncovered runs are not reported.
     pub fn draw(&self, s: &mut Scratch, lines: &[Line], rows: std::ops::Range<usize>, emit: &mut impl FnMut(usize, usize, usize, Cov)) {
+        if !self.exact || self.lines.len() > FEW {
+            return self.draw_any(s, lines, rows, emit);
+        }
+        // Between the corners of a simple shape rows are crossed by two edges
+        // from top to bottom. Others go the general way.
+        let all = &lines[self.lines.clone()];
+        let (mut r, end) = (rows.start.max(self.rows.start), rows.end.min(self.rows.end));
+        let mut other = r;
+        while r < end {
+            let (t, b) = (r as f32, (r + 1) as f32);
+            let (mut n, mut to, mut plain) = (0, end as f32, true);
+            let mut two = [&all[0]; 2];
+            for l in all {
+                let (lo, hi) = (l.y0.min(l.y1), l.y0.max(l.y1));
+                if hi <= t || lo == hi {
+                } else if lo >= b {
+                    to = to.min(lo);
+                } else if lo <= t && hi >= b && n < 2 {
+                    to = to.min(hi);
+                    two[n] = l;
+                    n += 1;
+                } else {
+                    plain = false;
+                    break;
+                }
+            }
+            if !plain || n == 2 && (two[0].y0 < two[0].y1) == (two[1].y0 < two[1].y1) {
+                r += 1;
+                continue;
+            }
+            if other < r {
+                self.draw_any(s, lines, other..r, emit);
+            }
+            let to = to as usize;
+            if n > 0 {
+                self.between(&two[..n], r..to, emit);
+            }
+            (r, other) = (to, to);
+        }
+        if other < end {
+            self.draw_any(s, lines, other..end, emit);
+        }
+    }
+
+    /// Rows between two edges, or right of one: nothing else crosses them.
+    fn between(&self, edges: &[&Line], rows: std::ops::Range<usize>, emit: &mut impl FnMut(usize, usize, usize, Cov)) {
+        let v = F16::splat;
+        let w = self.w;
+        let edge = |l: &Line| {
+            let (x0, y0, x1, y1) = if l.y0 < l.y1 { (l.x0, l.y0, l.x1, l.y1) } else { (l.x1, l.y1, l.x0, l.y0) };
+            (x0, y0, (x1 - x0) / (y1 - y0), x0.min(x1), x0.max(x1))
+        };
+        let (a, b) = (edge(edges[0]), edges.get(1).map(|l| edge(l)));
+        // Where an edge is in a row: from, to.
+        let at = |(x0, y0, s, lo, hi): (f32, f32, f32, f32, f32), y: usize| {
+            let x = |y: f32| (x0 + (y - y0) * s).clamp(lo, hi);
+            let (p, q) = (x(y as f32), x((y + 1) as f32));
+            (p.min(q), p.max(q))
+        };
+        const COUNT: [f32; 16] = {
+            let mut t = [0.0; 16];
+            let mut k = 0;
+            while k < 16 {
+                t[k] = k as f32;
+                k += 1;
+            }
+            t
+        };
+        // How much of each pixel from x on is right of an edge: the area
+        // right of it up to one side of the pixel less that up to the other.
+        let right = |x: F16, (lo, hi): (f32, f32)| {
+            let (d, half) = (v(hi - lo), v(0.5 / (hi - lo).max(1e-6)));
+            let upto = |t: F16| {
+                let u = (t - v(lo)).max(v(0.0));
+                let m = u.min(d);
+                (m * m).mul_add(half, u - m)
+            };
+            upto(x + v(1.0)) - upto(x)
+        };
+        for y in rows {
+            let mut l = at(a, y);
+            let mut r = b.map_or((f32::INFINITY, f32::INFINITY), |b| at(b, y));
+            if l.0 + l.1 > r.0 + r.1 {
+                std::mem::swap(&mut l, &mut r);
+            }
+            let cells = |from: usize, to: usize, emit: &mut dyn FnMut(usize, &[u8])| {
+                let mut x = from;
+                while x < to {
+                    let p = v(x as f32) + F16::load(&COUNT);
+                    let mut c = right(p, l);
+                    if r.0 < f32::INFINITY {
+                        c = c - right(p, r);
+                        c = c.max(v(0.0) - c);
+                    }
+                    let c = (c.min(v(1.0))).mul_add(v(255.0), v(0.5)).to_bytes();
+                    emit(x, &c[..(w - x).min(16)]);
+                    x += 16;
+                }
+            };
+            let mut put = |x: usize, c: &[u8]| emit(x, y, c.len(), Cov::Cells(c));
+            let (from, full) = (l.0.min(r.0) as usize, l.1.ceil() as usize);
+            let (until, to) = if r.0 < f32::INFINITY { (r.0 as usize, (r.1.max(l.1).ceil() as usize).min(w)) } else { (w, w) };
+            if until < full + 16 && r.0 < f32::INFINITY {
+                cells(from, to, &mut put);
+                continue;
+            }
+            // Blocks that begin before a run may reach into it.
+            let a = from + (full - from).next_multiple_of(16);
+            cells(from, full.min(w), &mut put);
+            if a < until {
+                emit(a, y, until - a, Cov::Run(until - a, 255));
+                if until < to {
+                    cells(until, to, &mut |x, c| emit(x, y, c.len(), Cov::Cells(c)));
+                }
+            } else if a < to {
+                cells(a, to, &mut |x, c| emit(x, y, c.len(), Cov::Cells(c)));
+            }
+        }
+    }
+
+    fn draw_any(&self, s: &mut Scratch, lines: &[Line], rows: std::ops::Range<usize>, emit: &mut impl FnMut(usize, usize, usize, Cov)) {
         self.walk(s, lines, rows, self.exact, &mut |g, s, r, w, y| {
             let mut put = |x: usize, c: Cov| {
                 let n = match &c {
@@ -936,8 +1059,16 @@ impl SolidBlend {
                 _ => self.mix(d, k),
             }
         }
+        // Most shapes that are not wide come in eights.
+        let (d, k) = match (d.split_first_chunk_mut::<32>(), k.split_first_chunk::<8>()) {
+            (Some((d, dr)), Some((k, kr))) => {
+                self.mix(d, k);
+                (dr, kr)
+            }
+            _ => (d, k),
+        };
         if !k.is_empty() {
-            let (mut t, mut c) = ([0u8; N * 4], [0u8; N]);
+            let (mut t, mut c) = ([0u8; 32], [0u8; 8]);
             t[..d.len()].copy_from_slice(d);
             c[..k.len()].copy_from_slice(k);
             self.mix(&mut t, &c);
@@ -945,22 +1076,22 @@ impl SolidBlend {
         }
     }
 
-    /// Sixteen pixels at once. Each is one 32-bit lane from start to end:
+    /// Some pixels at once. Each is one 32-bit lane from start to end:
     /// anything that gathers bytes of a pixel compiles to scalar code whose
     /// small stores stall the wide load after them.
     #[inline(always)]
-    fn mix(&self, d: &mut [u8; 64], k: &[u8; 16]) {
+    fn mix<const N: usize, const K: usize>(&self, d: &mut [u8; N], k: &[u8; K]) {
         let c = self.c;
         let px = d.as_chunks_mut::<4>().0;
-        let mut v = [0u32; 16];
-        for i in 0..16 {
+        let mut v = [0u32; K];
+        for i in 0..K {
             v[i] = u32::from_le_bytes(px[i]);
         }
-        for i in 0..16 {
+        for i in 0..K {
             let s = scale(c, k[i] as u32);
             v[i] = s + scale(v[i], 255 - (s >> 24));
         }
-        for i in 0..16 {
+        for i in 0..K {
             px[i] = v[i].to_le_bytes();
         }
     }

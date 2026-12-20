@@ -191,6 +191,12 @@ mod imp {
             // SAFETY: as above.
             unsafe { _mm512_reduce_max_ps(self.0) }
         }
+        /// For values from 0 up to 256, without what is after the point.
+        #[inline(always)]
+        pub fn to_bytes(self) -> [u8; 16] {
+            // SAFETY: as above.
+            unsafe { std::mem::transmute(_mm512_cvtepi32_epi8(_mm512_cvttps_epi32(self.0))) }
+        }
         #[inline(always)]
         pub fn ceil(self) -> F16 {
             // SAFETY: as above.
@@ -382,6 +388,11 @@ mod imp {
         #[inline(always)]
         pub fn most(self) -> f32 {
             self.0.into_iter().fold(f32::NEG_INFINITY, |a, b| if b > a { b } else { a })
+        }
+        /// For values from 0 up to 256, without what is after the point.
+        #[inline(always)]
+        pub fn to_bytes(self) -> [u8; 16] {
+            self.0.map(|v| v as i32 as u8)
         }
         #[inline(always)]
         pub fn ceil(self) -> F16 {
