@@ -4,7 +4,7 @@ The claim to prove: speed is limited by the processor, not by our code. A
 case counts as proven when its time is within about 1.5x of a floor worked out
 from measured hardware speeds. **As of 2026-12-20 that is shown for one
 calculation, the loop of enigma, and for no whole page of another kind.** Even
-there it holds for the method, not for every method there could be. Eight cases
+there it holds for the method, not for every method there could be. Eleven cases
 keep all cores busy, the second question below, which says nothing about how
 much of that work is needed.
 
@@ -64,39 +64,39 @@ than a 7.9th, but for what the second thread of each core adds.
 | Case | One core | All | A 7.9th | Ratio |
 |---|---|---|---|---|
 | gigapixel | 13.75 | 1.523 | 1.741 | 0.9 |
-| park_north_manitou | 0.12 | 0.014 | 0.016 | 0.9 |
-| scan_ankara_1924 | 0.26 | 0.035 | 0.033 | 1.1 |
-| enigma | 4.22 | 0.690 | 0.534 | 1.3 |
-| topo_scan_1984 | 0.23 | 0.035 | 0.029 | 1.2 |
+| park_north_manitou | 0.12 | 0.015 | 0.016 | 1.0 |
+| scan_ankara_1924 | 0.25 | 0.034 | 0.032 | 1.1 |
+| enigma | 4.22 | 0.691 | 0.534 | 1.3 |
 | ovillo | 0.90 | 0.146 | 0.114 | 1.3 |
-| geology_arkansas | 1.84 | 0.316 | 0.233 | 1.4 |
+| geology_arkansas | 1.79 | 0.288 | 0.226 | 1.3 |
+| topo_scan_1984 | 0.23 | 0.042 | 0.029 | 1.4 |
 | firmamento | 0.57 | 0.099 | 0.073 | 1.4 |
-| plan_mislata | 0.53 | 0.102 | 0.067 | 1.5 |
-| geology_deathvalley | 1.26 | 0.254 | 0.160 | 1.6 |
+| plan_mislata | 0.48 | 0.084 | 0.061 | 1.4 |
+| geology_deathvalley | 1.21 | 0.223 | 0.153 | 1.5 |
+| park_valley_forge | 0.31 | 0.060 | 0.040 | 1.5 |
 | oraculo | 0.17 | 0.036 | 0.022 | 1.7 |
 | cebolla | 7.13 | 1.594 | 0.902 | 1.8 |
-| topo_rockies | 0.27 | 0.060 | 0.034 | 1.8 |
 | malla | 0.74 | 0.168 | 0.093 | 1.8 |
-| geology_fraser | 1.83 | 0.431 | 0.232 | 1.9 |
-| topo_canyon | 0.32 | 0.076 | 0.041 | 1.9 |
-| topo_manhattan | 0.38 | 0.093 | 0.049 | 1.9 |
-| geology_michie | 0.21 | 0.056 | 0.026 | 2.1 |
-| icemap | 0.06 | 0.016 | 0.007 | 2.1 |
-| abismo | 2.34 | 0.640 | 0.296 | 2.2 |
-| vaccination_sites | 0.72 | 0.223 | 0.091 | 2.5 |
-| park_valley_forge | 0.48 | 0.173 | 0.060 | 2.9 |
-| infinito | 0.12 | 0.046 | 0.016 | 3.0 |
-| topo_wetlands | 0.12 | 0.050 | 0.015 | 3.4 |
-| fractal | 0.08 | 0.039 | 0.010 | 3.9 |
+| geology_fraser | 1.78 | 0.399 | 0.225 | 1.8 |
+| topo_canyon | 0.28 | 0.065 | 0.036 | 1.8 |
+| topo_rockies | 0.24 | 0.060 | 0.030 | 2.0 |
+| topo_manhattan | 0.34 | 0.086 | 0.044 | 2.0 |
+| geology_michie | 0.19 | 0.050 | 0.024 | 2.0 |
+| vaccination_sites | 0.67 | 0.179 | 0.085 | 2.1 |
+| abismo | 2.35 | 0.663 | 0.298 | 2.2 |
+| icemap | 0.06 | 0.016 | 0.007 | 2.3 |
+| infinito | 0.12 | 0.041 | 0.015 | 2.7 |
+| topo_wetlands | 0.11 | 0.043 | 0.014 | 3.1 |
+| fractal | 0.07 | 0.035 | 0.009 | 3.7 |
 
-Within 1.5x: gigapixel, park_north_manitou, scan_ankara_1924, enigma, topo_scan_1984, ovillo,
-geology_arkansas, firmamento. Too short to tell (guiones, babel): most of it is
+Within 1.5x: gigapixel, park_north_manitou, scan_ankara_1924, enigma, ovillo, geology_arkansas, topo_scan_1984, firmamento, plan_mislata, geology_deathvalley, park_valley_forge.
+Too short to tell (guiones, babel): most of it is
 starting the program.
 
 ## Known not to be at the limit
 
 - **One thread reads the page** and the others wait for it: abismo, fraser,
-  vaccination, valley_forge. Forms and images are now decoded ahead on other
+  vaccination, wetlands. Forms and images are now decoded ahead on other
   cores and large parts of a page are gone through in parallel (`ahead.rs`,
   `plan.rs`, `fork.rs`), but one stream is still read from front to back.
 - **New memory.** The system hands out pages one at a time, under one lock.
