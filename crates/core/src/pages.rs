@@ -12,7 +12,7 @@ use crate::object::{Dict, ObjRef, Object};
 use crate::parse::Parser;
 use crate::xref::Entry;
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// Inheritable page attributes.
@@ -82,6 +82,8 @@ pub struct PageTree {
 }
 
 const MAX_DESCENT: usize = 64;
+/// Levels after which it shows whether the way is too long.
+const LEVELS: usize = 8;
 
 impl PageTree {
     pub(crate) fn init(&self, doc: &Document) {
@@ -139,13 +141,22 @@ fn is_node(d: &Dict) -> bool {
     d.is_type("Pages") || (d.contains("Kids") && !d.is_type("Page"))
 }
 
+fn told_pages(doc: &Document, node: &Dict) -> i64 {
+    node.get("Count").and_then(|c| doc.resolve(c).as_i64()).unwrap_or(0)
+}
+
 /// Walk down from the root. Returns None if the tree is too deep or inconsistent.
 fn descend(doc: &Document, root: &Arc<Dict>, index: usize) -> Option<(Object, Inherited)> {
     let mut node = root.clone();
     let mut inh = Inherited::default();
     inh.absorb(&node);
     let mut remaining = index;
-    for _ in 0..MAX_DESCENT {
+    for level in 0..MAX_DESCENT {
+        // Each level is to leave a part of the pages behind. If they go one
+        // by one, the end is out of reach, and every step can take long.
+        if level == LEVELS && remaining > (index - remaining).div_ceil(LEVELS).max(1) * MAX_DESCENT && told_pages(doc, &node) > told_pages(doc, root) / 2 {
+            return None;
+        }
         let kids_o = doc.resolve(node.get("Kids")?);
         let kids = kids_o.as_array()?;
         let count = node.get("Count").and_then(|c| doc.resolve(c).as_i64()).unwrap_or(-1);
@@ -226,6 +237,8 @@ enum Branch {
     Leaf,
     Visited,
     Pair(u32, u32),
+    /// The same if the first is a page, as in trees that are lists.
+    Page(u32, u32),
     Other(u32),
 }
 
@@ -274,6 +287,7 @@ fn build_flat(doc: &Document, root: Option<Arc<Dict>>) -> FlatIndex {
     let t0 = std::time::Instant::now();
     let mut inherited = Inherited::default();
     let mut stack = Vec::new();
+    let root_count = root.as_ref().map_or(0, |r| told_pages(doc, r));
     if let Some(root) = root {
         inherited.absorb(&root);
         if let Some(kids) = root.get("Kids").map(|k| doc.resolve(k)) {
@@ -373,9 +387,17 @@ fn build_flat(doc: &Document, root: Option<Arc<Dict>>) -> FlatIndex {
     }
     let mut table = vec![Branch::Leaf; max as usize];
     let mut nodes = Vec::new();
+    // To tell pages from branches without looking them up all over the table.
+    let branch: Vec<AtomicU64> = (0..(max as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
+    batches.par_iter().for_each(|b| {
+        for n in b.pairs.iter().map(|p| p.0).chain(b.other.iter().map(|n| n.num)) {
+            branch[n as usize / 64].fetch_or(1 << (n % 64), Ordering::Relaxed);
+        }
+    });
     for batch in batches {
         for (num, a, b) in batch.pairs {
-            table[num as usize] = Branch::Pair(a, b);
+            let page = branch.get(a as usize / 64).is_some_and(|w| w.load(Ordering::Relaxed) >> (a % 64) & 1 == 0) && a < max;
+            table[num as usize] = if page { Branch::Page(a, b) } else { Branch::Pair(a, b) };
         }
         for node in batch.other {
             table[node.num as usize] = Branch::Other(nodes.len() as u32);
@@ -386,7 +408,8 @@ fn build_flat(doc: &Document, root: Option<Arc<Dict>>) -> FlatIndex {
 
     // Keep only pending siblings, not the entire path to the root. Mark
     // branches in place for cycle detection. Repeated leaves stay legal.
-    let mut pages = Vec::new();
+    let told = root_count.clamp(0, max as i64) as usize;
+    let mut pages = Vec::with_capacity(told);
     while let Some((num, ai)) = stack.pop() {
         let Some(branch) = table.get_mut(num as usize) else { continue };
         match *branch {
@@ -396,6 +419,11 @@ fn build_flat(doc: &Document, root: Option<Arc<Dict>>) -> FlatIndex {
                 *branch = Branch::Visited;
                 stack.push((b, ai));
                 stack.push((a, ai));
+            }
+            Branch::Page(a, b) => {
+                *branch = Branch::Visited;
+                pages.push((ObjRef::new(a, 0), ai));
+                stack.push((b, ai));
             }
             Branch::Other(i) => {
                 *branch = Branch::Visited;
