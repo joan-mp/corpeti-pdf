@@ -13,6 +13,7 @@ use crate::geom::Matrix;
 use crate::simd::{bits16, mask16, F16};
 use rayon::prelude::*;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tiny_skia::{BlendMode, Mask};
@@ -127,10 +128,11 @@ impl Clip {
             return w;
         }
         let mut out = Sheet::new(self.size);
+        let steps = Steps::new(std::slice::from_ref(self));
         out.bands().for_each(|(b, part)| {
             WALK.with_borrow_mut(|w| {
                 w.begin(b * BAND, self.size.0 as usize, part.ends.len());
-                w.go(self);
+                w.go(&steps, 0);
                 w.write(part);
             })
         });
@@ -155,6 +157,61 @@ fn mask(cov: Vec<u8>, size: (u32, u32)) -> Arc<Mask> {
 }
 
 const BAND: usize = 32;
+
+/// Clips to draw with, and all on the way there: worked out once, for bands
+/// to go through at the same time without asking each other.
+#[derive(Default)]
+pub struct Steps {
+    all: Vec<Step>,
+    /// Which step each clip is.
+    of: Vec<u32>,
+}
+
+struct Step {
+    clip: Arc<Clip>,
+    /// The one it cuts, if it isn't whole.
+    from: u32,
+    fork: bool,
+    whole: bool,
+}
+
+const NONE: u32 = u32::MAX;
+
+impl Steps {
+    pub fn new(clips: &[Arc<Clip>]) -> Steps {
+        let mut s = Steps { all: Vec::with_capacity(clips.len() + 1), of: Vec::with_capacity(clips.len()) };
+        let mut known: HashMap<*const Clip, u32> = HashMap::new();
+        let mut way: Vec<Arc<Clip>> = Vec::new();
+        for c in clips {
+            let mut c = c.clone();
+            let mut from = loop {
+                let p = Arc::as_ptr(&c);
+                // Most often it goes on from the last one.
+                if s.all.last().is_some_and(|l| Arc::as_ptr(&l.clip) == p) {
+                    break s.all.len() as u32 - 1;
+                }
+                if let Some(&i) = known.get(&p) {
+                    break i;
+                }
+                let before = if c.is_whole() { None } else { c.parent.lock().unwrap().clone() };
+                // It may have become whole just now.
+                let Some(before) = before else {
+                    way.push(c);
+                    break NONE;
+                };
+                way.push(std::mem::replace(&mut c, before));
+            };
+            for clip in way.drain(..).rev() {
+                let (fork, whole) = (clip.fork.load(Ordering::Relaxed), clip.is_whole() && from == NONE);
+                known.insert(Arc::as_ptr(&clip), s.all.len() as u32);
+                s.all.push(Step { clip, from, fork, whole });
+                from = s.all.len() as u32 - 1;
+            }
+            s.of.push(from);
+        }
+        s
+    }
+}
 /// Steps, and lines of all of them, between clips that are kept whole.
 const MAX_STEPS: u32 = 64;
 pub const MAX_CHAIN: usize = 1 << 18;
@@ -282,8 +339,9 @@ pub struct Walk {
     top: usize,
     w: usize,
     rows: usize,
-    /// Where it is, under it clips to come back to.
-    stack: Vec<(*const Clip, State)>,
+    /// Where it is, under it clips to come back to; as steps.
+    stack: Vec<(u32, State)>,
+    way: Vec<u32>,
     spare: Vec<State>,
     scratch: Scratch,
     new: Vec<u8>,
@@ -335,31 +393,37 @@ impl Walk {
         a - self.top..b - self.top
     }
 
-    /// Get to clip `to`.
-    pub fn go(&mut self, to: &Arc<Clip>) {
-        let here = |s: &Self, c: &Arc<Clip>| s.stack.iter().rposition(|x| x.0 == Arc::as_ptr(c));
-        if self.stack.last().is_some_and(|x| x.0 == Arc::as_ptr(to)) {
+    /// Get to clip `to` of those the steps were made for.
+    pub fn go(&mut self, steps: &Steps, to: usize) {
+        let to = steps.of[to];
+        if self.stack.last().is_some_and(|x| x.0 == to) {
             return;
         }
         // Back to something known, then forward.
-        let mut way: Vec<Arc<Clip>> = Vec::new();
-        let mut c = to.clone();
+        let mut way = std::mem::take(&mut self.way);
+        way.clear();
+        let mut i = to;
         let known = loop {
-            if let Some(i) = here(self, &c) {
-                break Some(i);
+            if let Some(k) = self.stack.iter().rposition(|x| x.0 == i) {
+                break Some(k);
             }
-            let Some(p) = c.parent.lock().unwrap().clone().filter(|_| c.whole.get().is_none()) else { break None };
-            way.push(std::mem::replace(&mut c, p));
+            let from = steps.all[i as usize].from;
+            if from == NONE {
+                break None;
+            }
+            way.push(std::mem::replace(&mut i, from));
         };
+        let first = &steps.all[i as usize];
+        let c = &first.clip;
         match known {
             Some(i) => self.spare.extend(self.stack.drain(i + 1..).map(|s| s.1)),
             None => {
                 self.spare.extend(self.stack.drain(..).map(|s| s.1));
                 // Only as much of it as the next step leaves.
-                let r = way.last().map_or(c.rect, |n| n.rect);
+                let r = way.last().map_or(c.rect, |&n| steps.all[n as usize].clip.rect);
                 let fork = way.is_empty();
                 let mut s = self.state();
-                let whole = c.whole.get();
+                let whole = c.whole.get().filter(|_| first.whole);
                 // Bands are the same everywhere but in tests.
                 let aligned = self.top % BAND == 0 && self.rows <= BAND;
                 s.spans = whole.is_none_or(|w| aligned && w.spans[self.top / BAND]);
@@ -392,15 +456,13 @@ impl Walk {
                     s.reach[y] = (a as u32, b as u32);
                 }
                 // Cut down, it is not `c` any more.
-                self.stack.push((if fork { Arc::as_ptr(&c) } else { std::ptr::null() }, s));
+                self.stack.push((if fork { i } else { NONE }, s));
             }
         }
-        for c in way.iter().rev() {
-            let (from, _) = self.stack.last().unwrap();
-            let from_kept = !from.is_null() && {
-                let p = c.parent.lock().unwrap();
-                p.as_ref().is_some_and(|p| p.fork.load(Ordering::Relaxed))
-            };
+        for &i in way.iter().rev() {
+            let step = &steps.all[i as usize];
+            let c = &*step.clip;
+            let from_kept = self.stack.last().unwrap().0 != NONE && steps.all[step.from as usize].fork;
             if from_kept {
                 // Come back to that: go on with a copy.
                 let mut s = self.state();
@@ -427,11 +489,12 @@ impl Walk {
                     s.cov[a..b].copy_from_slice(&old.cov[a..b]);
                     s.samples[a..b].copy_from_slice(&old.samples[a..b]);
                 }
-                self.stack.push((std::ptr::null(), s));
+                self.stack.push((NONE, s));
             }
             self.cut(c);
-            self.stack.last_mut().unwrap().0 = Arc::as_ptr(c);
+            self.stack.last_mut().unwrap().0 = i;
         }
+        self.way = way;
     }
 
     /// Take away what is outside of `c`.
@@ -1034,10 +1097,11 @@ mod tests {
             }
             let mut w = Walk::default();
             w.begin(BAND, 90, 32);
+            let steps = Steps::new(&all);
             let mut got = Vec::new();
             for _ in 0..60 {
                 let i = rnd(0.0, all.len() as f64) as usize;
-                w.go(&all[i]);
+                w.go(&steps, i);
                 let (mut c, mut s) = (vec![0u8; 90 * 32], vec![0u16; 90 * 32]);
                 w.write(Part { cov: &mut c, samples: &mut s, ends: &mut [NOWHERE; 32], spans: &mut false });
                 // As seen by what is drawn.

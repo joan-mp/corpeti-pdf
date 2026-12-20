@@ -5,7 +5,7 @@
 //! the queue first.
 
 use super::canvas::{over, IRect, SoftMask};
-use super::clip::{Clip, Sheet, Walk, MAX_CHAIN, WALK};
+use super::clip::{Clip, Sheet, Steps, Walk, MAX_CHAIN, WALK};
 use super::fill::{div255, Colors, Ink, Cov, Line, Outline, Scratch, Shape, SolidBlend};
 use super::later::{after, Due, Later, Soon};
 use super::sample::{Drawn, Image, Place, Samples, Texels};
@@ -747,7 +747,8 @@ impl Waiting {
         let (w, h) = (pix.width() as usize, pix.height() as usize);
         let (items, masks, clips) = (&self.items, &self.masks, &self.clips);
         let under = self.under.as_ref().map(|u| u.get().unwrap().data());
-        let all = Queue { items, lines: &lines, masks, clips, w, under };
+        let steps = &Steps::new(clips);
+        let all = Queue { items, lines: &lines, masks, steps, w, under };
         let last = clips.last().filter(|c| c.settles());
         let mut sheet = last.map(|_| Sheet::new((w as u32, h as u32)));
         let px = pix.data_mut();
@@ -793,7 +794,7 @@ impl Waiting {
                 (Some(sheet), Some(last)) => px.zip(sheet.bands()).with_max_len(1).for_each(|((px, list), (b, part))| {
                     WALK.with_borrow_mut(|k| {
                         draw(b, px, list, k);
-                        k.go(last);
+                        k.go(steps, clips.len() - 1);
                         k.write(part);
                     })
                 }),
@@ -820,7 +821,7 @@ struct Queue<'a> {
     items: &'a [Item],
     lines: &'a [Vec<Line>],
     masks: &'a [Veil],
-    clips: &'a [Arc<Clip>],
+    steps: &'a Steps,
     w: usize,
     under: Option<&'a [u8]>,
 }
@@ -972,7 +973,7 @@ impl Item {
         }
         let (clip, blend) = (self.through.clip != NONE, self.through.blend);
         if clip {
-            k.go(&q.clips[self.through.clip as usize]);
+            k.go(q.steps, self.through.clip as usize);
         }
         let mut fine = std::mem::take(&mut k.fine);
         let mask = (self.through.mask != NONE).then(|| &q.masks[self.through.mask as usize]);
