@@ -217,6 +217,9 @@ photo included, took 0.35-0.41 s on 2026-12-19.
   the grid, 99 -> 60 million cycles on one core. Painting is 2.3 ms of it,
   reading 1.8, the canvas 0.5. Painting begins only when all is read: to send
   a first batch early, by its cost, is not tried.
-- abismo: the main thread is busy from start to end (750 ms), the others
-  mostly not after 600 ms: reading operators one after the other is the limit
-  there, not drawing.
+- abismo 806 -> 519 ms. The main thread did 2,380 million cycles of 5 GHz and
+  was the limit; now 654. It went through every change of state, of which next
+  to none lasts (8.3 of 10 million operators stayed with it), and read again
+  what had been cut in wrong places (after names such as `/ph`). Still no limit
+  of the machine: 10 of 20 threads busy on average, and the best reader needs
+  2.3 s of CPU where we take 6.

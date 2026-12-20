@@ -1,7 +1,60 @@
 # corpeti-pdf — handoff notes
 
-Last updated 2026-12-19. Written so another agent can resume without the
-original conversation.
+Last updated 2026-12-20, evening. Written so another agent can resume without
+the original conversation.
+
+## 0. Start here
+
+**Status.** Everything asked for so far works and is committed (local
+repository, branch master, no remote); the installed viewer
+(`~/.local/bin/corpeti-pdf`) is the build of commit `ce28587`. Nothing is half done.
+
+| What | Now |
+|---|---|
+| PDF Arena v2, overall by its formula (our own measurement) | 97.9; next 89.3 |
+| Its 15 speed tests | 4.08 s in all; next 8.32 s; first on 7, typically 1.09x the best |
+| Conformance / hostile files / broken at random | 33 of 33 / 18 of 18 / 150 of 150 |
+| pdf.js corpus, 1,132 files | 890 like poppler, 210 differ (many of them poppler's fault), 16 don't open (password or damaged), no panics or hangs |
+| Tests | 91 core, 19 viewer |
+
+The arena's published times are from an Apple M1 Pro, ours from this laptop:
+small leads or lags mean nothing.
+
+**The goal in force (the user's words):** "Keep improving until you can prove
+that the speed is limited by the physics of the processor architecture". Not
+reached. `bench/LIMITS.md` has the argument so far: only enigma's inner loop is
+shown to be at a limit of the hardware, for its method. A proof over all
+possible methods cannot exist; say so plainly, and do not claim otherwise.
+
+**Before every commit:** `bench/routine.sh` (3.5 minutes; section 3).
+
+**What to do next,** by what it would bring:
+
+1. abismo (519 ms, best 370): no thread is the only one in the way any more, but
+   just 10 of 20 are busy. Not found out yet: what the others wait for.
+   Known: more than 4 chunks unpacked at once (`inflate.rs`, `coordinate`)
+   changes nothing but memory, and the main thread waits two thirds of the time,
+   so look at the one thread in `content.rs`, `read_ahead` that copies and cuts
+   550 MB in order, and at how parts are put together at the end (500 ms on).
+   Also, 4% of all time is in `crossbeam_epoch`'s `with_handle` (threads looking
+   for work); maybe the parts are too small (`SEGMENT` in `content.rs`). Not
+   tried.
+2. babel page 2 (19 ms, best 9.9), fractal (26, 18.8), far pages of infinito
+   (160, 121), guiones (4.0, 1.7: begin to paint while still reading, with a
+   first batch sent by its cost, never by time).
+3. Turned images (2.5 ns a pixel), soft masks and groups (1.4),
+   `Canvas::draw_mask` (one thread, whole layer).
+4. cebolla and others take 2 to 4 times the CPU time of the best reader.
+5. Real files: section 6. Other systems (ARM, macOS, Windows, Android): section 7.
+
+**Beware:** a few drawing choices depend on how a page is divided into parts
+(`Drawn::insert`, `used` in `interp.rs`: a form or pattern seen before is taken
+from a kept picture, which is a little rougher). Giving the last operators of a
+batch to the part before them changed 2,991 pixels of `geology_arkansas` by up
+to 51, for the worse, and was taken back. A choice that doesn't depend on the parts would be better.
+
+**Waiting for the user:** whether to make it the default application for PDF
+files (`tools/install.sh --default`). Do not without a yes.
 
 ## 1. Goal and ground rules
 
@@ -193,67 +246,81 @@ header, sidebar, search box and scrollbar.
 
 ## 3. Benchmarks and how to run them
 
-Build with `cargo build --release`. Run `cargo test --release` for regression coverage.
+**All checks at once:** `bench/routine.sh` (3.5 minutes; `quick` leaves out the
+last three). It builds, and says before each step what should come out:
 
-### a) pdf-arena (external)
+| Step | By itself |
+|---|---|
+| Unit tests | `cargo test --profile fast -p corpeti-core -p corpeti-viewer` |
+| Known answers, system documents, blending, image codecs | `bench/check.sh` (uses `target/fast`: build with `cargo build --profile fast --workspace` first) |
+| Pictures of 3 pages of 1,148 files (pdf.js corpus, maps, babel) against the last good build | `python3 -I bench/tools/pictures.py` |
+| Arena: conformance, hostile and broken files | `python3 bench/arena_v2.py conf`, `hostil` |
+| The same picture on one core as on all, 1,147 files | `python3 bench/few_cores.py target/release/corpeti` |
+| The same picture whatever was drawn before, 1,540 pages | `target/release/examples/same 300 12 FILE...` |
+| Without AVX-512 | `RUSTFLAGS="-C target-cpu=x86-64-v3" cargo test --profile fast --target-dir DIR -p corpeti-core` |
 
-See [the comparison](bench/ARENA.md) with the last round, 15 pages and 23
-readers. Use the same hardware and
-files for measuring changes between builds. The new `bench/ab.py` alternates
-two binaries, reports median wall time, CPU, peak RSS and per-page times,
-and fails on page count or pixel differences.
+"The last good build" is `~/projects/corpeti-bench/work/corpeti_prev`. After a
+commit: `cp target/release/corpeti ~/projects/corpeti-bench/work/corpeti_prev`.
+Any page that differs has to be explained: draw both 8 times as large, shrink
+that, and see which one is closer.
+
+Then `tools/install.sh` (without `--default`) puts the viewer where the user
+starts it. `cargo build --release` alone does not build it: `--workspace`.
+
+**Speed, old against new:** `python3 bench/tools/times.py OLD NEW` (10 real maps
+and 6 arena pages, medians of 9, interleaved; 2 minutes), `bench/pixels.py
+OLD NEW` (ns per pixel by kind of paint), `bench/ab.py` for single files.
+
+**Where time goes.** Build with symbols first:
 
 ```sh
-cargo build --release
-baseline=$(mktemp)
-cp target/release/corpeti "$baseline"
-chmod +x "$baseline"
-# Make changes, then rebuild.
-cargo build --release
-python3 bench/ab.py "$baseline" target/release/corpeti \
-  ~/projects/corpeti-bench/arena-out/singularidad_infinito.pdf 1 500000 999999
+CARGO_PROFILE_RELEASE_DEBUG=1 CARGO_PROFILE_RELEASE_STRIP=none \
+  cargo build --release --target-dir ~/projects/corpeti-bench/work/prof
+python3 bench/tools/threads.py FILE PAGE SIZE STEP_MS   # who is busy when
+python3 bench/tools/main_thread.py FILE SIZE RUNS       # the main thread by function
+python3 bench/tools/lines.py FILE PAGE SIZE             # source lines, one core
+bench/tools/counts.sh BINARY FILE SIZE                  # cycles, instructions, stalls
 ```
 
-- Clone: `~/projects/corpeti-bench/pdf-arena`.
-- Generated PDFs: `~/projects/corpeti-bench/arena-out/singularidad_*.pdf`.
-- Run:
-  ```
-  bench/arena.sh ~/projects/corpeti-bench/arena-out <outdir> 120 [names]
-  python3 bench/arena_diff.py <outdir> ~/projects/corpeti-bench/pdf-arena/out/medidas
-  ```
+`perf record --call-graph` is refused on this system; plain recording works.
 
-Historical battery measurements before the compact path and page index changes, 2026-12-18
+### Where the files are
 
-| Case | Time | RSS |
+All outside the repository, in `~/projects/corpeti-bench` (none may be
+committed):
+
+| Folder | What | How to get it again |
 |---|---|---|
-| fractal | 0.19 s | |
-| gigapixel | 3.1 s | 627 MB |
-| abismo | 2.9 s | 658 MB (1.65 s on AC) |
-| malla | 4.8 s | |
-| infinito | 0.92 s | 825 MB |
-| babel | 0.24 s | |
-| guiones | 0.14 s | |
-| oraculo | 0.35 s | |
-| ovillo | 0.44 s | |
+| `corpus/pdfjs/test/pdfs` | pdf.js test files, 1,132 | sparse clone of mozilla/pdf.js |
+| `maps` | 15 real maps and plans | `python3 bench/maps.py get` (750 MB) |
+| `arena-v2` | checkout of the arena with `out/conforme`, `out/hostil` | below |
+| `arena-round` | its 12 large files, of the published seed | below |
+| `gen-round` | computed answers (`referencia_*.ppm`) | the arena's `medir/referencia.py` |
+| `arena-out`, `pdf-arena` | an older round, which `check.sh` compares with | as they are |
+| `synth` | our own stress files | section 3c |
+| `work` | baseline binary, results, profiles | made by the tools |
 
-Reference diffs (mean, lower is better) must not regress:
+### a) PDF Arena
 
-| Page | Mean diff |
-|---|---|
-| babel_p1 | 2.421 |
-| babel_p2 | 2.148 |
-| oraculo_p1 | 0.036 |
-| guiones_p1 | 2.780 |
-| ovillo_p1 | 0.663 |
+Results: [bench/ARENA.md](bench/ARENA.md). Its leaderboard is data in
+`arena-v2/docs/*.js`: `git -C ~/projects/corpeti-bench/arena-v2 fetch`, then
+check out the newest commit to see what others do now.
 
-### b) Real-document regression vs poppler
+```sh
+python3 bench/tools/arena_round.py    # the 15 speed tests by its protocol
+python3 bench/tools/arena_board.py    # next to the published ones
+python3 bench/arena_v2.py inter       # interactivity
+python3 bench/tools/arena_total.py    # overall score; type the last one's result in there
+```
 
-Run `python3 bench/compare.py <outdir> $(cat bench/sys_set.txt)`. It covers
-24 pages of system documentation PDFs. Average the first column. Currently **3.235**.
+A new round has a new seed (`semilla` in `docs/datos.js`). Make its files with
+`python3 generar.py todos --semilla SEED --out DIR` in the checkout, also
+`conforme.py todos`, `hostil.py todos` and `generar.py pergamino`.
 
-`bench/check.sh [binary]` runs a), b) and d) together in a few seconds
-(correctness only, not timing). It defaults to the quick build,
-`cargo build --profile fast`.
+### b) Real documents against poppler
+
+`python3 bench/compare.py <outdir> $(cat bench/sys_set.txt)`: 24 pages of system
+documentation; the first column averages **3.241**. Part of `check.sh`.
 
 ### c) Own synthetic stress suite (the user's idea)
 
@@ -324,8 +391,8 @@ python3 bench/corpus.py ~/projects/corpeti-bench/corpus/pdfjs/test/pdfs \
 
 | | 2026-12-19 first run | now |
 |---|---|---|
-| similar to poppler | 742 | 887 |
-| different | 355 | 213 |
+| similar to poppler | 742 | 890 |
+| different | 355 | 210 |
 | panics in the engine / hangs | 3 / 0 | 0 / 0 |
 | does not open (password or damaged) | 16 | 16 |
 
@@ -341,16 +408,7 @@ anything. Only page 1 is checked.
 
 ## 4. Commit history
 
-| Commit | Contents |
-|---|---|
-| `53efc28` | core |
-| `a58fb97` | renderer |
-| `8c62a42` | psc, deep-zoom tiling |
-| `1d3a521` | accumulation raster, impostor and glyph caches, pipelined lexing |
-| `febfac0` | own deflate, parallel inflate, parallel image downsample |
-| `972c45a` | synthetic suite, type 4 mesh fix |
-| `39f51dc` | fast repair (skips stream bodies by verified `/Length`, releases memory); long xref chains (no 10k cap; decoded while walking; release behind; `Xref::compact`); small-stream own inflate |
-| `fdee3a7` | render cancel reaches parallel image decode (~35 ms stop instead of 3.3 s) |
+`git log` has it, with the reasons for each change.
 
 ## 5. Latest work
 
@@ -532,7 +590,6 @@ They showed what neither the arena nor the pdf.js corpus did; see
 - Corpus gaps (§6.1), then pages past the first; memory work (§6.2).
 - Faster deflate block finder (parallel inflate is about 1.7–2.8 GB/s now;
   sequential is about 300–414 MB/s).
-- Speed up fractal, guiones, abismo and infinito: where others are faster.
 - The GPU pays only for long calculations per pixel (trial in LIMITS.md).
 - **Viewer**: pinch and flings have not been tried with real fingers; two
   pages side by side, printing, notes and forms are missing. A GPU may pay
@@ -547,12 +604,8 @@ They showed what neither the arena nor the pdf.js corpus did; see
 
 ## 8. Workflow tips
 
-- Always check, before committing:
-  - arena diffs (§3a);
-  - `sys_set` mean ≤ 3.24 (§3b);
-  - the pdf.js corpus: nothing worse than the previous report (§3e);
-  - `cargo test --release`;
-  - the relevant validator (§3d).
+- Before committing: `bench/routine.sh` (§3), and the pdf.js corpus against
+  poppler (§3e) after changes to what is drawn.
 - When a speed change risks output changes, compare PPMs bit for bit
   (`cmp`) against the previous build.
 - Rayon is used for rendering. Parallel inflate deliberately uses scoped
@@ -573,4 +626,9 @@ that swell a hundredfold are unpacked in small pieces (5.6 -> 0.3 GB).
 Clips: `State` in `render/clip.rs` has `spans` (16 borders a row) until a shape
 is crossed twice; `Fine::flood` holds fills back with their `Rim`; `Steps` is
 the list of clips of a batch. `Shape::between` in `fill.rs` is the direct way
-for rows between two edges. Next: abismo (the main thread), fractal.
+for rows between two edges.
+
+Parts (`plan.rs`): `Role` says what an operator sets and looks at, `needed` which
+of them have to be done to know the state after a stretch. A new operator that
+changes state needs a `Role`; without one (`Any`) it is always done, which is
+right but slow. `cut` in `content.rs` only cuts after real operators.
