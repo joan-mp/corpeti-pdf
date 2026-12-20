@@ -12,7 +12,7 @@ pub enum Seg {
     Z,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Verb {
     Move,
     Line,
@@ -50,6 +50,27 @@ impl Piece {
 }
 
 impl UPath {
+    /// Two that are equal have the same one.
+    pub fn hash(&self) -> u64 {
+        let mix = |h: u64, v: u64| (h.rotate_left(23) ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut h = [1u64, 2, 3, 4];
+        let (four, rest) = self.points.as_chunks::<2>();
+        for p in four {
+            let v = [p[0].0, p[0].1, p[1].0, p[1].1];
+            (0..4).for_each(|i| h[i] = mix(h[i], v[i].to_bits()));
+        }
+        let mut all = h.iter().fold(self.verbs.len() as u64, |a, &b| mix(a, b));
+        for p in rest {
+            all = mix(mix(all, p.0.to_bits()), p.1.to_bits());
+        }
+        all ^ all >> 29
+    }
+
+    /// Whether both are made of the same segments.
+    pub fn same(&self, o: &UPath) -> bool {
+        self.verbs == o.verbs && self.points == o.points
+    }
+
     /// Start a path after the ones that are there.
     pub fn begin(&mut self) -> Piece {
         self.base = self.verbs.len();
@@ -317,10 +338,12 @@ impl UPath {
         r
     }
 
-    /// If it is a single upright rectangle in device space, that.
+    /// If what it encloses is a single upright rectangle in device space, that.
     pub fn as_rect(&self, m: &Matrix) -> Option<Rect> {
         use Verb::*;
-        let n = match self.verbs[..] {
+        // Points it only goes to, and nowhere from there, enclose nothing.
+        let moves = self.verbs.iter().rev().take_while(|v| **v == Move).count();
+        let n = match self.verbs[..self.verbs.len() - moves] {
             [Move, Line, Line, Line] | [Move, Line, Line, Line, Close] => 4,
             [Move, Line, Line, Line, Line] | [Move, Line, Line, Line, Line, Close] if self.points[4] == self.points[0] => 4,
             _ => return None,
@@ -330,7 +353,11 @@ impl UPath {
             let (a, b) = (p[i], p[(i + 1) % n]);
             (a.0 - b.0).abs() < 1e-4 || (a.1 - b.1).abs() < 1e-4
         });
-        upright.then(|| self.device_bounds(m))
+        upright.then(|| {
+            let mut r = Rect { x0: p[0].0, y0: p[0].1, x1: p[0].0, y1: p[0].1 };
+            p[1..].iter().for_each(|p| r.add_point(p.0, p.1));
+            r
+        })
     }
 
     /// Transform to device space. Coordinates are clamped to a sane range
@@ -592,6 +619,33 @@ fn clip_polygon(poly: &[(f64, f64)], r: &Rect) -> Vec<(f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rectangles_are_known_by_what_they_enclose() {
+        let of = |text: &str| {
+            let mut p = UPath::default();
+            let mut args = Vec::new();
+            for t in text.split(' ') {
+                match t.parse::<f64>() {
+                    Ok(v) => args.push(crate::object::Object::Real(v)),
+                    Err(_) => {
+                        assert!(p.op(t.as_bytes(), &args));
+                        args.clear();
+                    }
+                }
+            }
+            p.as_rect(&Matrix::new(2.0, 0.0, 0.0, -2.0, 0.0, 100.0)).map(|r| (r.x0, r.y0, r.x1, r.y1))
+        };
+        let r = Some((2.0, 40.0, 20.0, 90.0));
+        assert_eq!(of("1 5 9 25 re"), r);
+        assert_eq!(of("1 5 m 1 30 l 10 30 l 10 5 l h"), r);
+        assert_eq!(of("1 5 m 1 30 l 10 30 l 10 5 l 1 5 l"), r);
+        assert_eq!(of("1 5 m 1 30 l 10 30 l 10 5 l h 1 30 m"), r);
+        assert_eq!(of("1 5 m 1 30 l 10 30 l 10 5 l h 90 90 m"), r);
+        assert_eq!(of("1 5 m 1 30 l 10 30 l 10 5 l h 1 30 m 2 2 l"), None);
+        assert_eq!(of("1 5 m 1 30 l 10 31 l 10 5 l h"), None);
+        assert_eq!(of("1 5 m"), None);
+    }
 
     #[test]
     fn splits_recover_current_point_and_subpath_start() {

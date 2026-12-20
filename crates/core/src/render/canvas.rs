@@ -10,6 +10,7 @@ use super::pen::Pen;
 use super::sample::{Coming, Image, Place, Texels};
 use super::surface::{Paint as Ink, Picture, Surface, Through, Veil};
 use crate::geom::Matrix;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tiny_skia::{BlendMode, FillRule, Mask, Pixmap, PixmapPaint, Transform};
 
@@ -84,7 +85,50 @@ pub enum LayerKind {
     MaskBuild { luminosity: bool, backdrop: [f32; 3], transfer: Option<Vec<u8>> },
 }
 
+/// Clips there were. Maps cut each of their shapes with the same frame, and
+/// draw several things in the same outline.
+#[derive(Default)]
+struct Known {
+    by: HashMap<u64, Cutting>,
+    /// Lines of all of them.
+    lines: usize,
+}
+
+struct Cutting {
+    /// What was cut.
+    rect: IRect,
+    from: Option<Arc<Clip>>,
+    to: ClipState,
+}
+
+impl Known {
+    const MOST: usize = 1024;
+    const MOST_LINES: usize = 1 << 19;
+
+    fn get(&self, key: u64, from: &ClipState, with: impl Fn(&Clip) -> bool) -> Option<ClipState> {
+        let c = self.by.get(&key)?;
+        let same = match (&c.from, &from.path) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        (same && c.rect == from.rect && c.to.path.as_ref().is_some_and(|p| with(p))).then(|| c.to.clone())
+    }
+
+    /// What is forgotten when must not depend on time, or pictures would.
+    fn add(&mut self, key: u64, from: ClipState, to: ClipState) {
+        let lines = to.path.as_ref().map_or(0, |p| p.lines);
+        if self.by.len() >= Self::MOST || self.lines + lines > Self::MOST_LINES {
+            self.by.clear();
+            self.lines = 0;
+        }
+        self.lines += lines;
+        self.by.insert(key, Cutting { rect: from.rect, from: from.path, to });
+    }
+}
+
 struct Layer {
+    known: Known,
     pix: Surface,
     rect: IRect,
     kind: LayerKind,
@@ -126,7 +170,7 @@ impl Canvas {
         }
         let rect = IRect { x: 0, y: 0, w: w as i32, h: h as i32 };
         Some(Canvas {
-            layers: vec![Layer { pix: Surface::new(pix), rect, kind: LayerKind::Page, clips: vec![ClipState { rect, path: None, id: 0 }], parent_clip_depth: 0, knockout: false, backdrop: None, shape: None }],
+            layers: vec![Layer { known: Known::default(), pix: Surface::new(pix), rect, kind: LayerKind::Page, clips: vec![ClipState { rect, path: None, id: 0 }], parent_clip_depth: 0, knockout: false, backdrop: None, shape: None }],
             next_id: 1,
             combo: None,
             boxes: false,
@@ -233,11 +277,24 @@ impl Canvas {
             return;
         }
         let local = |r: IRect| IRect { x: r.x - l.rect.x, y: r.y - l.rect.y, ..r };
-        let before = cur.path.take().unwrap_or_else(|| Clip::rect(local(c.intersect(&l.rect)), (l.pix.width(), l.pix.height())));
         let to = m.then(&Matrix::translate(-l.rect.x as f64, -l.rect.y as f64));
-        let new = before.cut(path.clone(), to, rule == FillRule::EvenOdd, aa, local(rect));
+        let even_odd = rule == FillRule::EvenOdd;
+        let key = path.hash() ^ cur.path.as_ref().map_or(0, |p| Arc::as_ptr(p) as u64).rotate_left(17);
+        if let Some(k) = l.known.get(key, cur, |p| p.cut_with(path, &to, even_odd, aa)) {
+            // It may come after others that were cut from it.
+            k.path.iter().for_each(|p| p.keep());
+            *cur = k;
+            return;
+        }
+        let from = cur.clone();
+        let before = cur.path.take().unwrap_or_else(|| Clip::rect(local(c.intersect(&l.rect)), (l.pix.width(), l.pix.height())));
+        let new = before.cut(path.clone(), to, even_odd, aa, local(rect));
         l.pix.clipped(&new);
-        *cur = ClipState { rect, path: Some(new), id };
+        *cur = ClipState { rect, path: Some(new.clone()), id };
+        // Others may be worked out for the whole layer, and are large then.
+        if !new.far() {
+            l.known.add(key, from, cur.clone());
+        }
     }
 
     /// The mask to use for drawing into the top layer: clip ∩ soft mask.
@@ -589,7 +646,7 @@ impl Canvas {
         let id = self.new_id();
         let knockout = matches!(kind, LayerKind::Group { knockout: true, .. });
         let shape = (matches!(kind, LayerKind::Group { .. }) && self.special()).then(|| vec![0; (rect.w * rect.h) as usize]);
-        self.layers.push(Layer { pix: Surface::new(pix), rect, kind, clips: vec![ClipState { rect: pc.rect.intersect(&rect), path: None, id }], parent_clip_depth: depth, knockout, backdrop: None, shape });
+        self.layers.push(Layer { known: Known::default(), pix: Surface::new(pix), rect, kind, clips: vec![ClipState { rect: pc.rect.intersect(&rect), path: None, id }], parent_clip_depth: depth, knockout, backdrop: None, shape });
     }
 
     /// End a group: composite it onto the layer below.

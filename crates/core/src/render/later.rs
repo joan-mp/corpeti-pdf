@@ -7,7 +7,7 @@ use crate::document::Document;
 use crate::image::{decode_image_cancellable, DecodedImage, ImageSource};
 use crate::object::{Dict, Stream};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -20,6 +20,18 @@ pub struct Decoder {
     pub fonts: Arc<super::ahead::Fonts>,
     /// Those being decoded, or waiting to be drawn.
     now: Mutex<HashMap<ImageKey, Weak<Later>>>,
+    todo: Mutex<Todo>,
+}
+
+/// Images nobody has begun with, and how many tasks go through them. One task
+/// for each would wake a core every time, for work that is often done sooner
+/// than that.
+#[derive(Default)]
+struct Todo {
+    list: VecDeque<(Weak<Later>, usize)>,
+    /// About how large those are together.
+    bytes: usize,
+    tasks: usize,
 }
 
 /// Something that will be there.
@@ -153,7 +165,7 @@ pub fn after(these: &[Arc<dyn Due>], f: impl FnOnce() + Send + 'static) {
 
 impl Decoder {
     pub fn new(doc: Arc<Document>, images: Arc<Mutex<ImageCache>>, fonts: Arc<super::ahead::Fonts>, cancel: Cancel) -> Arc<Decoder> {
-        Arc::new(Decoder { doc, cancel, images, fonts, now: Default::default() })
+        Arc::new(Decoder { doc, cancel, images, fonts, now: Default::default(), todo: Default::default() })
     }
 
     /// The image of a stream, for at most `max` pixels.
@@ -179,9 +191,34 @@ impl Decoder {
             now.insert(k, Arc::downgrade(&l));
         }
         drop(now);
-        let it = l.clone();
-        rayon::spawn(move || it.run());
+        let mut todo = self.todo.lock();
+        let size = bytes.max(1 << 12);
+        todo.list.push_back((Arc::downgrade(&l), size));
+        todo.bytes += size;
+        if todo.tasks == 0 || todo.bytes >= 1 << 14 && todo.tasks < rayon::current_num_threads() {
+            todo.tasks += 1;
+            let all = self.clone();
+            rayon::spawn(move || all.work());
+        }
+        drop(todo);
         l
+    }
+
+    fn work(&self) {
+        loop {
+            let next = {
+                let mut todo = self.todo.lock();
+                let next = todo.list.pop_front();
+                todo.bytes -= next.as_ref().map_or(0, |n| n.1);
+                todo.tasks -= next.is_none() as usize;
+                next
+            };
+            // It may have been done, or not be needed any more.
+            match next {
+                Some((l, _)) => l.upgrade().iter().for_each(|l| l.run()),
+                None => return,
+            }
+        }
     }
 }
 

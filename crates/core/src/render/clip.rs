@@ -76,6 +76,11 @@ impl Clip {
         Arc::new(c)
     }
 
+    /// Whether it was cut with that.
+    pub fn cut_with(&self, path: &UPath, m: &Matrix, even_odd: bool, soft: bool) -> bool {
+        self.soft == soft && self.path.as_ref().is_some_and(|(p, n, e)| *e == even_odd && n == m && p.same(path))
+    }
+
     /// Something may draw with this clip again after others cut it.
     pub fn keep(&self) {
         self.fork.store(true, Ordering::Relaxed);
@@ -89,10 +94,15 @@ impl Clip {
         })
     }
 
+    /// It took much to get here.
+    pub fn far(&self) -> bool {
+        self.steps > MAX_STEPS || self.chain > MAX_CHAIN
+    }
+
     /// Whether to work it out for the whole layer, so that others can start
     /// from there: chains must not grow for ever.
     pub fn settles(&self) -> bool {
-        if self.steps > MAX_STEPS || self.chain > MAX_CHAIN {
+        if self.far() {
             self.settled.store(true, Ordering::Relaxed);
         }
         self.settled.load(Ordering::Relaxed) && !self.is_whole()

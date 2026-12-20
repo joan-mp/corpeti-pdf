@@ -332,6 +332,7 @@ pub struct OpBatch {
 const PATH: u8 = 0;
 
 const BATCH_OPS: usize = 2048;
+const LONG_PATH: usize = 1 << 20;
 
 /// A piece of content, read by itself.
 pub struct Lexed {
@@ -442,8 +443,10 @@ impl OpBatch {
         // Path being put together. It has to start with a point: what goes
         // on from before is left to whoever knows what that was.
         let mut open: Option<Piece> = None;
-        for _ in 0..BATCH_OPS * 4 {
-            if self.ops.len() >= BATCH_OPS {
+        // Not within a path, unless it is endless: what is left of it would
+        // have to be put together one point at a time.
+        for i in 0..LONG_PATH {
+            if self.ops.len() >= BATCH_OPS || i >= BATCH_OPS * 4 && open.is_none() {
                 break;
             }
             let start = self.args.len();

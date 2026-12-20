@@ -384,8 +384,12 @@ impl Surface {
         }
         if let Some(c) = through.clip {
             if !w.clips.last().is_some_and(|l| Arc::ptr_eq(l, &c)) {
-                w.pending += c.lines;
-                w.cost += 2000 + c.lines * 20;
+                w.cost += 2000;
+                // Its lines are made once, however often it comes back.
+                if w.held.insert(Arc::as_ptr(&c) as usize) {
+                    w.pending += c.lines;
+                    w.cost += c.lines * 20;
+                }
                 w.clips.push(c);
             }
             item.through.clip = w.clips.len() as u32 - 1;
