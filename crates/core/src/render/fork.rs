@@ -21,7 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
 pub struct Fork {
-    start: Start,
+    /// Gone once it is made.
+    start: Mutex<Option<Box<Start>>>,
     begun: AtomicBool,
     /// None if it was given up.
     made: Soon<Mutex<Option<Record>>>,
@@ -66,7 +67,7 @@ pub fn at_depth(depth: u32) {
 
 impl Fork {
     pub fn begin(start: Start) -> Arc<Fork> {
-        let f = Arc::new(Fork { start, begun: AtomicBool::new(false), made: Soon::default() });
+        let f = Arc::new(Fork { start: Mutex::new(Some(Box::new(start))), begun: AtomicBool::new(false), made: Soon::default() });
         let it = f.clone();
         rayon::spawn(move || it.run());
         f
@@ -74,14 +75,20 @@ impl Fork {
 
     fn run(&self) {
         // Nobody needs it, or somebody was faster.
-        if self.start.cancelled() || WITHIN.get() >= NESTED || self.begun.swap(true, Relaxed) {
+        if WITHIN.get() >= NESTED || self.start.lock().as_ref().is_none_or(|s| s.cancelled()) || self.begun.swap(true, Relaxed) {
             return;
         }
-        let before = (WITHIN.get(), DEPTH.replace(self.start.depth));
+        let start = self.start.lock().take().unwrap();
+        let before = (WITHIN.get(), DEPTH.replace(start.depth));
         WITHIN.set(before.0 + 1);
-        let r = catch_unwind(AssertUnwindSafe(|| self.start.draw(None).into_record()));
+        let r = catch_unwind(AssertUnwindSafe(|| start.draw(None).into_record()));
         WITHIN.set(before.0);
         DEPTH.set(before.1);
+        // Freed here, where it is nobody's time, if it is not needed again.
+        match &r {
+            Ok(_) => drop(start),
+            Err(_) => *self.start.lock() = Some(start),
+        }
         self.made.set(Mutex::new(r.ok()));
     }
 }
@@ -98,7 +105,8 @@ impl Drawing for Fork {
                 return Some(r);
             }
         }
-        match catch_unwind(AssertUnwindSafe(|| self.start.draw(None).into_record())) {
+        let start = self.start.lock();
+        match catch_unwind(AssertUnwindSafe(|| start.as_ref().unwrap().draw(None).into_record())) {
             Ok(r) => Some(r),
             Err(e) if e.is::<Stuck>() => None,
             Err(e) => resume_unwind(e),
@@ -106,6 +114,6 @@ impl Drawing for Fork {
     }
 
     fn draw_on(&self, s: Surface) -> Surface {
-        self.start.draw(Some(s))
+        self.start.lock().as_ref().unwrap().draw(Some(s))
     }
 }

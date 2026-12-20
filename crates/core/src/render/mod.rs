@@ -28,7 +28,7 @@ use crate::image::DecodedImage;
 use crate::object::ObjRef;
 use crate::pages::Page;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use crate::hash::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 

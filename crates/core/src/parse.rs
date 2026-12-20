@@ -469,7 +469,7 @@ impl<'a> Parser<'a> {
     pub fn parse_dict_body(&mut self, depth: u32) -> Result<Dict> {
         let mut entries: Vec<(Name, Object)> = Vec::with_capacity(8);
         // Where the names of a big one are, to notice repeated ones.
-        let mut places: std::collections::HashMap<Name, usize> = Default::default();
+        let mut places: crate::hash::HashMap<Name, usize> = Default::default();
         let d = self.data;
         loop {
             self.skip_ws();

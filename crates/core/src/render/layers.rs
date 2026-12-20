@@ -2,7 +2,7 @@
 
 use crate::document::Document;
 use crate::object::{Dict, ObjRef, Object};
-use std::collections::HashSet;
+use crate::hash::HashSet;
 
 #[derive(Default)]
 pub struct Layers {

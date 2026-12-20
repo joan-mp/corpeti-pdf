@@ -4,7 +4,7 @@
 use crate::document::Document;
 use crate::font::{Char, Font};
 use crate::geom::{Matrix, Rect};
-use std::collections::HashSet;
+use crate::hash::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 

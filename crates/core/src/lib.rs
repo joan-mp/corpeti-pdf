@@ -10,6 +10,7 @@ pub mod filters;
 pub mod font;
 pub mod function;
 pub mod geom;
+pub mod hash;
 mod icc;
 pub mod image;
 pub mod inflate;

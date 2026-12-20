@@ -3,7 +3,7 @@
 use super::{fallback, glyphlist, Char, Font, Kind, Program};
 use crate::document::Document;
 use crate::object::Object;
-use std::collections::HashMap;
+use crate::hash::HashMap;
 use std::sync::Arc;
 
 pub(super) struct CodeText {
@@ -19,7 +19,7 @@ pub(super) struct CodeText {
 
 impl CodeText {
     fn new(f: &Font, doc: &Document) -> CodeText {
-        let mut told = HashMap::new();
+        let mut told = HashMap::default();
         if let Some(Object::Stream(s)) = f.dict.get("ToUnicode").map(|o| doc.resolve(o)) {
             if let Ok(d) = doc.decode_stream(&s) {
                 fallback::read_to_unicode(&d, &mut |code, u, add| {
@@ -45,7 +45,7 @@ impl CodeText {
             })();
             cids = ordering.and_then(|o| fallback::collection(&o));
         }
-        let mut glyphs = HashMap::new();
+        let mut glyphs = HashMap::default();
         // Only of use where nothing better is known.
         if told.is_empty() && !unicode && cids.is_none() {
             if let Program::Sfnt(d) = &f.program {

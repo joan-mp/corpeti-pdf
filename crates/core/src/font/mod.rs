@@ -14,7 +14,7 @@ use crate::geom::Matrix;
 use crate::object::{Dict, Object};
 use cmap::CMap;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use crate::hash::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use tiny_skia::{Path, PathBuilder};
@@ -189,7 +189,7 @@ impl Font {
             w2: Vec::new(),
             squeeze: Vec::new(),
             type3: None,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(HashMap::default()),
             cff_cid_to_gid: None,
             cff: None,
             fallback: None,
@@ -848,7 +848,7 @@ fn sfnt_glyph(face: &ttf_parser::Face, code: u32, name: Option<&str>, how: &Sfnt
 fn cff_cid_map(data: &[u8]) -> Option<HashMap<u16, u16>> {
     let t = ttf_parser::cff::Table::parse(data)?;
     let n = t.number_of_glyphs();
-    let mut m = HashMap::with_capacity(n as usize);
+    let mut m = HashMap::with_capacity_and_hasher(n as usize, Default::default());
     let mut any = false;
     for g in 0..n {
         if let Some(cid) = t.glyph_cid(ttf_parser::GlyphId(g)) {

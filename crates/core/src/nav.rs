@@ -5,7 +5,7 @@ use crate::geom::Rect;
 use crate::object::{Dict, ObjRef, Object};
 use crate::pages::Page;
 use crate::render::text_string;
-use std::collections::HashSet;
+use crate::hash::HashSet;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
@@ -53,7 +53,7 @@ pub fn below(doc: &Document, item: &OutlineItem) -> Vec<OutlineItem> {
 
 fn entries(doc: &Document, first: Object, level: usize) -> Vec<OutlineItem> {
     let mut out = Vec::new();
-    let mut seen: HashSet<ObjRef> = HashSet::new();
+    let mut seen: HashSet<ObjRef> = HashSet::default();
     // Entries still to visit, the next one last.
     let mut todo: Vec<(Object, usize)> = vec![(first, level)];
     while let Some((o, level)) = todo.pop() {

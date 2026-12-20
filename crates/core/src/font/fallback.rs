@@ -6,7 +6,7 @@ use crate::document::Document;
 use crate::object::{Dict, Object};
 use crate::parse::Parser;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use crate::hash::HashMap;
 use std::sync::{Arc, OnceLock};
 
 /// Glyph ids from fallback face n carry n + 1 above this bit.
@@ -62,7 +62,7 @@ impl Fallback {
     pub fn new(doc: &Document, font: &Dict, cid_font: &Dict, main: Arc<[u8]>) -> Fallback {
         let to_unicode = match font.get("ToUnicode").map(|o| doc.resolve(o)) {
             Some(Object::Stream(s)) => doc.decode_stream(&s).map(|d| parse_to_unicode(&d)).unwrap_or_default(),
-            _ => HashMap::new(),
+            _ => HashMap::default(),
         };
         let encoding = font.get("Encoding").map(|o| doc.resolve(o));
         let source = if encoding.as_ref().and_then(|o| o.as_name()).is_some_and(codes_are_unicode) {
@@ -134,7 +134,7 @@ pub(super) fn collection(ordering: &[u8]) -> Option<Arc<Vec<u32>>> {
 
 /// First character each code stands for.
 pub fn parse_to_unicode(data: &[u8]) -> HashMap<u32, u32> {
-    let mut map = HashMap::new();
+    let mut map = HashMap::default();
     read_to_unicode(data, &mut |code, u, add| {
         if let Some(c) = char::decode_utf16(u.iter().copied()).next().and_then(|c| c.ok()) {
             map.insert(code, c as u32 + add);

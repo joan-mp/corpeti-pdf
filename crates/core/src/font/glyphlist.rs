@@ -1,6 +1,6 @@
 //! Adobe Glyph List: glyph name -> Unicode, parsed lazily from the bundled file.
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 use std::sync::OnceLock;
 
 static AGL: &str = include_str!("../../data/glyphlist.txt");
@@ -8,7 +8,7 @@ static AGL: &str = include_str!("../../data/glyphlist.txt");
 fn table() -> &'static HashMap<&'static str, u32> {
     static T: OnceLock<HashMap<&'static str, u32>> = OnceLock::new();
     T.get_or_init(|| {
-        let mut m = HashMap::with_capacity(4500);
+        let mut m = HashMap::with_capacity_and_hasher(4500, Default::default());
         for line in AGL.lines() {
             if line.starts_with('#') {
                 continue;

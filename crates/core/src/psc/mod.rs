@@ -26,38 +26,8 @@ mod jit;
 pub use code::sin_deg;
 use code::{Interp, Lin, Part, Range};
 use std::cell::RefCell;
-use std::hash::{BuildHasherDefault, Hasher};
 
-/// Keys are small and nobody picks them to collide on purpose to any end:
-/// at worst their own function takes longer.
-#[derive(Default)]
-struct Quick(u64);
-
-impl Hasher for Quick {
-    fn finish(&self) -> u64 {
-        self.0 ^ self.0 >> 29
-    }
-    fn write(&mut self, b: &[u8]) {
-        b.iter().for_each(|&b| self.write_u64(b as u64));
-    }
-    fn write_u8(&mut self, v: u8) {
-        self.write_u64(v as u64);
-    }
-    fn write_u32(&mut self, v: u32) {
-        self.write_u64(v as u64);
-    }
-    fn write_usize(&mut self, v: usize) {
-        self.write_u64(v as u64);
-    }
-    fn write_isize(&mut self, v: isize) {
-        self.write_u64(v as u64);
-    }
-    fn write_u64(&mut self, v: u64) {
-        self.0 = (self.0.rotate_left(23) ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
-}
-
-type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Quick>>;
+use crate::hash::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Op {
@@ -1052,7 +1022,7 @@ fn classify(g: &G, sa: &[u32], sa1: &[u32]) -> (Vec<usize>, Vec<usize>) {
     let d = sa.len();
     let all: Vec<usize> = (0..d).collect();
     // Duplicate ids in the state make slot identity ambiguous.
-    let mut seen = HashMap::default();
+    let mut seen: HashMap<_, _> = HashMap::default();
     for &id in sa {
         if seen.insert(id, ()).is_some() {
             return (all, vec![]);

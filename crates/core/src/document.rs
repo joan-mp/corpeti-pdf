@@ -13,7 +13,7 @@ use crate::xref::{self, Entry, Section, StreamSub, Xref};
 use parking_lot::{Mutex, RwLock};
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashMap;
+use crate::hash::HashMap;
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -218,8 +218,8 @@ impl Document {
             src: src.clone(),
             xref: RwLock::new(xref),
             trailer,
-            cache: std::array::from_fn(|_| RwLock::new(HashMap::new())),
-            objstms: Mutex::new(ObjStmCache { map: HashMap::new(), bytes: 0, tick: 0, budget: 64 << 20 }),
+            cache: std::array::from_fn(|_| RwLock::new(HashMap::default())),
+            objstms: Mutex::new(ObjStmCache { map: HashMap::default(), bytes: 0, tick: 0, budget: 64 << 20 }),
             crypt: None,
             repaired: AtomicBool::new(repaired),
             profiles: Default::default(),
@@ -651,7 +651,7 @@ fn load_xref_chain(data: &[u8], release: &dyn Fn(&[u8])) -> Option<(Xref, Dict)>
     let mut sections: Vec<Section> = Vec::new();
     let mut trailer = Dict::new();
     let mut next = Some(start);
-    let mut seen = std::collections::HashSet::new();
+    let mut seen: crate::hash::HashSet<usize> = crate::hash::HashSet::default();
     // Long update chains walk backwards through the whole file: pages behind
     // the walk are released as it goes.
     let mut low = data.len();
@@ -825,7 +825,7 @@ pub fn repair(data: &[u8]) -> (Xref, Dict) {
 /// costs time nor produces false "N G obj" matches; `release` is told about
 /// ranges the scan is done with.
 pub fn repair_with(data: &[u8], release: &dyn Fn(&[u8])) -> (Xref, Dict) {
-    let mut map: HashMap<u32, Entry> = HashMap::new();
+    let mut map: HashMap<u32, Entry> = HashMap::default();
     let mut objstms = Vec::new();
     let mut trailer = Dict::new();
     let take_trailers = |from: usize, to: usize, trailer: &mut Dict| {
@@ -939,7 +939,7 @@ pub fn repair_with(data: &[u8], release: &dyn Fn(&[u8])) -> (Xref, Dict) {
     let mut x = Xref { sections: vec![Section::Map(map)] };
     // Register objects living inside object streams.
     if !objstms.is_empty() {
-        let mut extra = HashMap::new();
+        let mut extra: HashMap<_, _> = HashMap::default();
         if let Section::Map(m) = &x.sections[0] {
             for &sn in &objstms {
                 if let Some(Entry::Offset { offset, .. }) = m.get(&sn) {

@@ -228,6 +228,8 @@ fn main() {
             let img = r.render(&page, w, h, &Cancel::default()).expect("render");
             eprintln!("{}x{} in {:.1} ms", w, h, t.elapsed().as_secs_f64() * 1e3);
             write_ppm(&args[4], &img.pixmap).unwrap();
+            // Giving back every piece of memory first takes time for nothing.
+            std::process::exit(0);
         }
         Some("text") if args.len() >= 4 => {
             let doc = Document::open(&args[2]).expect("open");

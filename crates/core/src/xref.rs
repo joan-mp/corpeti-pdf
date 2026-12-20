@@ -4,7 +4,7 @@
 
 use crate::object::{Dict, Object};
 use crate::parse::{find, is_ws, Parser};
-use std::collections::HashMap;
+use crate::hash::HashMap;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +100,7 @@ impl Xref {
         let mut run: Option<HashMap<u32, Entry>> = None;
         for sec in old {
             if size(&sec) <= SMALL {
-                let m = run.get_or_insert_with(HashMap::new);
+                let m = run.get_or_insert_with(HashMap::default);
                 let mut add = |num: u32, e: Entry| {
                     m.entry(num).or_insert(e);
                 };

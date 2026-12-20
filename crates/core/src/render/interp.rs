@@ -19,7 +19,7 @@ use crate::object::{Dict, ObjRef, Object, Stream};
 use crate::pages::Page;
 use crate::shading::{self, Shading};
 use parking_lot::{Mutex, RwLock};
-use std::collections::HashMap;
+use crate::hash::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use tiny_skia::{BlendMode, FillRule, Paint, PathBuilder, Pixmap, Transform};
@@ -292,7 +292,7 @@ struct Drawn {
     /// The part in which each was drawn first.
     first: Arc<RwLock<HashMap<ObjRef, u64>>>,
     /// Those drawn here, by a part.
-    own: std::collections::HashSet<ObjRef>,
+    own: crate::hash::HashSet<ObjRef>,
 }
 
 impl Drawn {
@@ -485,7 +485,7 @@ impl<'a> Interp<'a> {
             return Vec::new();
         }
         let mut ids: Vec<ObjRef> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen: crate::hash::HashSet<ObjRef> = crate::hash::HashSet::default();
         // Sections that are open, and how many of them hide what is in them.
         let (mut open, mut hidden) = (Vec::new(), 0);
         for op in b.iter() {
@@ -726,7 +726,7 @@ impl<'a> Interp<'a> {
         let base_clip = self.canvas.clip_depth();
         // Nor does a path or clip begun in one stream go on in another.
         let begun = (std::mem::take(&mut self.path), self.pending_clip.take(), self.text_clip.take());
-        let mut prof: Option<std::collections::HashMap<Vec<u8>, (u64, f64)>> =
+        let mut prof: Option<crate::hash::HashMap<Vec<u8>, (u64, f64)>> =
             if self.depth == 0 && std::env::var_os("CORPETI_OPPROF").is_some() { Some(Default::default()) } else { None };
         let mut begun_with = Vec::new();
         let may = self.text.is_none() && prof.is_none() && !fork::within() && (!self.apart || self.heavy > 0);
@@ -2496,7 +2496,7 @@ fn path_length(p: &UPath) -> f64 {
 /// Whether a transparency group dictionary asks for knockout (/K true).
 /// Whether content with these resources may blend other than normally.
 /// Resources too many to look at count as a yes.
-pub(super) fn blends(doc: &Document, res: &Dict, seen: &mut std::collections::HashSet<ObjRef>, depth: u32) -> bool {
+pub(super) fn blends(doc: &Document, res: &Dict, seen: &mut crate::hash::HashSet<ObjRef>, depth: u32) -> bool {
     let dict = |k: &str| res.get(k).map(|o| doc.resolve(o)).and_then(|o| match o {
         Object::Dict(d) => Some(d),
         _ => None,

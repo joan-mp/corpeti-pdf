@@ -1,14 +1,14 @@
 //! Substitutes for non-embedded fonts, taken from the system's URW base35
 //! set (metric-compatible with the PDF standard 14).
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 const DIRS: &[&str] = &["/usr/share/fonts/urw-base35", "/usr/share/fonts/type1/urw-base35", "/usr/share/fonts/opentype/urw-base35"];
 
 fn load(file: &str) -> Option<Arc<[u8]>> {
     static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<[u8]>>>>> = OnceLock::new();
-    let c = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let c = CACHE.get_or_init(|| Mutex::new(HashMap::default()));
     if let Some(v) = c.lock().unwrap().get(file) {
         return v.clone();
     }

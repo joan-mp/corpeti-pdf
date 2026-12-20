@@ -1,7 +1,7 @@
 //! Type 1 fonts (FontFile): eexec decryption and the charstring interpreter.
 
 use crate::font::encodings;
-use std::collections::HashMap;
+use crate::hash::HashMap;
 use tiny_skia::PathBuilder;
 
 pub struct Type1Font {
@@ -111,7 +111,7 @@ impl Type1Font {
         let mut font = Type1Font {
             matrix: [0.001, 0.0, 0.0, 0.001, 0.0, 0.0],
             encoding: vec![None; 256],
-            glyphs: HashMap::new(),
+            glyphs: HashMap::default(),
             subrs: Vec::new(),
         };
 

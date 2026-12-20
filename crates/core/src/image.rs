@@ -989,7 +989,7 @@ fn convert_parallel(
     release: &(dyn Fn(&[u8]) + Sync),
     cancel: &(dyn Fn() -> bool + Sync),
 ) -> Option<DecodedImage> {
-    use std::collections::HashMap;
+    use crate::hash::HashMap;
     use std::sync::Mutex;
     let (w, h) = (p.w, p.h);
     let conv = RowConv::new(p, ncomp);
@@ -1002,9 +1002,9 @@ fn convert_parallel(
     let lines: Vec<Mutex<&mut [u8]>> = out.chunks_mut(tw * 4).map(Mutex::new).collect();
     // Lines that got some of their rows so far: what they add up to, and how
     // many rows that is.
-    let begun: Mutex<HashMap<usize, (Vec<u32>, usize)>> = Mutex::new(HashMap::new());
+    let begun: Mutex<HashMap<usize, (Vec<u32>, usize)>> = Mutex::new(HashMap::default());
     // Rows split across pieces: assembled here.
-    let partial: Mutex<HashMap<usize, (Vec<u8>, usize)>> = Mutex::new(HashMap::new());
+    let partial: Mutex<HashMap<usize, (Vec<u8>, usize)>> = Mutex::new(HashMap::default());
     let total_rows_bytes = (rb * h) as u64;
     let process = |rows: &mut dyn Iterator<Item = (usize, &[u8])>| {
         let mut sum = Shrink::new(&conv, &size.spans);

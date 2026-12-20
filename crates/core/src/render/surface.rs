@@ -16,7 +16,8 @@ use crate::geom::Matrix;
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
+use crate::hash::HashMap;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tiny_skia::{BlendMode, Mask, Pixmap};
 

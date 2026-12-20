@@ -10,7 +10,7 @@ use super::pen::Pen;
 use super::sample::{Coming, Image, Place, Texels};
 use super::surface::{Drawing, Paint as Ink, Picture, Surface, Through, Veil};
 use crate::geom::Matrix;
-use std::collections::HashMap;
+use crate::hash::HashMap;
 use std::sync::Arc;
 use tiny_skia::{BlendMode, FillRule, Mask, Pixmap, PixmapPaint, Transform};
 
