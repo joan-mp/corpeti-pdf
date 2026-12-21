@@ -1,0 +1,5168 @@
+{
+  "meta": {
+    "seed": 20261221,
+    "side": 1000,
+    "rounds_ab": 3,
+    "track_a_count": 24,
+    "track_b_count": 12,
+    "track_c_conf_count": 33,
+    "track_c_hostile_count": 24,
+    "dim_names": [
+      [
+        "real_speed",
+        "Real-World Speed"
+      ],
+      [
+        "synth_speed",
+        "Synthetic Speed"
+      ],
+      [
+        "compute_eff",
+        "Compute Efficiency"
+      ],
+      [
+        "memory_eff",
+        "Memory Efficiency"
+      ],
+      [
+        "fidelity",
+        "Visual Fidelity"
+      ],
+      [
+        "compat_resil",
+        "Compat & Resilience"
+      ]
+    ],
+    "host": "AMD Ryzen AI 9 365 (20T), Linux x86-64"
+  },
+  "summary": {
+    "corpeti": {
+      "name": "Corpeti",
+      "dims": {
+        "real_speed": 91.45,
+        "synth_speed": 88.82,
+        "compute_eff": 74.7,
+        "memory_eff": 55.1,
+        "fidelity": 94.44,
+        "compat_resil": 100.0
+      },
+      "best_dim": "compat_resil",
+      "best_label": "Compat & Resilience",
+      "best_score": 100.0,
+      "worst_dim": "memory_eff",
+      "worst_label": "Memory Efficiency",
+      "worst_score": 55.1,
+      "overall_mean": 84.08,
+      "overall_geomean": 82.52,
+      "ab_valid": 36,
+      "ab_total": 36,
+      "a_valid": 24,
+      "b_valid": 12,
+      "hostile_ok": 24,
+      "hostile_total": 24,
+      "fid_a": 90.21,
+      "fid_b": 95.7,
+      "fid_c": 98.82,
+      "median_rss_mb": 20.1,
+      "max_rss_mb": 180.9,
+      "gmean_a_ms": 13.7,
+      "gmean_b_ms": 12.0
+    },
+    "boquitapdf": {
+      "name": "BoquitaPDF 2.0",
+      "dims": {
+        "real_speed": 10.99,
+        "synth_speed": 27.0,
+        "compute_eff": 14.9,
+        "memory_eff": 18.16,
+        "fidelity": 67.1,
+        "compat_resil": 75.0
+      },
+      "best_dim": "compat_resil",
+      "best_label": "Compat & Resilience",
+      "best_score": 75.0,
+      "worst_dim": "real_speed",
+      "worst_label": "Real-World Speed",
+      "worst_score": 10.99,
+      "overall_mean": 35.52,
+      "overall_geomean": 27.19,
+      "ab_valid": 18,
+      "ab_total": 36,
+      "a_valid": 8,
+      "b_valid": 10,
+      "hostile_ok": 24,
+      "hostile_total": 24,
+      "fid_a": 34.83,
+      "fid_b": 78.59,
+      "fid_c": 98.64,
+      "median_rss_mb": 8.8,
+      "max_rss_mb": 711.5,
+      "gmean_a_ms": 14.1,
+      "gmean_b_ms": 28.2
+    },
+    "pdfinitivo": {
+      "name": "PDFinitivo 0.1.4",
+      "dims": {
+        "real_speed": 28.13,
+        "synth_speed": 52.07,
+        "compute_eff": 27.59,
+        "memory_eff": 29.7,
+        "fidelity": 86.79,
+        "compat_resil": 88.19
+      },
+      "best_dim": "compat_resil",
+      "best_label": "Compat & Resilience",
+      "best_score": 88.19,
+      "worst_dim": "compute_eff",
+      "worst_label": "Compute Efficiency",
+      "worst_score": 27.59,
+      "overall_mean": 52.08,
+      "overall_geomean": 45.76,
+      "ab_valid": 32,
+      "ab_total": 36,
+      "a_valid": 20,
+      "b_valid": 12,
+      "hostile_ok": 21,
+      "hostile_total": 24,
+      "fid_a": 72.4,
+      "fid_b": 94.03,
+      "fid_c": 98.75,
+      "median_rss_mb": 28.1,
+      "max_rss_mb": 422.7,
+      "gmean_a_ms": 30.6,
+      "gmean_b_ms": 20.5
+    },
+    "centollo": {
+      "name": "Centollo 0.2.0",
+      "dims": {
+        "real_speed": 38.16,
+        "synth_speed": 48.39,
+        "compute_eff": 87.14,
+        "memory_eff": 51.75,
+        "fidelity": 92.61,
+        "compat_resil": 92.36
+      },
+      "best_dim": "fidelity",
+      "best_label": "Visual Fidelity",
+      "best_score": 92.61,
+      "worst_dim": "real_speed",
+      "worst_label": "Real-World Speed",
+      "worst_score": 38.16,
+      "overall_mean": 68.4,
+      "overall_geomean": 64.38,
+      "ab_valid": 35,
+      "ab_total": 36,
+      "a_valid": 23,
+      "b_valid": 12,
+      "hostile_ok": 21,
+      "hostile_total": 24,
+      "fid_a": 85.34,
+      "fid_b": 95.11,
+      "fid_c": 99.8,
+      "median_rss_mb": 18.6,
+      "max_rss_mb": 296.2,
+      "gmean_a_ms": 30.1,
+      "gmean_b_ms": 22.1
+    },
+    "galgo": {
+      "name": "Galgo 0.1.0",
+      "dims": {
+        "real_speed": 5.66,
+        "synth_speed": 28.56,
+        "compute_eff": 7.18,
+        "memory_eff": 9.94,
+        "fidelity": 35.81,
+        "compat_resil": 61.81
+      },
+      "best_dim": "compat_resil",
+      "best_label": "Compat & Resilience",
+      "best_score": 61.81,
+      "worst_dim": "real_speed",
+      "worst_label": "Real-World Speed",
+      "worst_score": 5.66,
+      "overall_mean": 24.83,
+      "overall_geomean": 17.16,
+      "ab_valid": 10,
+      "ab_total": 36,
+      "a_valid": 1,
+      "b_valid": 9,
+      "hostile_ok": 23,
+      "hostile_total": 24,
+      "fid_a": 3.94,
+      "fid_b": 71.75,
+      "fid_c": 42.36,
+      "median_rss_mb": 13.5,
+      "max_rss_mb": 35.6,
+      "gmean_a_ms": 5.1,
+      "gmean_b_ms": 22.5
+    },
+    "anacleto": {
+      "name": "Anacleto 0.1.0",
+      "dims": {
+        "real_speed": 9.28,
+        "synth_speed": 16.17,
+        "compute_eff": 15.65,
+        "memory_eff": 22.06,
+        "fidelity": 56.14,
+        "compat_resil": 74.31
+      },
+      "best_dim": "compat_resil",
+      "best_label": "Compat & Resilience",
+      "best_score": 74.31,
+      "worst_dim": "real_speed",
+      "worst_label": "Real-World Speed",
+      "worst_score": 9.28,
+      "overall_mean": 32.27,
+      "overall_geomean": 24.5,
+      "ab_valid": 19,
+      "ab_total": 36,
+      "a_valid": 8,
+      "b_valid": 11,
+      "hostile_ok": 23,
+      "hostile_total": 24,
+      "fid_a": 35.53,
+      "fid_b": 84.91,
+      "fid_c": 54.83,
+      "median_rss_mb": 10.1,
+      "max_rss_mb": 105.1,
+      "gmean_a_ms": 32.8,
+      "gmean_b_ms": 59.5
+    }
+  },
+  "track_a_cases": [
+    {
+      "id": "A1_tracemonkey_p1",
+      "domain": "A1:Scientific",
+      "file": "tracemonkey.pdf",
+      "page": 1
+    },
+    {
+      "id": "A1_tracemonkey_p7",
+      "domain": "A1:Scientific",
+      "file": "tracemonkey.pdf",
+      "page": 7
+    },
+    {
+      "id": "A1_latex_pdf20",
+      "domain": "A1:Scientific",
+      "file": "bug1937438_mml_from_latex.pdf",
+      "page": 1
+    },
+    {
+      "id": "A2_geology_michie",
+      "domain": "A2:GIS/CAD",
+      "file": "geology_michie.pdf",
+      "page": 1
+    },
+    {
+      "id": "A2_park_valley_forge",
+      "domain": "A2:GIS/CAD",
+      "file": "park_valley_forge.pdf",
+      "page": 1
+    },
+    {
+      "id": "A2_plan_mislata",
+      "domain": "A2:GIS/CAD",
+      "file": "plan_mislata.pdf",
+      "page": 1
+    },
+    {
+      "id": "A2_topo_manhattan",
+      "domain": "A2:GIS/CAD",
+      "file": "topo_manhattan.pdf",
+      "page": 1
+    },
+    {
+      "id": "A2_cad_floorplan",
+      "domain": "A2:GIS/CAD",
+      "file": "22060_A1_01_Plans.pdf",
+      "page": 1
+    },
+    {
+      "id": "A3_scan_ankara",
+      "domain": "A3:Archival/Codecs",
+      "file": "scan_ankara_1924.pdf",
+      "page": 1
+    },
+    {
+      "id": "A3_acrobat_scan",
+      "domain": "A3:Archival/Codecs",
+      "file": "issue5567.pdf",
+      "page": 1
+    },
+    {
+      "id": "A3_jpx_smask",
+      "domain": "A3:Archival/Codecs",
+      "file": "jpx_smaskindata.pdf",
+      "page": 1
+    },
+    {
+      "id": "A3_jbig2",
+      "domain": "A3:Archival/Codecs",
+      "file": "jbig2_symbol_offset.pdf",
+      "page": 1
+    },
+    {
+      "id": "A3_ccitt_g4",
+      "domain": "A3:Archival/Codecs",
+      "file": "ccitt_EndOfBlock_false.pdf",
+      "page": 1
+    },
+    {
+      "id": "A4_cmyk_jpeg",
+      "domain": "A4:Print/Color",
+      "file": "cmykjpeg.pdf",
+      "page": 1
+    },
+    {
+      "id": "A4_blendmodes",
+      "domain": "A4:Print/Color",
+      "file": "blendmode.pdf",
+      "page": 1
+    },
+    {
+      "id": "A4_cmyk_shading",
+      "domain": "A4:Print/Color",
+      "file": "function_based_shading_cmyk.pdf",
+      "page": 1
+    },
+    {
+      "id": "A5_freeculture_p180",
+      "domain": "A5:LongBook",
+      "file": "freeculture.pdf",
+      "page": 180
+    },
+    {
+      "id": "A6_arabic_cid",
+      "domain": "A6:Multilingual",
+      "file": "ArabicCIDTrueType.pdf",
+      "page": 1
+    },
+    {
+      "id": "A6_cjk_rksj",
+      "domain": "A6:Multilingual",
+      "file": "90ms_rksj_h_sample.pdf",
+      "page": 1
+    },
+    {
+      "id": "A7_gov_form",
+      "domain": "A7:Forms/DTP",
+      "file": "xfa_filled_imm1344e.pdf",
+      "page": 1
+    },
+    {
+      "id": "A7_scribus_dtp",
+      "domain": "A7:Forms/DTP",
+      "file": "issue3188.pdf",
+      "page": 1
+    },
+    {
+      "id": "A8_pdf20_brotli",
+      "domain": "A8:PDF2.0",
+      "file": "Brotli-Prototype-FileA.pdf",
+      "page": 1
+    },
+    {
+      "id": "A9_pdfbox_fuzzed",
+      "domain": "A9:BrokenReal",
+      "file": "PDFBOX-3148-2-fuzzed.pdf",
+      "page": 1
+    },
+    {
+      "id": "A10_skia_export",
+      "domain": "A10:Web/Office",
+      "file": "issue12841_reduced.pdf",
+      "page": 1
+    }
+  ],
+  "track_b_cases": [
+    {
+      "id": "B01_flate_predictor",
+      "domain": "B:StreamDecode",
+      "file": "B01_flate_predictor.pdf",
+      "page": 1
+    },
+    {
+      "id": "B02_pagetree_20k",
+      "domain": "B:PageTree",
+      "file": "B02_pagetree_20k.pdf",
+      "page": 13579
+    },
+    {
+      "id": "B03_ops_state",
+      "domain": "B:ContentOps",
+      "file": "B03_ops_state.pdf",
+      "page": 1
+    },
+    {
+      "id": "B04_paths_curves",
+      "domain": "B:VectorFill",
+      "file": "B04_paths_curves.pdf",
+      "page": 1
+    },
+    {
+      "id": "B05_strokes_dashes",
+      "domain": "B:Stroking",
+      "file": "B05_strokes_dashes.pdf",
+      "page": 1
+    },
+    {
+      "id": "B06_clip_trans",
+      "domain": "B:ClipTrans",
+      "file": "B06_clip_trans.pdf",
+      "page": 1
+    },
+    {
+      "id": "B07_images_rot",
+      "domain": "B:Images",
+      "file": "B07_images_rot.pdf",
+      "page": 1
+    },
+    {
+      "id": "B08_tiling_pattern",
+      "domain": "B:Patterns",
+      "file": "B08_tiling_pattern.pdf",
+      "page": 1
+    },
+    {
+      "id": "B09_mesh_shading",
+      "domain": "B:Shading",
+      "file": "B09_mesh_shading.pdf",
+      "page": 1
+    },
+    {
+      "id": "B10_ps_func",
+      "domain": "B:PSFunc",
+      "file": "B10_ps_func.pdf",
+      "page": 1
+    },
+    {
+      "id": "B11_typography",
+      "domain": "B:Typography",
+      "file": "B11_typography.pdf",
+      "page": 1
+    },
+    {
+      "id": "B12_cairo_mixed",
+      "domain": "B:CairoProducer",
+      "file": "B12_cairo_mixed.pdf",
+      "page": 1
+    }
+  ],
+  "ab_data": {
+    "A1_tracemonkey_p1": {
+      "corpeti": {
+        "valid": true,
+        "fid": 91.27103146780414,
+        "wall_ms": 9.34,
+        "cpu_s": 0.01,
+        "rss_mb": 15.1,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": false,
+        "fid": 37.99246233859365,
+        "wall_ms": 104.31,
+        "cpu_s": 0.1,
+        "rss_mb": 5.79,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 91.17410434667461,
+        "wall_ms": 16.69,
+        "cpu_s": 0.03,
+        "rss_mb": 16.84,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 94.34991772192778,
+        "wall_ms": 14.74,
+        "cpu_s": 0.01,
+        "rss_mb": 15.78,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.67,
+        "cpu_s": 0.0,
+        "rss_mb": 3.7,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": false,
+        "fid": 1.8724699677217478,
+        "wall_ms": 20.57,
+        "cpu_s": 0.01,
+        "rss_mb": 8.48,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      }
+    },
+    "A1_tracemonkey_p7": {
+      "corpeti": {
+        "valid": true,
+        "fid": 91.99508386536132,
+        "wall_ms": 10.29,
+        "cpu_s": 0.01,
+        "rss_mb": 16.09,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": false,
+        "fid": 38.019157660795734,
+        "wall_ms": 119.95,
+        "cpu_s": 0.18,
+        "rss_mb": 6.3,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 91.79672687814913,
+        "wall_ms": 15.73,
+        "cpu_s": 0.03,
+        "rss_mb": 17.54,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 93.57918541048775,
+        "wall_ms": 16.59,
+        "cpu_s": 0.01,
+        "rss_mb": 16.89,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.81,
+        "cpu_s": 0.0,
+        "rss_mb": 3.71,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": false,
+        "fid": 1.7406813670740457,
+        "wall_ms": 25.11,
+        "cpu_s": 0.02,
+        "rss_mb": 9.31,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      }
+    },
+    "A1_latex_pdf20": {
+      "corpeti": {
+        "valid": true,
+        "fid": 99.62075550097637,
+        "wall_ms": 4.61,
+        "cpu_s": 0.0,
+        "rss_mb": 13.07,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 92.22631336848539,
+        "wall_ms": 4.28,
+        "cpu_s": 0.0,
+        "rss_mb": 5.74,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 99.66140354270027,
+        "wall_ms": 4.44,
+        "cpu_s": 0.0,
+        "rss_mb": 11.04,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 99.74977816936982,
+        "wall_ms": 5.44,
+        "cpu_s": 0.0,
+        "rss_mb": 13.63,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.52,
+        "cpu_s": 0.0,
+        "rss_mb": 3.65,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 84.47805319622069,
+        "wall_ms": 5.98,
+        "cpu_s": 0.0,
+        "rss_mb": 6.27,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "A2_geology_michie": {
+      "corpeti": {
+        "valid": true,
+        "fid": 85.89373515773002,
+        "wall_ms": 55.66,
+        "cpu_s": 0.41,
+        "rss_mb": 108.3,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 74.77729504528907,
+        "wall_ms": 2550.59,
+        "cpu_s": 3.58,
+        "rss_mb": 711.45,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 75.09150924517294,
+        "wall_ms": 256.25,
+        "cpu_s": 2.05,
+        "rss_mb": 107.75,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 74.3477226706195,
+        "wall_ms": 115.51,
+        "cpu_s": 0.15,
+        "rss_mb": 46.79,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 2.43,
+        "cpu_s": 0.0,
+        "rss_mb": 3.66,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 86.86852622287037,
+        "wall_ms": 740.6,
+        "cpu_s": 0.97,
+        "rss_mb": 105.1,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "A2_park_valley_forge": {
+      "corpeti": {
+        "valid": true,
+        "fid": 91.48523246245412,
+        "wall_ms": 42.05,
+        "cpu_s": 0.46,
+        "rss_mb": 180.89,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": false,
+        "fid": 10.640742249335657,
+        "wall_ms": 124.35,
+        "cpu_s": 0.15,
+        "rss_mb": 56.41,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 72.34225740398966,
+        "wall_ms": 266.05,
+        "cpu_s": 0.75,
+        "rss_mb": 342.85,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 80.8226218109421,
+        "wall_ms": 259.18,
+        "cpu_s": 0.29,
+        "rss_mb": 289.78,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 4.4,
+        "cpu_s": 0.0,
+        "rss_mb": 4.8,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 63.64249994337066,
+        "wall_ms": 415.83,
+        "cpu_s": 1.24,
+        "rss_mb": 85.05,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "A2_plan_mislata": {
+      "corpeti": {
+        "valid": true,
+        "fid": 91.4150812241837,
+        "wall_ms": 70.77,
+        "cpu_s": 0.88,
+        "rss_mb": 154.75,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 12012.15,
+        "cpu_s": 0.0,
+        "rss_mb": 0.0,
+        "rc": -9,
+        "timed_out": true,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 89.11055022038019,
+        "wall_ms": 1042.18,
+        "cpu_s": 1.14,
+        "rss_mb": 163.7,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 88.17857599587673,
+        "wall_ms": 1891.01,
+        "cpu_s": 1.93,
+        "rss_mb": 83.61,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 3.31,
+        "cpu_s": 0.0,
+        "rss_mb": 5.3,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 86.7046011495964,
+        "wall_ms": 1329.98,
+        "cpu_s": 1.32,
+        "rss_mb": 66.08,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "A2_topo_manhattan": {
+      "corpeti": {
+        "valid": true,
+        "fid": 95.49502590986307,
+        "wall_ms": 66.15,
+        "cpu_s": 0.72,
+        "rss_mb": 152.93,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": false,
+        "fid": 2.710123944347494,
+        "wall_ms": 4281.02,
+        "cpu_s": 4.33,
+        "rss_mb": 41.37,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 81.57947538844991,
+        "wall_ms": 336.29,
+        "cpu_s": 2.53,
+        "rss_mb": 139.48,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 78.91593817890869,
+        "wall_ms": 213.6,
+        "cpu_s": 0.26,
+        "rss_mb": 85.64,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 21.2,
+        "cpu_s": 0.01,
+        "rss_mb": 14.63,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": false,
+        "fid": 5.37547104754034,
+        "wall_ms": 2256.29,
+        "cpu_s": 4.1,
+        "rss_mb": 499.86,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      }
+    },
+    "A2_cad_floorplan": {
+      "corpeti": {
+        "valid": true,
+        "fid": 84.20610950089025,
+        "wall_ms": 30.85,
+        "cpu_s": 0.18,
+        "rss_mb": 43.47,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": false,
+        "fid": 0.006795154347947574,
+        "wall_ms": 15.73,
+        "cpu_s": 0.02,
+        "rss_mb": 17.89,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 84.77456593194728,
+        "wall_ms": 496.62,
+        "cpu_s": 0.53,
+        "rss_mb": 91.88,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 82.77592391215059,
+        "wall_ms": 184.12,
+        "cpu_s": 0.21,
+        "rss_mb": 56.54,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 2.64,
+        "cpu_s": 0.0,
+        "rss_mb": 3.81,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": false,
+        "fid": 15.548912136965164,
+        "wall_ms": 51.7,
+        "cpu_s": 0.04,
+        "rss_mb": 15.31,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      }
+    },
+    "A3_scan_ankara": {
+      "corpeti": {
+        "valid": true,
+        "fid": 87.31705768316047,
+        "wall_ms": 39.24,
+        "cpu_s": 0.52,
+        "rss_mb": 62.49,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 3.44,
+        "cpu_s": 0.0,
+        "rss_mb": 5.84,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 84.90687843627396,
+        "wall_ms": 981.74,
+        "cpu_s": 1.0,
+        "rss_mb": 422.66,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 89.49957507697536,
+        "wall_ms": 459.82,
+        "cpu_s": 0.5,
+        "rss_mb": 296.25,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 13.95,
+        "cpu_s": 0.01,
+        "rss_mb": 34.64,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 18.21,
+        "cpu_s": 0.01,
+        "rss_mb": 65.71,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "A3_acrobat_scan": {
+      "corpeti": {
+        "valid": true,
+        "fid": 97.12793661854616,
+        "wall_ms": 259.3,
+        "cpu_s": 0.26,
+        "rss_mb": 49.92,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": false,
+        "fid": 0.053710818642698485,
+        "wall_ms": 8.76,
+        "cpu_s": 0.01,
+        "rss_mb": 14.35,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      },
+      "pdfinitivo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 25.82,
+        "cpu_s": 0.04,
+        "rss_mb": 52.35,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 98.16396271853122,
+        "wall_ms": 268.78,
+        "cpu_s": 0.3,
+        "rss_mb": 50.25,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 2.81,
+        "cpu_s": 0.0,
+        "rss_mb": 5.63,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 4.47,
+        "cpu_s": 0.0,
+        "rss_mb": 7.38,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "A3_jpx_smask": {
+      "corpeti": {
+        "valid": true,
+        "fid": 42.29722092512079,
+        "wall_ms": 4.23,
+        "cpu_s": 0.0,
+        "rss_mb": 8.95,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": false,
+        "fid": 3.176161253704336,
+        "wall_ms": 3.21,
+        "cpu_s": 0.01,
+        "rss_mb": 4.34,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 46.125814239352145,
+        "wall_ms": 3.84,
+        "cpu_s": 0.0,
+        "rss_mb": 12.48,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 42.16681115284572,
+        "wall_ms": 3.95,
+        "cpu_s": 0.0,
+        "rss_mb": 9.44,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.68,
+        "cpu_s": 0.0,
+        "rss_mb": 3.7,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 46.125814239352145,
+        "wall_ms": 4.31,
+        "cpu_s": 0.0,
+        "rss_mb": 5.01,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "A3_jbig2": {
+      "corpeti": {
+        "valid": true,
+        "fid": 96.34397316427534,
+        "wall_ms": 4.41,
+        "cpu_s": 0.0,
+        "rss_mb": 10.81,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": false,
+        "fid": 30.56839122232805,
+        "wall_ms": 3.15,
+        "cpu_s": 0.0,
+        "rss_mb": 5.32,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      },
+      "pdfinitivo": {
+        "valid": false,
+        "fid": 33.44860936625934,
+        "wall_ms": 3.78,
+        "cpu_s": 0.0,
+        "rss_mb": 10.67,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 96.21755121482772,
+        "wall_ms": 5.6,
+        "cpu_s": 0.0,
+        "rss_mb": 12.11,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.87,
+        "cpu_s": 0.0,
+        "rss_mb": 3.77,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 4.4,
+        "cpu_s": 0.0,
+        "rss_mb": 5.13,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "A3_ccitt_g4": {
+      "corpeti": {
+        "valid": true,
+        "fid": 97.600946056781,
+        "wall_ms": 3.99,
+        "cpu_s": 0.0,
+        "rss_mb": 11.23,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 68.29041510513929,
+        "wall_ms": 3.73,
+        "cpu_s": 0.01,
+        "rss_mb": 5.45,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 88.72486138371343,
+        "wall_ms": 5.46,
+        "cpu_s": 0.01,
+        "rss_mb": 17.06,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 97.93021476369547,
+        "wall_ms": 5.31,
+        "cpu_s": 0.0,
+        "rss_mb": 12.06,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.78,
+        "cpu_s": 0.0,
+        "rss_mb": 3.69,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": false,
+        "fid": 25.913018335832465,
+        "wall_ms": 8.51,
+        "cpu_s": 0.0,
+        "rss_mb": 7.82,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      }
+    },
+    "A4_cmyk_jpeg": {
+      "corpeti": {
+        "valid": true,
+        "fid": 99.50684978872317,
+        "wall_ms": 5.36,
+        "cpu_s": 0.0,
+        "rss_mb": 12.36,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 94.36331070921844,
+        "wall_ms": 5.23,
+        "cpu_s": 0.01,
+        "rss_mb": 6.27,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 94.2047926805486,
+        "wall_ms": 6.23,
+        "cpu_s": 0.01,
+        "rss_mb": 13.72,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 99.72234791984623,
+        "wall_ms": 11.85,
+        "cpu_s": 0.0,
+        "rss_mb": 14.24,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.75,
+        "cpu_s": 0.0,
+        "rss_mb": 3.71,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 4.68,
+        "cpu_s": 0.0,
+        "rss_mb": 5.5,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "A4_blendmodes": {
+      "corpeti": {
+        "valid": true,
+        "fid": 95.01754340251235,
+        "wall_ms": 8.34,
+        "cpu_s": 0.01,
+        "rss_mb": 12.59,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 69.78013466925684,
+        "wall_ms": 9.92,
+        "cpu_s": 0.01,
+        "rss_mb": 5.61,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 94.31844971762105,
+        "wall_ms": 13.16,
+        "cpu_s": 0.02,
+        "rss_mb": 16.89,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 95.5334102925883,
+        "wall_ms": 15.68,
+        "cpu_s": 0.01,
+        "rss_mb": 14.81,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 94.57986882479878,
+        "wall_ms": 5.13,
+        "cpu_s": 0.02,
+        "rss_mb": 11.19,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": false,
+        "fid": 48.94316327372271,
+        "wall_ms": 27.65,
+        "cpu_s": 0.02,
+        "rss_mb": 7.53,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      }
+    },
+    "A4_cmyk_shading": {
+      "corpeti": {
+        "valid": true,
+        "fid": 99.81717889175692,
+        "wall_ms": 9.93,
+        "cpu_s": 0.05,
+        "rss_mb": 27.4,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 13.97,
+        "cpu_s": 0.01,
+        "rss_mb": 21.66,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 81.98440217434711,
+        "wall_ms": 7.23,
+        "cpu_s": 0.06,
+        "rss_mb": 25.48,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 99.28734920270537,
+        "wall_ms": 23.5,
+        "cpu_s": 0.03,
+        "rss_mb": 16.04,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.76,
+        "cpu_s": 0.0,
+        "rss_mb": 3.7,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": false,
+        "fid": 49.99879855150273,
+        "wall_ms": 18.99,
+        "cpu_s": 0.08,
+        "rss_mb": 8.13,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      }
+    },
+    "A5_freeculture_p180": {
+      "corpeti": {
+        "valid": true,
+        "fid": 49.140423842451355,
+        "wall_ms": 9.49,
+        "cpu_s": 0.01,
+        "rss_mb": 13.44,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 35.42368029066179,
+        "wall_ms": 24.19,
+        "cpu_s": 0.02,
+        "rss_mb": 17.3,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 40.72348987728241,
+        "wall_ms": 11.1,
+        "cpu_s": 0.02,
+        "rss_mb": 20.9,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 47.40397807980182,
+        "wall_ms": 16.5,
+        "cpu_s": 0.01,
+        "rss_mb": 18.62,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.71,
+        "cpu_s": 0.0,
+        "rss_mb": 3.69,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": false,
+        "fid": 1.6208387403735958,
+        "wall_ms": 22.32,
+        "cpu_s": 0.02,
+        "rss_mb": 9.11,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      }
+    },
+    "A6_arabic_cid": {
+      "corpeti": {
+        "valid": true,
+        "fid": 96.32824878399549,
+        "wall_ms": 4.65,
+        "cpu_s": 0.0,
+        "rss_mb": 11.64,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": false,
+        "fid": 45.54936240832512,
+        "wall_ms": 5.35,
+        "cpu_s": 0.02,
+        "rss_mb": 5.76,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 96.14407222715337,
+        "wall_ms": 5.23,
+        "cpu_s": 0.0,
+        "rss_mb": 11.85,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 98.18591993354025,
+        "wall_ms": 5.84,
+        "cpu_s": 0.0,
+        "rss_mb": 13.5,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.47,
+        "cpu_s": 0.0,
+        "rss_mb": 3.55,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": false,
+        "fid": 21.514645395823965,
+        "wall_ms": 6.11,
+        "cpu_s": 0.0,
+        "rss_mb": 6.42,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      }
+    },
+    "A6_cjk_rksj": {
+      "corpeti": {
+        "valid": true,
+        "fid": 99.71126394164115,
+        "wall_ms": 6.36,
+        "cpu_s": 0.0,
+        "rss_mb": 17.37,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 98.7393094966303,
+        "wall_ms": 3.43,
+        "cpu_s": 0.0,
+        "rss_mb": 5.79,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 99.61518102103267,
+        "wall_ms": 4.17,
+        "cpu_s": 0.0,
+        "rss_mb": 11.6,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 99.64656733111187,
+        "wall_ms": 9.42,
+        "cpu_s": 0.0,
+        "rss_mb": 15.16,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.73,
+        "cpu_s": 0.0,
+        "rss_mb": 3.88,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 97.93921616855545,
+        "wall_ms": 4.8,
+        "cpu_s": 0.0,
+        "rss_mb": 5.64,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "A7_gov_form": {
+      "corpeti": {
+        "valid": true,
+        "fid": 95.70669501126716,
+        "wall_ms": 8.15,
+        "cpu_s": 0.0,
+        "rss_mb": 12.6,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": false,
+        "fid": 40.022618867686525,
+        "wall_ms": 4.99,
+        "cpu_s": 0.0,
+        "rss_mb": 5.86,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 93.04535894578044,
+        "wall_ms": 5.14,
+        "cpu_s": 0.0,
+        "rss_mb": 12.8,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 95.28728512323383,
+        "wall_ms": 9.94,
+        "cpu_s": 0.0,
+        "rss_mb": 16.75,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.63,
+        "cpu_s": 0.0,
+        "rss_mb": 3.57,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": false,
+        "fid": 29.153399690679983,
+        "wall_ms": 5.51,
+        "cpu_s": 0.0,
+        "rss_mb": 5.8,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      }
+    },
+    "A7_scribus_dtp": {
+      "corpeti": {
+        "valid": true,
+        "fid": 99.51942428905885,
+        "wall_ms": 5.55,
+        "cpu_s": 0.0,
+        "rss_mb": 11.7,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 93.6549912999069,
+        "wall_ms": 8.98,
+        "cpu_s": 0.0,
+        "rss_mb": 28.94,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 99.50981314803809,
+        "wall_ms": 6.61,
+        "cpu_s": 0.02,
+        "rss_mb": 25.27,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 99.48522215014506,
+        "wall_ms": 9.1,
+        "cpu_s": 0.0,
+        "rss_mb": 20.3,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 2.05,
+        "cpu_s": 0.0,
+        "rss_mb": 3.61,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 85.39935220116656,
+        "wall_ms": 5.65,
+        "cpu_s": 0.0,
+        "rss_mb": 5.98,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "A8_pdf20_brotli": {
+      "corpeti": {
+        "valid": true,
+        "fid": 79.12092166258576,
+        "wall_ms": 17.95,
+        "cpu_s": 0.04,
+        "rss_mb": 26.7,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.35,
+        "cpu_s": 0.0,
+        "rss_mb": 2.63,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 3.24,
+        "cpu_s": 0.0,
+        "rss_mb": 5.34,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 4.24,
+        "cpu_s": 0.0,
+        "rss_mb": 6.22,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.38,
+        "cpu_s": 0.0,
+        "rss_mb": 3.51,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.58,
+        "cpu_s": 0.0,
+        "rss_mb": 3.88,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "A9_pdfbox_fuzzed": {
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 2.83,
+        "cpu_s": 0.0,
+        "rss_mb": 10.43,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.11,
+        "cpu_s": 0.0,
+        "rss_mb": 2.73,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.54,
+        "cpu_s": 0.0,
+        "rss_mb": 4.26,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 7.34,
+        "cpu_s": 0.0,
+        "rss_mb": 12.55,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.69,
+        "cpu_s": 0.0,
+        "rss_mb": 3.72,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 4.67,
+        "cpu_s": 0.0,
+        "rss_mb": 5.5,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "A10_skia_export": {
+      "corpeti": {
+        "valid": true,
+        "fid": 99.20963637485463,
+        "wall_ms": 63.0,
+        "cpu_s": 0.14,
+        "rss_mb": 149.42,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 11.98,
+        "cpu_s": 0.01,
+        "rss_mb": 18.3,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 99.23181203927139,
+        "wall_ms": 383.78,
+        "cpu_s": 0.41,
+        "rss_mb": 134.62,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 96.87868315131102,
+        "wall_ms": 86.58,
+        "cpu_s": 0.08,
+        "rss_mb": 93.15,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 4.69,
+        "cpu_s": 0.0,
+        "rss_mb": 9.23,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 9.52,
+        "cpu_s": 0.0,
+        "rss_mb": 17.21,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "B01_flate_predictor": {
+      "corpeti": {
+        "valid": true,
+        "fid": 98.61067509869528,
+        "wall_ms": 19.74,
+        "cpu_s": 0.02,
+        "rss_mb": 24.3,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 99.89299691174487,
+        "wall_ms": 14.52,
+        "cpu_s": 0.02,
+        "rss_mb": 23.96,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 99.30853502456114,
+        "wall_ms": 64.24,
+        "cpu_s": 0.1,
+        "rss_mb": 110.34,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 99.69161323763926,
+        "wall_ms": 12.63,
+        "cpu_s": 0.0,
+        "rss_mb": 18.75,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 99.23761426529873,
+        "wall_ms": 21.9,
+        "cpu_s": 0.05,
+        "rss_mb": 29.64,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 99.2625275863859,
+        "wall_ms": 45.62,
+        "cpu_s": 0.03,
+        "rss_mb": 18.77,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "B02_pagetree_20k": {
+      "corpeti": {
+        "valid": true,
+        "fid": 99.86387326188593,
+        "wall_ms": 7.43,
+        "cpu_s": 0.0,
+        "rss_mb": 17.34,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 93.50219498548,
+        "wall_ms": 5.55,
+        "cpu_s": 0.0,
+        "rss_mb": 8.75,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 99.23481373833415,
+        "wall_ms": 6.72,
+        "cpu_s": 0.02,
+        "rss_mb": 23.68,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 99.28291292293936,
+        "wall_ms": 21.65,
+        "cpu_s": 0.02,
+        "rss_mb": 33.45,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.6,
+        "cpu_s": 0.0,
+        "rss_mb": 3.54,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 89.78766298639376,
+        "wall_ms": 35.07,
+        "cpu_s": 0.03,
+        "rss_mb": 37.0,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "B03_ops_state": {
+      "corpeti": {
+        "valid": true,
+        "fid": 98.45162067852395,
+        "wall_ms": 16.64,
+        "cpu_s": 0.05,
+        "rss_mb": 31.3,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 98.44570828458698,
+        "wall_ms": 26.01,
+        "cpu_s": 0.02,
+        "rss_mb": 7.67,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 98.44592482747383,
+        "wall_ms": 26.44,
+        "cpu_s": 0.13,
+        "rss_mb": 31.73,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 98.4394370058317,
+        "wall_ms": 28.06,
+        "cpu_s": 0.02,
+        "rss_mb": 31.88,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 98.44592482747383,
+        "wall_ms": 25.22,
+        "cpu_s": 0.22,
+        "rss_mb": 11.27,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 98.46954864101517,
+        "wall_ms": 208.04,
+        "cpu_s": 0.19,
+        "rss_mb": 10.04,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "B04_paths_curves": {
+      "corpeti": {
+        "valid": true,
+        "fid": 96.2778375317679,
+        "wall_ms": 18.8,
+        "cpu_s": 0.1,
+        "rss_mb": 35.54,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 96.21153166515303,
+        "wall_ms": 144.25,
+        "cpu_s": 0.15,
+        "rss_mb": 7.91,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 96.16077697611868,
+        "wall_ms": 43.34,
+        "cpu_s": 0.38,
+        "rss_mb": 33.86,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 95.43712657804345,
+        "wall_ms": 43.51,
+        "cpu_s": 0.04,
+        "rss_mb": 27.31,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 96.25936585274557,
+        "wall_ms": 47.29,
+        "cpu_s": 0.5,
+        "rss_mb": 13.5,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 96.41140871687517,
+        "wall_ms": 252.52,
+        "cpu_s": 0.24,
+        "rss_mb": 10.09,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "B05_strokes_dashes": {
+      "corpeti": {
+        "valid": true,
+        "fid": 93.62132650199884,
+        "wall_ms": 21.86,
+        "cpu_s": 0.15,
+        "rss_mb": 44.73,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 60.78139177967279,
+        "wall_ms": 56.9,
+        "cpu_s": 0.05,
+        "rss_mb": 7.26,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 93.02040385850138,
+        "wall_ms": 52.58,
+        "cpu_s": 0.41,
+        "rss_mb": 40.04,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 92.702415488072,
+        "wall_ms": 60.91,
+        "cpu_s": 0.06,
+        "rss_mb": 24.3,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 92.89486279141181,
+        "wall_ms": 108.9,
+        "cpu_s": 1.84,
+        "rss_mb": 12.18,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 92.5612621355621,
+        "wall_ms": 420.16,
+        "cpu_s": 0.41,
+        "rss_mb": 10.35,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "B06_clip_trans": {
+      "corpeti": {
+        "valid": true,
+        "fid": 99.5838391822135,
+        "wall_ms": 7.93,
+        "cpu_s": 0.02,
+        "rss_mb": 20.15,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 99.28367952749593,
+        "wall_ms": 23.63,
+        "cpu_s": 0.1,
+        "rss_mb": 21.11,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 99.01550597782105,
+        "wall_ms": 8.68,
+        "cpu_s": 0.06,
+        "rss_mb": 28.07,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 98.85747193013628,
+        "wall_ms": 27.41,
+        "cpu_s": 0.02,
+        "rss_mb": 14.58,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 99.38559988275759,
+        "wall_ms": 8.91,
+        "cpu_s": 0.02,
+        "rss_mb": 15.97,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 98.33848603537993,
+        "wall_ms": 25.5,
+        "cpu_s": 0.02,
+        "rss_mb": 10.95,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "B07_images_rot": {
+      "corpeti": {
+        "valid": true,
+        "fid": 98.57465481375398,
+        "wall_ms": 9.95,
+        "cpu_s": 0.02,
+        "rss_mb": 19.6,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 99.12092104752044,
+        "wall_ms": 29.3,
+        "cpu_s": 0.08,
+        "rss_mb": 13.8,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 98.5894277641426,
+        "wall_ms": 56.15,
+        "cpu_s": 0.12,
+        "rss_mb": 66.79,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 95.95890890792604,
+        "wall_ms": 26.29,
+        "cpu_s": 0.02,
+        "rss_mb": 18.93,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 98.54028465111651,
+        "wall_ms": 33.58,
+        "cpu_s": 0.47,
+        "rss_mb": 12.67,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 98.57977322555061,
+        "wall_ms": 56.61,
+        "cpu_s": 0.04,
+        "rss_mb": 12.87,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "B08_tiling_pattern": {
+      "corpeti": {
+        "valid": true,
+        "fid": 78.94138507770627,
+        "wall_ms": 8.77,
+        "cpu_s": 0.03,
+        "rss_mb": 13.91,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 56.34342427333863,
+        "wall_ms": 82.09,
+        "cpu_s": 1.2,
+        "rss_mb": 7.63,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 79.02368621246423,
+        "wall_ms": 10.69,
+        "cpu_s": 0.09,
+        "rss_mb": 25.61,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 79.66800826094851,
+        "wall_ms": 12.65,
+        "cpu_s": 0.0,
+        "rss_mb": 14.14,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 79.01909780222842,
+        "wall_ms": 6.75,
+        "cpu_s": 0.03,
+        "rss_mb": 12.01,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 78.95487146965857,
+        "wall_ms": 56.31,
+        "cpu_s": 0.05,
+        "rss_mb": 9.86,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "B09_mesh_shading": {
+      "corpeti": {
+        "valid": true,
+        "fid": 98.07709010896374,
+        "wall_ms": 16.38,
+        "cpu_s": 0.04,
+        "rss_mb": 84.1,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 98.24662685323318,
+        "wall_ms": 17.02,
+        "cpu_s": 0.04,
+        "rss_mb": 21.85,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 98.14149595710148,
+        "wall_ms": 30.92,
+        "cpu_s": 0.29,
+        "rss_mb": 111.07,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 98.17404337790822,
+        "wall_ms": 10.74,
+        "cpu_s": 0.0,
+        "rss_mb": 18.0,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 97.90363589484039,
+        "wall_ms": 33.21,
+        "cpu_s": 0.07,
+        "rss_mb": 35.65,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 93.78684945937216,
+        "wall_ms": 24.21,
+        "cpu_s": 0.01,
+        "rss_mb": 9.58,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "B10_ps_func": {
+      "corpeti": {
+        "valid": true,
+        "fid": 99.30999192986249,
+        "wall_ms": 7.07,
+        "cpu_s": 0.04,
+        "rss_mb": 21.0,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 99.30152200562719,
+        "wall_ms": 19.36,
+        "cpu_s": 0.14,
+        "rss_mb": 25.79,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 99.30217581954206,
+        "wall_ms": 7.79,
+        "cpu_s": 0.05,
+        "rss_mb": 36.41,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 99.07821652947264,
+        "wall_ms": 12.51,
+        "cpu_s": 0.03,
+        "rss_mb": 22.55,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 99.30217581954206,
+        "wall_ms": 7.78,
+        "cpu_s": 0.06,
+        "rss_mb": 13.89,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 99.6208952679994,
+        "wall_ms": 14.85,
+        "cpu_s": 0.13,
+        "rss_mb": 8.64,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "B11_typography": {
+      "corpeti": {
+        "valid": true,
+        "fid": 88.66356985152002,
+        "wall_ms": 10.59,
+        "cpu_s": 0.01,
+        "rss_mb": 16.23,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": false,
+        "fid": 8.074612408706317,
+        "wall_ms": 15.92,
+        "cpu_s": 0.01,
+        "rss_mb": 6.91,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 69.32050646066892,
+        "wall_ms": 14.39,
+        "cpu_s": 0.03,
+        "rss_mb": 26.81,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 85.8986389117748,
+        "wall_ms": 14.56,
+        "cpu_s": 0.01,
+        "rss_mb": 16.16,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.57,
+        "cpu_s": 0.0,
+        "rss_mb": 3.69,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": false,
+        "fid": 1.177430771809032,
+        "wall_ms": 21.02,
+        "cpu_s": 0.01,
+        "rss_mb": 10.2,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      }
+    },
+    "B12_cairo_mixed": {
+      "corpeti": {
+        "valid": true,
+        "fid": 98.43565256852754,
+        "wall_ms": 10.83,
+        "cpu_s": 0.05,
+        "rss_mb": 28.13,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "valid": false,
+        "fid": 33.932570275797794,
+        "wall_ms": 46.37,
+        "cpu_s": 0.33,
+        "rss_mb": 39.53,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false,
+        "rejected_low_fid": true
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 98.81911403839977,
+        "wall_ms": 11.92,
+        "cpu_s": 0.08,
+        "rss_mb": 52.7,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 98.18959148344545,
+        "wall_ms": 37.17,
+        "cpu_s": 0.03,
+        "rss_mb": 36.07,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 3.43,
+        "cpu_s": 0.0,
+        "rss_mb": 4.52,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 71.95785637932843,
+        "wall_ms": 31.93,
+        "cpu_s": 0.03,
+        "rss_mb": 10.45,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    }
+  },
+  "conf_data": {
+    "C_base_devicergb": {
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.12,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 4.68,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.3,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.88,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.12,
+        "rc": 0
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.46,
+        "rc": 0
+      }
+    },
+    "C_capa_oculta": {
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 3.55,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.45,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 9.41,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 0.00260483738350554,
+        "wall_ms": 5.92,
+        "rc": 0
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 0.00260483738350554,
+        "wall_ms": 7.71,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 7.0,
+        "rc": 0
+      }
+    },
+    "C_color_devicen": {
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.97,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 8.52,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.7,
+        "rc": 1
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 0.007912791928932997,
+        "wall_ms": 6.12,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.46,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 4.11,
+        "rc": 0
+      }
+    },
+    "C_color_indexed": {
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 8.49,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.68,
+        "rc": 1
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.54,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.63,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 4.5,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.23,
+        "rc": 0
+      }
+    },
+    "C_color_lab": {
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.72,
+        "rc": 1
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 0.013791285610062482,
+        "wall_ms": 4.17,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.03,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 3.92,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 4.61,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 95.65287378360613,
+        "wall_ms": 8.82,
+        "rc": 0
+      }
+    },
+    "C_color_separation": {
+      "anacleto": {
+        "valid": true,
+        "fid": 0.015412014199765478,
+        "wall_ms": 4.69,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.57,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 4.52,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.07,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 8.73,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.67,
+        "rc": 1
+      }
+    },
+    "C_filtro_ascii85": {
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.52,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 4.13,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 7.12,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.79,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.81,
+        "rc": 1
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.45,
+        "rc": 0
+      }
+    },
+    "C_filtro_asciihex": {
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 4.41,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.09,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.73,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.54,
+        "rc": 1
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 4.31,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.34,
+        "rc": 0
+      }
+    },
+    "C_filtro_ccitt": {
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 61.10145941859446,
+        "wall_ms": 12.87,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 99.78348080976576,
+        "wall_ms": 9.14,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.68,
+        "rc": 1
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 7.590331102515235,
+        "wall_ms": 5.21,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 61.005485798309145,
+        "wall_ms": 6.67,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 61.04365184156655,
+        "wall_ms": 5.36,
+        "rc": 0
+      }
+    },
+    "C_filtro_dct": {
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.43,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.83,
+        "rc": 1
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 0.0032530471172671233,
+        "wall_ms": 5.31,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.06,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 4.77,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.8,
+        "rc": 0
+      }
+    },
+    "C_filtro_flate_pred": {
+      "galgo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.58,
+        "rc": 0
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 19.21,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.12,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 4.9,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.16,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.47,
+        "rc": 0
+      }
+    },
+    "C_filtro_lzw": {
+      "anacleto": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.64,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.83,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.08,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.14,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 8.3,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.67,
+        "rc": 1
+      }
+    },
+    "C_filtro_rle": {
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.51,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 4.24,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.6,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 8.76,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.7,
+        "rc": 1
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.82,
+        "rc": 0
+      }
+    },
+    "C_form_xobject": {
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.65,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.77,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 8.5,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 4.99,
+        "rc": 0
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.91,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.15,
+        "rc": 0
+      }
+    },
+    "C_fuente_cff": {
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 7.08,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 8.34,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.65,
+        "rc": 1
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 0.48146417073081993,
+        "wall_ms": 8.63,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.92,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 4.79,
+        "rc": 0
+      }
+    },
+    "C_fuente_truetype": {
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.27,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.54,
+        "rc": 1
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 11.81,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 7.08,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.6,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.38,
+        "rc": 0
+      }
+    },
+    "C_fuente_type0": {
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.67,
+        "rc": 1
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 0.06326456562512754,
+        "wall_ms": 7.87,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.8,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.41,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.48,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 8.62,
+        "rc": 0
+      }
+    },
+    "C_fuente_type1": {
+      "anacleto": {
+        "valid": true,
+        "fid": 0.21839525281745412,
+        "wall_ms": 7.27,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.9,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 4.03,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.71,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.08,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.55,
+        "rc": 1
+      }
+    },
+    "C_fuente_type3": {
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.07,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 3.49,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.11,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 8.38,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.74,
+        "rc": 1
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 0.3699334818670591,
+        "wall_ms": 8.55,
+        "rc": 0
+      }
+    },
+    "C_imagen_inline": {
+      "boquitapdf": {
+        "valid": true,
+        "fid": 94.76847891145145,
+        "wall_ms": 5.28,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.79,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 8.95,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.6,
+        "rc": 1
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 33.5,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 7.07,
+        "rc": 0
+      }
+    },
+    "C_patron_sombreado": {
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.32,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.24,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.38,
+        "rc": 0
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 0.03748858199723785,
+        "wall_ms": 5.0,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.72,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 7.16,
+        "rc": 0
+      }
+    },
+    "C_patron_teselado": {
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 8.27,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.32,
+        "rc": 0
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.9,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.59,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 4.49,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 8.17,
+        "rc": 0
+      }
+    },
+    "C_sombra_axial": {
+      "galgo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 4.69,
+        "rc": 0
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 8.62,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.83,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 11.83,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.71,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.21,
+        "rc": 0
+      }
+    },
+    "C_sombra_radial": {
+      "anacleto": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 21.69,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 7.78,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 15.59,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 7.99,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 9.61,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.55,
+        "rc": 0
+      }
+    },
+    "C_sombra_type1": {
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.68,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 12.47,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 8.35,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 11.85,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.99,
+        "rc": 0
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.16,
+        "rc": 0
+      }
+    },
+    "C_sombra_type4": {
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 13.09,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 41.74,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 19.63,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 45.55,
+        "rc": 0
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 99.68494179566159,
+        "wall_ms": 19.07,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 21.09,
+        "rc": 0
+      }
+    },
+    "C_sombra_type5": {
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 39.55,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 17.37,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 43.44,
+        "rc": 0
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 99.59194593097556,
+        "wall_ms": 27.71,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 20.77,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 8.98,
+        "rc": 0
+      }
+    },
+    "C_sombra_type6": {
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 18.6,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.54,
+        "rc": 1
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 0.006336070607455965,
+        "wall_ms": 3.93,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 48.45,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 13.87,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 42.95,
+        "rc": 0
+      }
+    },
+    "C_sombra_type7": {
+      "galgo": {
+        "valid": false,
+        "fid": 0.0,
+        "wall_ms": 1.73,
+        "rc": 1
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 0.024036947641951408,
+        "wall_ms": 5.77,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 50.91,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 99.34328587922761,
+        "wall_ms": 13.63,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 38.63,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 18.78,
+        "rc": 0
+      }
+    },
+    "C_trans_alpha": {
+      "anacleto": {
+        "valid": true,
+        "fid": 0.35371135177918656,
+        "wall_ms": 9.93,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.07,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 4.64,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 97.80228718368816,
+        "wall_ms": 5.78,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.94,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 97.80228718368816,
+        "wall_ms": 5.5,
+        "rc": 0
+      }
+    },
+    "C_trans_grupo": {
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.77,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.18,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 8.35,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.28,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 4.72,
+        "rc": 0
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.96,
+        "rc": 0
+      }
+    },
+    "C_trans_multiply": {
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 13.99,
+        "rc": 0
+      },
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 6.58,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 97.80228718368816,
+        "wall_ms": 10.28,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.41,
+        "rc": 0
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 1.0508658683742564,
+        "wall_ms": 6.94,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 7.78,
+        "rc": 0
+      }
+    },
+    "C_trans_softmask": {
+      "pdfinitivo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 10.53,
+        "rc": 0
+      },
+      "centollo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 12.46,
+        "rc": 0
+      },
+      "galgo": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 5.65,
+        "rc": 0
+      },
+      "anacleto": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 12.81,
+        "rc": 0
+      },
+      "corpeti": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 8.49,
+        "rc": 0
+      },
+      "boquitapdf": {
+        "valid": true,
+        "fid": 100.0,
+        "wall_ms": 11.79,
+        "rc": 0
+      }
+    }
+  },
+  "host_data": {
+    "H_ancho_gigante": {
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 4.68,
+        "rss_mb": 14.08,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 3.89,
+        "rss_mb": 6.85,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "survived": true,
+        "wall_ms": 4.48,
+        "rss_mb": 13.62,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "survived": false,
+        "wall_ms": 10010.71,
+        "rss_mb": 0.0,
+        "rc": -9,
+        "timed_out": true,
+        "crashed": false
+      },
+      "galgo": {
+        "survived": true,
+        "wall_ms": 2.46,
+        "rss_mb": 3.69,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 6.11,
+        "rss_mb": 5.95,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "H_arbol_ciclo": {
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 3.56,
+        "rss_mb": 6.39,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "survived": true,
+        "wall_ms": 3.63,
+        "rss_mb": 10.89,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "survived": true,
+        "wall_ms": 8.51,
+        "rss_mb": 13.79,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "survived": true,
+        "wall_ms": 1.37,
+        "rss_mb": 3.33,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 5.89,
+        "rss_mb": 6.26,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 4.62,
+        "rss_mb": 12.68,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "H_arbol_hondo": {
+      "pdfinitivo": {
+        "survived": true,
+        "wall_ms": 3.71,
+        "rss_mb": 11.11,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "survived": true,
+        "wall_ms": 31.13,
+        "rss_mb": 19.08,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "survived": true,
+        "wall_ms": 40.67,
+        "rss_mb": 31.23,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 29.04,
+        "rss_mb": 45.83,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 18.45,
+        "rss_mb": 25.39,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 26.76,
+        "rss_mb": 12.17,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "H_bomba_flate": {
+      "centollo": {
+        "survived": false,
+        "wall_ms": 3422.5,
+        "rss_mb": 4105.2,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "survived": false,
+        "wall_ms": 2187.26,
+        "rss_mb": 5570.63,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "survived": false,
+        "wall_ms": 2322.68,
+        "rss_mb": 3077.82,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 2245.53,
+        "rss_mb": 405.8,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 114.0,
+        "rss_mb": 1050.8,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "survived": false,
+        "wall_ms": 1351.47,
+        "rss_mb": 3078.94,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "H_ccitt_gigante": {
+      "galgo": {
+        "survived": true,
+        "wall_ms": 1.8,
+        "rss_mb": 3.7,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 5.43,
+        "rss_mb": 5.95,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 4.07,
+        "rss_mb": 13.58,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 2.87,
+        "rss_mb": 6.7,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "survived": false,
+        "wall_ms": 153.27,
+        "rss_mb": 4.41,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": true
+      },
+      "centollo": {
+        "survived": false,
+        "wall_ms": 105.28,
+        "rss_mb": 6.68,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": true
+      }
+    },
+    "H_clip_hondo": {
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 19.3,
+        "rss_mb": 80.19,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 29.28,
+        "rss_mb": 80.98,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 1215.62,
+        "rss_mb": 39.65,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "survived": true,
+        "wall_ms": 336.64,
+        "rss_mb": 86.88,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "survived": true,
+        "wall_ms": 62.68,
+        "rss_mb": 24.43,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "survived": true,
+        "wall_ms": 18.81,
+        "rss_mb": 42.56,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "H_cmap_enorme": {
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 12.2,
+        "rss_mb": 14.41,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 3.98,
+        "rss_mb": 7.03,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "survived": true,
+        "wall_ms": 51.1,
+        "rss_mb": 130.18,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "survived": true,
+        "wall_ms": 7.78,
+        "rss_mb": 14.72,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "survived": true,
+        "wall_ms": 1.45,
+        "rss_mb": 3.37,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 5.74,
+        "rss_mb": 6.11,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "H_contenidos_pegados": {
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 3.02,
+        "rss_mb": 6.26,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "survived": true,
+        "wall_ms": 3.81,
+        "rss_mb": 13.98,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "survived": true,
+        "wall_ms": 5.6,
+        "rss_mb": 13.61,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "survived": true,
+        "wall_ms": 3.23,
+        "rss_mb": 11.42,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 6.12,
+        "rss_mb": 8.29,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 4.54,
+        "rss_mb": 12.79,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "H_flate_roto": {
+      "pdfinitivo": {
+        "survived": true,
+        "wall_ms": 3.48,
+        "rss_mb": 13.92,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "survived": true,
+        "wall_ms": 7.87,
+        "rss_mb": 13.85,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "survived": true,
+        "wall_ms": 1.51,
+        "rss_mb": 3.52,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 4.44,
+        "rss_mb": 5.79,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 4.07,
+        "rss_mb": 12.05,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 3.56,
+        "rss_mb": 6.86,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "H_funcion_enorme": {
+      "centollo": {
+        "survived": true,
+        "wall_ms": 16.53,
+        "rss_mb": 15.97,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "survived": true,
+        "wall_ms": 15.24,
+        "rss_mb": 13.25,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 33.11,
+        "rss_mb": 10.68,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 15.31,
+        "rss_mb": 28.24,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 20.55,
+        "rss_mb": 30.96,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "survived": true,
+        "wall_ms": 14.64,
+        "rss_mb": 34.71,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "H_guion_q": {
+      "galgo": {
+        "survived": true,
+        "wall_ms": 15.49,
+        "rss_mb": 20.15,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 3.69,
+        "rss_mb": 6.72,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 13.15,
+        "rss_mb": 17.24,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 5.42,
+        "rss_mb": 7.01,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "survived": false,
+        "wall_ms": 559.89,
+        "rss_mb": 3146.32,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "survived": true,
+        "wall_ms": 22.01,
+        "rss_mb": 14.68,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "H_indice_desborde": {
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 6.73,
+        "rss_mb": 6.26,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 5.67,
+        "rss_mb": 12.48,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 1.51,
+        "rss_mb": 2.57,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "survived": true,
+        "wall_ms": 4.54,
+        "rss_mb": 11.88,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "survived": true,
+        "wall_ms": 5.16,
+        "rss_mb": 13.32,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "survived": true,
+        "wall_ms": 4.01,
+        "rss_mb": 11.07,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "H_indice_signo": {
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 2.41,
+        "rss_mb": 4.58,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 1.08,
+        "rss_mb": 2.57,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "survived": true,
+        "wall_ms": 1.45,
+        "rss_mb": 4.02,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "survived": true,
+        "wall_ms": 2.15,
+        "rss_mb": 5.12,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "survived": true,
+        "wall_ms": 1.25,
+        "rss_mb": 3.33,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 1.13,
+        "rss_mb": 2.43,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "H_jpeg_sin_huffman": {
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 3.85,
+        "rss_mb": 6.54,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "survived": true,
+        "wall_ms": 1.74,
+        "rss_mb": 4.57,
+        "rc": 101,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "survived": true,
+        "wall_ms": 5.92,
+        "rss_mb": 14.14,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "survived": true,
+        "wall_ms": 1.49,
+        "rss_mb": 3.72,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 5.49,
+        "rss_mb": 5.95,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 4.12,
+        "rss_mb": 14.2,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "H_longitud_enorme": {
+      "pdfinitivo": {
+        "survived": true,
+        "wall_ms": 3.63,
+        "rss_mb": 14.31,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "survived": true,
+        "wall_ms": 8.16,
+        "rss_mb": 13.82,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "survived": true,
+        "wall_ms": 1.55,
+        "rss_mb": 3.43,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 3.18,
+        "rss_mb": 6.26,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 4.76,
+        "rss_mb": 13.01,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 3.62,
+        "rss_mb": 6.64,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "H_longitud_propia": {
+      "centollo": {
+        "survived": true,
+        "wall_ms": 5.27,
+        "rss_mb": 13.33,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "survived": true,
+        "wall_ms": 1.45,
+        "rss_mb": 3.55,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 6.09,
+        "rss_mb": 9.06,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 3.51,
+        "rss_mb": 14.64,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 2.96,
+        "rss_mb": 6.7,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "survived": true,
+        "wall_ms": 4.64,
+        "rss_mb": 20.35,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "H_nombre_largo": {
+      "galgo": {
+        "survived": true,
+        "wall_ms": 4.39,
+        "rss_mb": 11.43,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 5.16,
+        "rss_mb": 6.73,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 4.01,
+        "rss_mb": 12.88,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 2.91,
+        "rss_mb": 6.43,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "survived": true,
+        "wall_ms": 4.42,
+        "rss_mb": 14.8,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "survived": true,
+        "wall_ms": 6.59,
+        "rss_mb": 13.55,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "H_objeto_circular": {
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 5.78,
+        "rss_mb": 6.27,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 4.49,
+        "rss_mb": 12.43,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 3.08,
+        "rss_mb": 6.54,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "survived": true,
+        "wall_ms": 4.07,
+        "rss_mb": 15.17,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "survived": true,
+        "wall_ms": 5.29,
+        "rss_mb": 13.74,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "survived": true,
+        "wall_ms": 4.24,
+        "rss_mb": 11.36,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "H_prev_bucle": {
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 4.45,
+        "rss_mb": 12.27,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 3.77,
+        "rss_mb": 6.57,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "survived": true,
+        "wall_ms": 3.98,
+        "rss_mb": 13.94,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "survived": true,
+        "wall_ms": 8.0,
+        "rss_mb": 13.94,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "survived": true,
+        "wall_ms": 3.5,
+        "rss_mb": 9.79,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 5.72,
+        "rss_mb": 6.26,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "H_ps4_pila": {
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 16.22,
+        "rss_mb": 27.29,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "survived": true,
+        "wall_ms": 6.43,
+        "rss_mb": 31.76,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "survived": true,
+        "wall_ms": 16.51,
+        "rss_mb": 14.89,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "survived": true,
+        "wall_ms": 1.7,
+        "rss_mb": 3.79,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 4.39,
+        "rss_mb": 5.96,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 4.87,
+        "rss_mb": 13.23,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "H_type3_anidado": {
+      "pdfinitivo": {
+        "survived": true,
+        "wall_ms": 4.95,
+        "rss_mb": 18.18,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "survived": true,
+        "wall_ms": 5.85,
+        "rss_mb": 14.29,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "survived": true,
+        "wall_ms": 1.46,
+        "rss_mb": 3.37,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 6.02,
+        "rss_mb": 6.26,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 5.12,
+        "rss_mb": 12.86,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 15.69,
+        "rss_mb": 53.1,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "H_xobject_recursivo": {
+      "centollo": {
+        "survived": true,
+        "wall_ms": 5.64,
+        "rss_mb": 13.66,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "survived": true,
+        "wall_ms": 1.62,
+        "rss_mb": 3.86,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 1.47,
+        "rss_mb": 3.45,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 4.24,
+        "rss_mb": 11.93,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 15.9,
+        "rss_mb": 68.57,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "survived": true,
+        "wall_ms": 5.81,
+        "rss_mb": 23.96,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "H_xref_negativa": {
+      "galgo": {
+        "survived": true,
+        "wall_ms": 1.51,
+        "rss_mb": 3.27,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 6.09,
+        "rss_mb": 9.07,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 5.1,
+        "rss_mb": 14.83,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 1.2,
+        "rss_mb": 2.57,
+        "rc": 1,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "survived": true,
+        "wall_ms": 4.59,
+        "rss_mb": 20.45,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "survived": true,
+        "wall_ms": 5.53,
+        "rss_mb": 13.55,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    },
+    "H_xrefstm_bucle": {
+      "anacleto": {
+        "survived": true,
+        "wall_ms": 5.37,
+        "rss_mb": 6.26,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "corpeti": {
+        "survived": true,
+        "wall_ms": 3.13,
+        "rss_mb": 12.43,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "boquitapdf": {
+        "survived": true,
+        "wall_ms": 3.48,
+        "rss_mb": 6.57,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "pdfinitivo": {
+        "survived": true,
+        "wall_ms": 4.1,
+        "rss_mb": 15.06,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "centollo": {
+        "survived": true,
+        "wall_ms": 5.5,
+        "rss_mb": 13.64,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      },
+      "galgo": {
+        "survived": true,
+        "wall_ms": 4.04,
+        "rss_mb": 11.34,
+        "rc": 0,
+        "timed_out": false,
+        "crashed": false
+      }
+    }
+  }
+}
