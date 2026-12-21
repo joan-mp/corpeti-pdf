@@ -12,6 +12,7 @@ A living checklist for Corpeti PDF & Markdown — designed to keep the UI calm a
 - [x] Interactive PDF Optional Content Group (**Layers**) panel in left sidebar (`F9`)
 - [x] Markdown **Read**, **Edit**, and live **Split** preview with bidirectional synchronized scrolling & kinetic inertia
 - [x] Native pure-Rust **LaTeX math** renderer (`amsmath`, `mathtools`, `amssymb`, `xcolor`, `cancel`, `physics`, `mhchem`, `siunitx`, and document-wide `\newcommand`/`\def`/`\DeclareMathOperator`)
+- [x] Full-parity **Markdown reader** — local/remote PNG, JPEG & SVG/badge rendering with background cache, full CommonMark + GFM (YAML frontmatter, reference links/images, GitHub/Obsidian callouts, footnotes, collapsible `<details>`, inline HTML & entities, autolinks, definition lists), pure-Rust syntax highlighting + one-click `Copy`, native **Mermaid** diagrams (`flowchart`/`sequenceDiagram`), vector emoji fallback, weighted tables, and active TOC section highlight
 - [x] Linux XDG desktop registration (`Open With…` for PDF and Markdown)
 
 ---

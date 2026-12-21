@@ -4,6 +4,7 @@ use crate::editor::{Editor, EditorFindHit};
 use crate::fling::{reach, Fling};
 use crate::ipc;
 use crate::markdown::{self, Block, FindHit, MdLayout};
+use crate::md_media::ImageStore;
 use crate::paint::*;
 use crate::pinch::Pinch;
 use crate::pool::{Boxes, Key as Part, PageEntry, Pool, Shot, Thumb};
@@ -212,6 +213,11 @@ struct MdDoc {
     layout: Option<MdLayout>,
     read_select: Option<(usize, usize)>,
     find: Option<MdFind>,
+    images: Arc<ImageStore>,
+    img_ver: u64,
+    open_details: HashSet<usize>,
+    details_ver: u64,
+    layout_details_ver: u64,
 }
 
 struct MdFind {
@@ -222,10 +228,11 @@ struct MdFind {
 }
 
 impl MdDoc {
-    fn new(path: Option<PathBuf>, text: String, view: MdView) -> Self {
+    fn new(path: Option<PathBuf>, text: String, view: MdView, tell: Tell) -> Self {
         let blocks = markdown::parse(&text);
         let editor = Editor::new(text);
         let blocks_ver = editor.version();
+        let images = ImageStore::new(Arc::new(move || tell(Event::Wake)));
         MdDoc {
             path,
             editor,
@@ -237,6 +244,11 @@ impl MdDoc {
             layout: None,
             read_select: None,
             find: None,
+            images,
+            img_ver: 0,
+            open_details: HashSet::new(),
+            details_ver: 0,
+            layout_details_ver: 0,
         }
     }
 
@@ -251,10 +263,28 @@ impl MdDoc {
 
     fn ensure_layout(&mut self, fonts: &Fonts, pane_w: f32) -> &MdLayout {
         self.sync_blocks();
-        let need = self.layout.as_ref().is_none_or(|l| (l.width - pane_w).abs() > 0.5 || (l.zoom - self.zoom).abs() > 0.001);
+        let cur_img_ver = self.images.version();
+        let need = self.layout.as_ref().is_none_or(|l| {
+            (l.width - pane_w).abs() > 0.5
+                || (l.zoom - self.zoom).abs() > 0.001
+                || self.img_ver != cur_img_ver
+                || self.layout_details_ver != self.details_ver
+        });
         if need {
             let total_lines = self.editor.line_count();
-            self.layout = Some(MdLayout::build(&self.blocks, fonts, pane_w, self.zoom, total_lines));
+            let base_dir = self.path.as_deref().and_then(Path::parent);
+            self.layout = Some(MdLayout::build_with(
+                &self.blocks,
+                fonts,
+                pane_w,
+                self.zoom,
+                total_lines,
+                Some(&self.images),
+                base_dir,
+                &self.open_details,
+            ));
+            self.img_ver = cur_img_ver;
+            self.layout_details_ver = self.details_ver;
         }
         self.layout.as_ref().unwrap()
     }
@@ -311,6 +341,7 @@ struct SideLook {
     tab: SideTab,
     tab_count: usize,
     layers_hash: u64,
+    active_md_heading: Option<usize>,
 }
 
 pub struct App {
@@ -480,7 +511,7 @@ impl App {
         self.book = None;
         self.mode = Mode::Read;
         let view = if self.logical().0 >= 720.0 { MdView::Split } else { MdView::Edit };
-        self.md = Some(MdDoc::new(None, String::new(), view));
+        self.md = Some(MdDoc::new(None, String::new(), view, self.tell.clone()));
         self.side_scroll = 0.0;
         self.side_tab = SideTab::Outline;
         self.dirty = true;
@@ -490,7 +521,7 @@ impl App {
         self.remember();
         self.halt();
         self.book = None;
-        let mut doc = MdDoc::new(Some(path.clone()), text, MdView::Read);
+        let mut doc = MdDoc::new(Some(path.clone()), text, MdView::Read, self.tell.clone());
         if let Some(s) = self.recent.get(&path) {
             doc.zoom = (s.scale as f32).clamp(0.6, 2.5);
             doc.read_scroll = (s.y as f32).max(0.0);
@@ -2188,7 +2219,11 @@ impl App {
                     let doc_y = (y - r.y) + md.read_scroll;
                     let lx = x - r.x;
                     let lay = md.ensure_layout(fonts, r.w);
-                    if lay.check_at(lx, doc_y).is_some() || lay.link_at(lx, doc_y).is_some() {
+                    if lay.check_at(lx, doc_y).is_some()
+                        || lay.copy_at(lx, doc_y).is_some()
+                        || lay.details_at(lx, doc_y).is_some()
+                        || lay.link_at(lx, doc_y).is_some()
+                    {
                         return CursorIcon::Pointer;
                     }
                 }
@@ -2668,13 +2703,23 @@ impl App {
                 if !middle {
                     let mut open_rel: Option<PathBuf> = None;
                     let mut open_uri: Option<String> = None;
+                    let mut copied_code: Option<String> = None;
                     let mut jumped_slug = false;
                     let mut toggled = false;
                     if let Some(md) = &mut self.md {
                         let doc_y = (y - r.y) + md.read_scroll;
                         let lx = x - r.x;
                         let lay = md.ensure_layout(fonts, r.w);
-                        if let Some(line_idx) = lay.check_at(lx, doc_y) {
+                        if let Some(code) = lay.copy_at(lx, doc_y).map(str::to_string) {
+                            copied_code = Some(code);
+                        } else if let Some(det_id) = lay.details_at(lx, doc_y) {
+                            if !md.open_details.remove(&det_id) {
+                                md.open_details.insert(det_id);
+                            }
+                            md.details_ver = md.details_ver.wrapping_add(1);
+                            md.layout = None;
+                            toggled = true;
+                        } else if let Some(line_idx) = lay.check_at(lx, doc_y) {
                             let mut src = md.editor.text.clone();
                             if markdown::toggle_task_line(&mut src, line_idx) {
                                 md.editor.replace_all(src);
@@ -2684,9 +2729,15 @@ impl App {
                             }
                         } else if let Some(target) = lay.link_at(lx, doc_y).map(str::to_string) {
                             if let Some(slug) = target.strip_prefix('#') {
-                                if let Some(h) = lay.headings.iter().find(|h| h.slug.eq_ignore_ascii_case(slug)) {
+                                let target_y = lay
+                                    .headings
+                                    .iter()
+                                    .find(|h| h.slug.eq_ignore_ascii_case(slug))
+                                    .map(|h| h.y)
+                                    .or_else(|| lay.fn_targets.get(slug).copied());
+                                if let Some(ty) = target_y {
                                     let total = lay.total_h;
-                                    md.read_scroll = h.y.clamp(0.0, (total - r.h).max(0.0));
+                                    md.read_scroll = ty.clamp(0.0, (total - r.h).max(0.0));
                                     jumped_slug = true;
                                 }
                             } else if target.starts_with("http://") || target.starts_with("https://") || target.starts_with("mailto:") {
@@ -2704,7 +2755,10 @@ impl App {
                             md.read_select = None;
                         }
                     }
-                    if let Some(u) = open_uri {
+                    if let Some(code) = copied_code {
+                        self.copied = Some((code, false));
+                        self.show_toast("Copied code");
+                    } else if let Some(u) = open_uri {
                         browse(&u);
                     } else if let Some(p) = open_rel {
                         self.open(&p, "");
@@ -3510,7 +3564,12 @@ impl App {
         let thumbs_ok = !self.sidebar
             || self.active_side_tab() != SideTab::Pages
             || self.book.as_ref().is_none_or(|b| b.pool.thumbs_idle());
-        self.opening.is_none() && self.motion.glide == 0.0 && self.book.as_ref().is_none_or(|b| b.pool.idle()) && thumbs_ok
+        let md_ok = self.md.as_ref().is_none_or(|m| m.images.is_idle());
+        self.opening.is_none()
+            && self.motion.glide == 0.0
+            && self.book.as_ref().is_none_or(|b| b.pool.idle())
+            && thumbs_ok
+            && md_ok
     }
 
     /// Draw the window. Returns whether to go on right away.
@@ -4024,6 +4083,10 @@ impl App {
         } else {
             return;
         };
+        let active_md_heading = self
+            .md
+            .as_ref()
+            .and_then(|md| md.layout.as_ref().and_then(|l| l.active_heading(md.read_scroll)));
         let look = SideLook {
             h,
             k: self.k,
@@ -4035,6 +4098,7 @@ impl App {
             tab,
             tab_count: tabs.len(),
             layers_hash,
+            active_md_heading,
         };
         if self.side_cache.as_ref().is_none_or(|c| c.0 != look) {
             let all = Area::new(0.0, top, w, h - top);
@@ -4122,12 +4186,23 @@ impl App {
                     if y > h {
                         break;
                     }
-                    if look.hover == Some(r) {
+                    let is_active = look.active_md_heading == Some(r);
+                    if is_active {
+                        p.rect(Area::new(6.0, y, w - 12.0, ROW), 6.0, RAISED, 0.72);
+                        p.rect(Area::new(6.0, y + 5.0, 2.5, ROW - 10.0), 1.5, ACCENT, 1.0);
+                    } else if look.hover == Some(r) {
                         p.rect(Area::new(6.0, y, w - 12.0, ROW), 6.0, RAISED, 1.0);
                     }
-                    let x = 12.0 + indent(lvl.saturating_sub(1) as usize);
+                    let x = 14.0 + indent(lvl.saturating_sub(1) as usize);
                     let t = self.fonts.elide(title, 13.0, (w - x - 18.0).max(20.0));
-                    p.text(&t, x, y + ROW / 2.0 + 4.5, 13.0, if lvl <= 1 { TEXT } else { [0xc9, 0xc8, 0xc6] });
+                    let col = if is_active {
+                        ACCENT
+                    } else if lvl <= 1 {
+                        TEXT
+                    } else {
+                        [0xc9, 0xc8, 0xc6]
+                    };
+                    p.text_styled(if is_active { Style::Bold } else { Style::Regular }, &t, x, y + ROW / 2.0 + 4.5, 13.0, col);
                 }
             } else if let Some(b) = &self.book {
                 for (r, &i) in self.rows().iter().enumerate().skip(first) {

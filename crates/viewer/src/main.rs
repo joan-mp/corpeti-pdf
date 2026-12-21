@@ -10,6 +10,8 @@ mod ipc;
 mod markdown;
 mod math;
 mod math_syms;
+mod md_highlight;
+mod md_media;
 mod paint;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 mod pinch;

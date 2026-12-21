@@ -23,6 +23,7 @@ pub enum Style {
     Regular,
     Bold,
     Italic,
+    BoldItalic,
     Mono,
     Math,
     MathItalic,
@@ -42,6 +43,10 @@ const FACES_REGULAR: &[&str] = &[
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/google-noto-vf/NotoSansArabic[wght].ttf",
     "/usr/share/fonts/google-noto-vf/NotoSansHebrew[wght].ttf",
+    "/usr/share/fonts/google-noto-emoji-fonts/NotoEmoji-Regular.ttf",
+    "/usr/share/fonts/google-noto/NotoSansSymbols2-Regular.ttf",
+    "/usr/share/fonts/google-noto-vf/NotoSansSymbols[wght].ttf",
+    "/usr/share/fonts/gdouros-symbola/Symbola.ttf",
 ];
 
 const FACES_BOLD: &[&str] = &[
@@ -62,6 +67,16 @@ const FACES_ITALIC: &[&str] = &[
     "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Oblique.ttf",
     "/System/Library/Fonts/Helvetica.ttc",
     "C:\\Windows\\Fonts\\segoeuii.ttf",
+];
+
+const FACES_BOLD_ITALIC: &[&str] = &[
+    "/usr/share/fonts/liberation-sans-fonts/LiberationSans-BoldItalic.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-BoldOblique.ttf",
+    "/usr/share/fonts/google-noto-vf/NotoSans-Italic[wght].ttf",
+    "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf",
+    "/System/Library/Fonts/Helvetica.ttc",
+    "C:\\Windows\\Fonts\\segoeuiz.ttf",
 ];
 
 const FACES_MONO: &[&str] = &[
@@ -119,7 +134,7 @@ impl FaceStack {
 }
 
 pub struct Fonts {
-    stacks: [FaceStack; 6],
+    stacks: [FaceStack; 7],
     /// Outline at one unit per em, y down, and advance.
     glyphs: RefCell<HashMap<(Style, char), (Option<Path>, f32)>>,
 }
@@ -131,6 +146,7 @@ impl Default for Fonts {
                 FaceStack::new(FACES_REGULAR),
                 FaceStack::new(FACES_BOLD),
                 FaceStack::new(FACES_ITALIC),
+                FaceStack::new(FACES_BOLD_ITALIC),
                 FaceStack::new(FACES_MONO),
                 FaceStack::new(FACES_MATH),
                 FaceStack::new(FACES_MATH_ITALIC),
@@ -168,13 +184,17 @@ impl Fonts {
             Style::Regular => 0,
             Style::Bold => 1,
             Style::Italic => 2,
-            Style::Mono => 3,
-            Style::Math => 4,
-            Style::MathItalic => 5,
+            Style::BoldItalic => 3,
+            Style::Mono => 4,
+            Style::Math => 5,
+            Style::MathItalic => 6,
         }
     }
 
     fn with_style<R>(&self, style: Style, c: char, f: impl FnOnce(&Option<Path>, f32) -> R) -> R {
+        if matches!(c, '\u{FE0E}' | '\u{FE0F}' | '\u{200D}' | '\u{200B}') {
+            return f(&None, 0.0);
+        }
         let mut g = self.glyphs.borrow_mut();
         let e = g.entry((style, c)).or_insert_with(|| {
             let primary = &self.stacks[Self::stack_idx(style)];
@@ -205,6 +225,10 @@ impl Fonts {
 
     pub fn char_width(&self, style: Style, c: char, size: f32) -> f32 {
         self.with_style(style, c, |_, w| w * size)
+    }
+
+    pub fn outline(&self, style: Style, c: char) -> Option<Path> {
+        self.with_style(style, c, |p, _| p.clone())
     }
 
     pub fn width_styled(&self, style: Style, s: &str, size: f32) -> f32 {
@@ -394,6 +418,22 @@ impl<'a> Painter<'a> {
             let stroke = Stroke { width: 1.8, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
             self.pix.stroke_path(&p, &paint(c, 1.0), &stroke, self.to_px(), None);
         }
+    }
+
+    /// Composite a premultiplied `Pixmap` scaled to `dst` (`[x, y, w, h]` in logical px) onto `self`.
+    pub fn draw_pixmap(&mut self, pix: &Pixmap, dst: Area) {
+        if pix.width() == 0 || pix.height() == 0 || dst.w <= 0.0 || dst.h <= 0.0 {
+            return;
+        }
+        let sx = dst.w / pix.width() as f32;
+        let sy = dst.h / pix.height() as f32;
+        let t = Transform::from_scale(sx, sy).post_translate(dst.x, dst.y).post_concat(self.to_px());
+        let paint = tiny_skia::PixmapPaint {
+            opacity: 1.0,
+            blend_mode: tiny_skia::BlendMode::SourceOver,
+            quality: tiny_skia::FilterQuality::Bilinear,
+        };
+        self.pix.draw_pixmap(0, 0, pix.as_ref(), &paint, t, None);
     }
 
     /// Text in the middle of an area.

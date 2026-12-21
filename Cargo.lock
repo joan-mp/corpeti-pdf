@@ -354,6 +354,7 @@ dependencies = [
  "corpeti-core",
  "memmap2",
  "parking_lot",
+ "png",
  "rayon",
  "smithay-clipboard",
  "softbuffer",
