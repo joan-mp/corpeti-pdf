@@ -262,8 +262,9 @@ impl Document {
             functions: Default::default(),
             pages: PageTree::default(),
         };
-        // A catalog or its /Pages root that doesn't resolve means a lying xref: repair.
-        if !doc.catalog().and_then(|c| c.get("Pages").map(|p| doc.resolve(p).as_dict().is_some())).unwrap_or(false) && !repaired {
+        // A catalog that doesn't resolve means a lying xref: repair (wait until
+        // after decryption is initialized if the document is encrypted).
+        if doc.trailer.get("Encrypt").is_none() && !doc.catalog().and_then(|c| c.get("Pages").map(|p| doc.resolve(p).as_dict().is_some())).unwrap_or(false) && !repaired {
             doc.do_repair();
         }
         if let Some(enc) = doc.trailer.get("Encrypt").cloned() {
@@ -287,6 +288,9 @@ impl Document {
                     Err(e) => return Err(Error::Encrypted(e)),
                 }
             }
+        }
+        if !doc.catalog().and_then(|c| c.get("Pages").map(|p| doc.resolve(p).as_dict().is_some())).unwrap_or(false) && !repaired {
+            doc.do_repair();
         }
         let doc = Arc::new(doc);
         let t1 = std::time::Instant::now();
@@ -398,8 +402,9 @@ impl Document {
                 }
             },
             Some(Entry::InStream { stream, index }) => {
+                let can_repair = self.crypt.is_some() || self.trailer.get("Encrypt").is_none();
                 let Some(stm) = self.objstm(stream) else {
-                    if self.do_repair() {
+                    if can_repair && self.do_repair() {
                         return self.load(num);
                     }
                     return Ok(Object::Null);
@@ -407,7 +412,7 @@ impl Document {
                 match stm.find(num, index) {
                     Some(pos) => Ok(stm.parse_at(pos)),
                     None => {
-                        if self.do_repair() {
+                        if can_repair && self.do_repair() {
                             return self.load(num);
                         }
                         Ok(Object::Null)
