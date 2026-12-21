@@ -805,8 +805,8 @@ pub struct MdLayout {
     /// Concatenated plain text of visible runs for selection, copy, and search.
     pub plain: String,
     cmds: Vec<DrawCmd>,
-    /// Line index -> document y coordinate for scroll sync.
-    pub line_y: Vec<(usize, f32)>,
+    /// Strictly monotonic `(source_line_frac, preview_y)` anchors for O(log N) bidirectional split scroll sync.
+    pub anchors: Vec<(f32, f32)>,
 }
 
 const HEADING_INK: Rgb = [0xf5, 0xf3, 0xee];
@@ -819,16 +819,17 @@ const TABLE_ALT_BG: Rgb = [0x20, 0x21, 0x26];
 const INLINE_CODE_BG: Rgb = [0x2b, 0x2d, 0x35];
 
 impl MdLayout {
-    pub fn build(blocks: &[Block], fonts: &Fonts, pane_w: f32, zoom: f32) -> Self {
+    pub fn build(blocks: &[Block], fonts: &Fonts, pane_w: f32, zoom: f32, total_lines: usize) -> Self {
         let zoom = zoom.clamp(0.6, 2.5);
         let pad_x = (pane_w * 0.06).clamp(20.0, 48.0);
         let col_w = (pane_w - pad_x * 2.0).clamp(180.0, 740.0 * zoom.sqrt());
         let x0 = ((pane_w - col_w) / 2.0).max(pad_x);
+        let top_pad = 28.0 * zoom;
 
         let mut b = Builder {
             fonts,
             zoom,
-            y: 28.0 * zoom,
+            y: top_pad,
             headings: Vec::new(),
             links: Vec::new(),
             checks: Vec::new(),
@@ -838,7 +839,23 @@ impl MdLayout {
             macros: MacroEnv::default(),
         };
         b.layout_blocks(blocks, x0, col_w, false);
+        let content_end_y = (b.y - top_pad).max(0.0);
         b.y += 48.0 * zoom;
+
+        // Build strictly monotonic (line_frac, preview_scroll_y) anchors for sub-ms bidirectional sync.
+        let mut anchors: Vec<(f32, f32)> = Vec::with_capacity(b.line_y.len() + 2);
+        anchors.push((0.0, 0.0));
+        for &(ln, y) in &b.line_y {
+            let lf = ln as f32;
+            let sy = (y - top_pad).max(0.0);
+            let last = *anchors.last().unwrap();
+            if lf > last.0 + 1e-3 && sy > last.1 + 1e-3 {
+                anchors.push((lf, sy));
+            }
+        }
+        let end_l = (total_lines.max(1) as f32).max(anchors.last().unwrap().0 + 1.0);
+        let end_y = content_end_y.max(anchors.last().unwrap().1 + 1.0);
+        anchors.push((end_l, end_y));
 
         MdLayout {
             width: pane_w,
@@ -849,7 +866,7 @@ impl MdLayout {
             checks: b.checks,
             plain: b.plain,
             cmds: b.cmds,
-            line_y: b.line_y,
+            anchors,
         }
     }
 
@@ -938,15 +955,41 @@ impl MdLayout {
     }
 
     pub fn y_for_line(&self, line_idx: usize) -> f32 {
-        let mut best_y = 0.0f32;
-        for &(ln, y) in &self.line_y {
-            if ln <= line_idx {
-                best_y = y;
-            } else {
-                break;
-            }
+        self.line_to_y(line_idx as f32)
+    }
+
+    /// O(log N) piecewise-linear mapping from fractional source line -> preview scroll Y.
+    pub fn line_to_y(&self, line_frac: f32) -> f32 {
+        let a = &self.anchors;
+        if a.len() < 2 || line_frac <= a[0].0 {
+            return 0.0;
         }
-        best_y
+        let last = a.len() - 1;
+        if line_frac >= a[last].0 {
+            return a[last].1;
+        }
+        let i = a.partition_point(|&(l, _)| l <= line_frac).clamp(1, last);
+        let (l0, y0) = a[i - 1];
+        let (l1, y1) = a[i];
+        let t = ((line_frac - l0) / (l1 - l0).max(1e-6)).clamp(0.0, 1.0);
+        y0 + (y1 - y0) * t
+    }
+
+    /// O(log N) inverse mapping from preview scroll Y -> fractional source line.
+    pub fn y_to_line(&self, y: f32) -> f32 {
+        let a = &self.anchors;
+        if a.len() < 2 || y <= a[0].1 {
+            return 0.0;
+        }
+        let last = a.len() - 1;
+        if y >= a[last].1 {
+            return a[last].0;
+        }
+        let i = a.partition_point(|&(_, ay)| ay <= y).clamp(1, last);
+        let (l0, y0) = a[i - 1];
+        let (l1, y1) = a[i];
+        let t = ((y - y0) / (y1 - y0).max(1e-6)).clamp(0.0, 1.0);
+        l0 + (l1 - l0) * t
     }
 
     /// Paint the visible region of the Markdown document into `frame` inside `pane` (logical coords).
@@ -1699,12 +1742,16 @@ fn main() {}
         let src = "# Hello\n\nVisit [Corpeti](https://example.com).\n\n- [ ] Check me\n";
         let blocks = parse(src);
         let fonts = Fonts::default();
-        let lay = MdLayout::build(&blocks, &fonts, 800.0, 1.0);
+        let lay = MdLayout::build(&blocks, &fonts, 800.0, 1.0, 6);
         assert_eq!(lay.headings.len(), 1);
         assert_eq!(lay.headings[0].slug, "hello");
         assert_eq!(lay.links.len(), 1);
         assert_eq!(lay.links[0].target, "https://example.com");
         assert_eq!(lay.checks.len(), 1);
         assert_eq!(lay.find("corpeti").len(), 1);
+        // Bidirectional scroll-sync anchors are strictly monotonic and invertible
+        let y_mid = lay.line_to_y(3.0);
+        let l_back = lay.y_to_line(y_mid);
+        assert!((l_back - 3.0).abs() < 0.05, "roundtrip line_to_y/y_to_line: {l_back}");
     }
 }

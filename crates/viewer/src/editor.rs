@@ -529,6 +529,55 @@ impl Editor {
         18.0 * zoom + self.wrap_cache.len() as f32 * lh + 80.0 * zoom
     }
 
+    pub fn line_count(&self) -> usize {
+        self.text.bytes().filter(|&b| b == b'\n').count() + 1
+    }
+
+    /// O(1) mapping from an editor `scroll_y` to continuous fractional logical source line.
+    pub fn scroll_to_line_frac(&mut self, scroll_y: f32, fonts: &Fonts, pane_w: f32, zoom: f32) -> f32 {
+        let (size, lh, _, text_w) = self.metrics(fonts, pane_w, zoom);
+        self.ensure_wrap(fonts, text_w, size);
+        if self.wrap_cache.is_empty() || scroll_y <= 0.0 {
+            return 0.0;
+        }
+        let vf = (scroll_y / lh).max(0.0);
+        let vi = (vf.floor() as usize).min(self.wrap_cache.len() - 1);
+        let line_idx = self.wrap_cache[vi].line_idx;
+        // Find visual-line span [first_v..=last_v] of this logical line (usually 1..4 wraps)
+        let mut first_v = vi;
+        while first_v > 0 && self.wrap_cache[first_v - 1].line_idx == line_idx {
+            first_v -= 1;
+        }
+        let mut last_v = vi;
+        while last_v + 1 < self.wrap_cache.len() && self.wrap_cache[last_v + 1].line_idx == line_idx {
+            last_v += 1;
+        }
+        let span = (last_v - first_v + 1) as f32;
+        let sub = ((vf - first_v as f32) / span).clamp(0.0, 0.999);
+        line_idx as f32 + sub
+    }
+
+    /// O(log N) mapping from continuous fractional logical source line to editor `scroll_y`.
+    pub fn line_frac_to_scroll(&mut self, line_frac: f32, fonts: &Fonts, pane_w: f32, zoom: f32) -> f32 {
+        let (size, lh, _, text_w) = self.metrics(fonts, pane_w, zoom);
+        self.ensure_wrap(fonts, text_w, size);
+        if self.wrap_cache.is_empty() || line_frac <= 0.0 {
+            return 0.0;
+        }
+        let target_ln = line_frac.floor() as usize;
+        let sub = line_frac.fract();
+        let first_v = self.wrap_cache.partition_point(|vl| vl.line_idx < target_ln);
+        if first_v >= self.wrap_cache.len() {
+            return self.wrap_cache.len() as f32 * lh;
+        }
+        let mut last_v = first_v;
+        while last_v + 1 < self.wrap_cache.len() && self.wrap_cache[last_v + 1].line_idx == self.wrap_cache[first_v].line_idx {
+            last_v += 1;
+        }
+        let span = (last_v - first_v + 1) as f32;
+        (first_v as f32 + sub * span) * lh
+    }
+
     pub fn clamp_scroll(&mut self, pane_h: f32, zoom: f32, lh: f32) {
         let total = 18.0 * zoom + self.wrap_cache.len() as f32 * lh + 80.0 * zoom;
         let max_s = (total - pane_h).max(0.0);
