@@ -1,0 +1,71 @@
+# Corpeti Feature Roadmap
+
+A living checklist for Corpeti PDF & Markdown — designed to keep the UI calm and uncluttered while bringing paid-grade PDF & technical writing capabilities **100% locally, offline, and at native Rust speed**.
+
+> Tip: Open this file in `corpeti-pdf` to click checkboxes directly in Read mode, then press `Ctrl+S` to save.
+
+---
+
+## Completed Foundation
+
+- [x] High-speed pure-Rust PDF engine (`corpeti-core`) — #1 on PDF Arena & `PDF-Bench`
+- [x] Interactive PDF Optional Content Group (**Layers**) panel in left sidebar (`F9`)
+- [x] Markdown **Read**, **Edit**, and live **Split** preview with bidirectional synchronized scrolling & kinetic inertia
+- [x] Native pure-Rust **LaTeX math** renderer (`amsmath`, `mathtools`, `amssymb`, `xcolor`, `cancel`, `physics`, `mhchem`, `siunitx`, and document-wide `\newcommand`/`\def`/`\DeclareMathOperator`)
+- [x] Linux XDG desktop registration (`Open With…` for PDF and Markdown)
+
+---
+
+## 1. Page Tools *(iLovePDF / Smallpdf Toolkit)*
+
+- [ ] **Merge PDFs**: combine multiple PDFs into one output file (viewer & `corpeti merge`)
+- [ ] **Split & Extract Pages**: export ranges (e.g., `1-3, 7, 10-12`), burst all pages, or split by outline chapter (`corpeti split`)
+- [ ] **Page Organizer (Thumbnail Grid)**: drag to reorder pages, delete pages, duplicate pages, and rotate individual pages (`90°/180°/270°`)
+- [ ] **Crop Margins**: trim excess white borders per page or across the whole document
+- [ ] **Export Pages to Images**: render selected pages to PNG / JPEG / WebP at custom DPI (`corpeti export`)
+- [ ] **Images → PDF**: pack a folder of images/scans into a single PDF
+
+---
+
+## 2. Annotations, Forms & Signing *(Acrobat Pro / PDF Expert)*
+
+- [ ] **Text Markup**: highlight, underline, and strikethrough saved as standard ISO PDF annotations
+- [ ] **Sticky Notes & Free-Text**: place comments or type text directly onto a page
+- [ ] **Freehand Ink & Shapes**: pen drawing, arrows, rectangles, and circles
+- [ ] **Interactive AcroForms**: fill text fields, toggle checkboxes/radios, pick dropdowns, and save filled PDFs cleanly
+- [ ] **Sign PDF**: draw or import a signature, store locally, place/resize on any page, and optionally flatten into page content
+
+---
+
+## 3. Privacy, Redaction & Security *(Acrobat Pro / iLovePDF Pro)*
+
+- [ ] **True Permanent Redaction**: permanently remove underlying text glyphs, vector paths, and raster pixels under redacted regions (not just a black box overlay)
+- [ ] **Metadata Inspector & Scrubber**: inspect and strip Author, Producer, XMP history, and embedded image EXIF/GPS metadata
+- [ ] **Protect PDF**: encrypt with AES-256 (R6) password and permission flags (`corpeti protect`)
+- [ ] **Unlock PDF**: save an unencrypted copy of a password-protected PDF once unlocked
+
+---
+
+## 4. Optimization, Watermarks & Conversion
+
+- [ ] **Compress / Optimize PDF**: recompress streams, deduplicate shared fonts/images/objects, and optionally downsample oversized raster scans (`corpeti compress`)
+- [ ] **Markdown → PDF Export**: export any Markdown + LaTeX document directly to a crisp vector PDF (reusing the native Markdown & math layout engine)
+- [ ] **PDF → Markdown Extraction**: reconstruct headings, bold/italic, paragraphs, and tables from a PDF into editable Markdown
+- [ ] **Watermarks, Page Numbers & Headers/Footers**: stamp custom text/opacity/angle watermarks or `"Page X of Y"` numbering across pages
+- [ ] **Visual & Text PDF Diff**: compare two PDF versions side-by-side or with pixel-overlay highlighting of added, removed, and moved content
+
+---
+
+## 5. Power Reading & Technical Extras
+
+- [ ] **Smart Dark / Sepia Reading Mode**: invert page background and text ink for night reading while preserving natural photo/image colors
+- [ ] **Two-Page Spread & Split-Document PDF View**: read two pages side-by-side, or split one PDF to reference figures/tables while reading another section
+- [ ] **Map & Blueprint Measurement Tool**: calibrated distance and area ruler (pairs with PDF Layers for GIS maps and CAD plans)
+- [ ] **Local Offline OCR** *(optional `tesseract` hook)*: add an invisible searchable text layer to scanned image-only PDFs
+
+---
+
+## 6. Architecture & Clean UX
+
+- [ ] **Quiet Command Palette (`Ctrl+Shift+P`)**: surface document tools without bloating the 44 px header bar
+- [ ] **Shared `crates/markdown` crate** *(when adding `corpeti md2pdf`)*: share the Markdown + LaTeX engine cleanly between `corpeti-viewer` and `corpeti` CLI while keeping `corpeti-core` a lean PDF-only engine
