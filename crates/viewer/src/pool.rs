@@ -242,17 +242,29 @@ impl Pool {
         if s.wants == wants && s.seen == seen && !any_packed {
             return;
         }
-        // Extract any wanted tiles currently sitting in the compressed cache so
-        // they can be unpacked outside the lock and drawn on this exact frame.
+        // Extract any wanted tiles (plus any missing whole-page fallback for a visible page)
+        // currently sitting in the compressed cache so they draw on this exact frame.
         let mut to_unpack = Vec::new();
-        if any_packed {
-            let mut i = 0;
-            while i < s.packed.len() {
-                if wants.iter().any(|w| w.0 == s.packed[i].key) {
-                    to_unpack.push(s.packed.remove(i));
-                } else {
-                    i += 1;
-                }
+        let seen_slice = &wants[..seen.min(wants.len())];
+        let mut i = 0;
+        while i < s.packed.len() {
+            let p = &s.packed[i];
+            let wanted = wants.iter().any(|w| w.0 == p.key);
+            let needed_fallback = !wanted
+                && p.key.part == [0, 0, p.full.0, p.full.1]
+                && seen_slice.iter().any(|w| w.0.page == p.key.page)
+                && !s.shots.iter().any(|t| {
+                    t.shot.key.page == p.key.page
+                        && !t.shot.px.is_empty()
+                        && t.shot.key.part == [0, 0, t.shot.full.0, t.shot.full.1]
+                })
+                && !to_unpack.iter().any(|u: &PackedShot| {
+                    u.key.page == p.key.page && u.key.part == [0, 0, u.full.0, u.full.1]
+                });
+            if wanted || needed_fallback {
+                to_unpack.push(s.packed.remove(i));
+            } else {
+                i += 1;
             }
         }
         // Promote wanted raw shots to the MRU end so active tiles stay hot.
@@ -554,43 +566,86 @@ impl State {
         self.packed.iter().map(|p| p.data.len() + 64).sum()
     }
 
+    /// Whether `shot` is pinned in `shots` right now: either directly wanted,
+    /// overlapping the visible viewport at the active scale, or the protected
+    /// whole-page fallback for a visible page.
+    fn is_protected_fallback(&self, idx: usize) -> bool {
+        let t = &self.shots[idx].shot;
+        if t.px.is_empty() || t.key.part != [0, 0, t.full.0, t.full.1] {
+            return false;
+        }
+        let seen = &self.wants[..self.seen.min(self.wants.len())];
+        if !seen.iter().any(|w| w.0.page == t.key.page) {
+            return false;
+        }
+        // Protect the highest-scale (or newest) whole-page shot for this visible page.
+        self.shots
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                c.shot.key.page == t.key.page
+                    && !c.shot.px.is_empty()
+                    && c.shot.key.part == [0, 0, c.shot.full.0, c.shot.full.1]
+            })
+            .max_by(|(ia, a), (ib, b)| {
+                a.shot
+                    .key
+                    .scale
+                    .total_cmp(&b.shot.key.scale)
+                    .then_with(|| ia.cmp(ib))
+            })
+            .is_some_and(|(best_i, _)| best_i == idx)
+    }
+
+    fn overlaps_seen(&self, k: &Key) -> bool {
+        let seen = &self.wants[..self.seen.min(self.wants.len())];
+        let [ax0, ay0, aw, ah] = k.part;
+        let (ax1, ay1) = (ax0 + aw, ay0 + ah);
+        seen.iter().any(|(wk, _)| {
+            if wk.page != k.page || wk.scale != k.scale {
+                return false;
+            }
+            let [bx0, by0, bw, bh] = wk.part;
+            ax0 < bx0 + bw && ax1 > bx0 && ay0 < by0 + bh && ay1 > by0
+        })
+    }
+
     /// Move off-screen raw shots past `HOT_SPARE` (or from stale zoom levels) out of `shots`
     /// so they can be compressed into `packed` outside the lock.
     fn take_demotable(&mut self) -> Vec<Arc<Shot>> {
         let seen = &self.wants[..self.seen.min(self.wants.len())];
-        // Keep 1 whole-page fallback hot per visible page so panning/zooming never flashes white.
-        let mut keep_fallback: Vec<usize> = Vec::new();
-        for w in seen {
-            if !keep_fallback.iter().any(|&idx| self.shots[idx].shot.key.page == w.0.page) {
-                if let Some(idx) = self
-                    .shots
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find(|(_, t)| {
-                        t.shot.key.page == w.0.page
-                            && !t.shot.px.is_empty()
-                            && t.shot.key.part == [0, 0, t.shot.full.0, t.shot.full.1]
-                    })
-                    .map(|(i, _)| i)
-                {
-                    keep_fallback.push(idx);
-                }
+        let mut keep_mask = vec![true; self.shots.len()];
+        let mut pinned = vec![false; self.shots.len()];
+        let mut hot = 0usize;
+
+        // Pass 1: unconditionally pin wanted shots, same-scale shots overlapping the
+        // viewport (so panning never blurs/flashes while new crops render), and the
+        // best whole-page fallback for every visible page (so missing tiles never flash white).
+        for (i, entry) in self.shots.iter().enumerate() {
+            let t = &entry.shot;
+            if self.wants.iter().any(|w| w.0 == t.key) {
+                pinned[i] = true;
+            } else if self.is_protected_fallback(i) || self.overlaps_seen(&t.key) {
+                pinned[i] = true;
+                hot += t.px.len() * 4 + 64;
             }
         }
-        let mut hot = 0usize;
+
+        // Pass 2: among remaining off-screen packable shots, keep the newest current-scale
+        // ones hot up to `HOT_SPARE` and demote older / stale-scale ones to `packed`.
         let mut demote = Vec::new();
-        let mut keep_mask = vec![true; self.shots.len()];
         for i in (0..self.shots.len()).rev() {
-            let entry = &self.shots[i];
-            let t = &entry.shot;
-            if self.wants.iter().any(|w| w.0 == t.key) || !entry.packable {
+            if pinned[i] {
                 continue;
             }
+            let entry = &self.shots[i];
+            if !entry.packable {
+                continue;
+            }
+            let t = &entry.shot;
             let bytes = t.px.len() * 4 + 64;
-            let protected = keep_fallback.contains(&i);
             let same_scale = seen.is_empty() || seen.iter().any(|w| w.0.scale == t.key.scale);
-            if (same_scale || protected) && hot + bytes <= HOT_SPARE {
+            if same_scale && hot + bytes <= HOT_SPARE {
                 hot += bytes;
             } else {
                 keep_mask[i] = false;
@@ -609,21 +664,30 @@ impl State {
     }
 
     /// Strictly enforce `offscreen_raw_bytes + packed_bytes <= SPARE` (64 MB),
-    /// evicting stale-scale compressed entries before current-scale tiles.
+    /// evicting stale-scale entries before current-scale tiles and preserving
+    /// visible-page fallbacks & overlapping viewport crops until last resort.
     fn trim_budget(&mut self) {
         let seen = &self.wants[..self.seen.min(self.wants.len())];
         let is_active_scale = |scale: f64| seen.iter().any(|w| w.0.scale == scale);
         while self.offscreen_raw_bytes() + self.packed_bytes() > SPARE {
             if let Some(i) = self.packed.iter().position(|p| !is_active_scale(p.key.scale)) {
                 self.packed.remove(i);
-            } else if let Some(i) = self
-                .shots
-                .iter()
-                .position(|t| !self.wants.iter().any(|w| w.0 == t.shot.key) && !is_active_scale(t.shot.key.scale))
-            {
+            } else if let Some(i) = self.shots.iter().enumerate().find_map(|(i, t)| {
+                (!self.wants.iter().any(|w| w.0 == t.shot.key)
+                    && !is_active_scale(t.shot.key.scale)
+                    && !self.is_protected_fallback(i))
+                .then_some(i)
+            }) {
                 self.shots.remove(i);
             } else if !self.packed.is_empty() {
                 self.packed.remove(0);
+            } else if let Some(i) = self.shots.iter().enumerate().find_map(|(i, t)| {
+                (!self.wants.iter().any(|w| w.0 == t.shot.key)
+                    && !self.is_protected_fallback(i)
+                    && !self.overlaps_seen(&t.shot.key))
+                .then_some(i)
+            }) {
+                self.shots.remove(i);
             } else if let Some(i) = self.shots.iter().position(|t| !self.wants.iter().any(|w| w.0 == t.shot.key)) {
                 self.shots.remove(i);
             } else {
@@ -1195,5 +1259,45 @@ mod tests {
         assert!(!s.has(&tile_key(1.5, 0, 0)), "stale scale entry must be evicted first");
         assert!(s.has(&tile_key(4.0, 0, 0)), "current-scale tile must survive stale eviction");
         assert!(s.offscreen_raw_bytes() + s.packed_bytes() <= SPARE);
+    }
+
+    #[test]
+    fn panning_never_demotes_fallback_or_overlapping_crop() {
+        let mut s = State::default();
+        // Whole-page fallback sits at index 0 (oldest, just like after exact() promotes tiles).
+        let fb_key = Key { page: 0, scale: 0.5, part: [0, 0, 1000, 1000] };
+        s.shots.push(Cached {
+            shot: Arc::new(Shot { key: fb_key, full: (1000, 1000), px: vec![0x00ee_eeee; 1_000_000] }),
+            packable: true,
+        });
+        // Overlapping previous viewport crop at scale 4.0 that still covers 80% of the viewport.
+        let crop_a = Key { page: 0, scale: 4.0, part: [0, 0, 1200, 1000] };
+        s.shots.push(Cached {
+            shot: Arc::new(Shot { key: crop_a, full: (8000, 8000), px: vec![0x00dd_dddd; 1_200_000] }),
+            packable: true,
+        });
+        // 20 newer off-screen tiles (> 26 MB > HOT_SPARE) pushed after fallback & crop_a.
+        for i in 0..20 {
+            let k = Key { page: 0, scale: 4.0, part: [4000 + i * 640, 4000, 640, 512] };
+            s.shots.push(Cached {
+                shot: Arc::new(Shot { key: k, full: (8000, 8000), px: vec![0x00cc_cccc; 640 * 512] }),
+                packable: true,
+            });
+        }
+        // User panned right by 200px: wants Crop B (overlaps Crop A), not yet rendered.
+        let crop_b = Key { page: 0, scale: 4.0, part: [200, 0, 1200, 1000] };
+        s.wants = vec![(crop_b, (8000, 8000))];
+        s.seen = 1;
+
+        let demoted = s.take_demotable();
+        assert!(!demoted.is_empty(), "non-overlapping tiles past HOT_SPARE should be demoted");
+        assert!(
+            s.shots.iter().any(|c| c.shot.key == fb_key),
+            "whole-page fallback must stay in hot shots so missing tiles never flash white"
+        );
+        assert!(
+            s.shots.iter().any(|c| c.shot.key == crop_a),
+            "overlapping same-scale crop must stay in hot shots until replacement renders"
+        );
     }
 }
