@@ -104,7 +104,14 @@ impl PageTree {
     }
 
     fn flat(&self, doc: &Document) -> &FlatIndex {
-        self.flat.get_or_init(|| build_flat(doc, self.root.get().cloned().flatten()))
+        self.flat.get_or_init(|| {
+            let idx = build_flat(doc, self.root.get().cloned().flatten());
+            if idx.pages.is_empty() && self.count.load(Ordering::Relaxed) > 0 && doc.do_repair() {
+                build_flat(doc, self.root.get().cloned().flatten())
+            } else {
+                idx
+            }
+        })
     }
 
     pub fn count(&self) -> usize {
@@ -135,7 +142,15 @@ impl PageTree {
             self.count.store(flat.pages.len(), Ordering::Relaxed);
         }
         let &(num, ai) = flat.pages.get(index).ok_or(Error::Missing("page"))?;
-        make_page(doc, index, Object::Ref(ObjRef::new(num, 0)), flat.attrs[ai as usize].clone()).ok_or(Error::Missing("page dict"))
+        if let Some(p) = make_page(doc, index, Object::Ref(ObjRef::new(num, 0)), flat.attrs[ai as usize].clone()) {
+            return Ok(p);
+        }
+        if doc.do_repair() {
+            if let Some(p) = make_page(doc, index, Object::Ref(ObjRef::new(num, 0)), flat.attrs[ai as usize].clone()) {
+                return Ok(p);
+            }
+        }
+        Err(Error::Missing("page dict"))
     }
 }
 

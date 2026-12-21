@@ -64,9 +64,11 @@ impl Lock {
 struct Pool {
     lock: Lock,
     first: UnsafeCell<*mut Free>,
+    /// Leftover partial list from exited threads, accumulated until full.
+    partial: UnsafeCell<(*mut Free, u32)>,
 }
 
-// SAFETY: `first` is only touched with the lock held.
+// SAFETY: `first` and `partial` are only touched with the lock held.
 unsafe impl Sync for Pool {}
 
 impl Pool {
@@ -74,6 +76,30 @@ impl Pool {
         self.lock.with(|| {
             (*b).batch = *self.first.get();
             *self.first.get() = b;
+        })
+    }
+    /// Merge a partial list of `count` blocks into `partial`, promoting a full
+    /// `full`-block batch into `first` whenever enough blocks accumulate.
+    unsafe fn put_partial(&self, mut head: *mut Free, mut count: u32, full: u32) {
+        if head.is_null() || count == 0 {
+            return;
+        }
+        self.lock.with(|| {
+            let (phead, pcount) = &mut *self.partial.get();
+            while !head.is_null() && count > 0 {
+                let next = (*head).next;
+                (*head).next = *phead;
+                *phead = head;
+                *pcount += 1;
+                head = next;
+                count -= 1;
+                if *pcount >= full {
+                    let batch = std::mem::replace(phead, null_mut());
+                    *pcount = 0;
+                    (*batch).batch = *self.first.get();
+                    *self.first.get() = batch;
+                }
+            }
         })
     }
     unsafe fn take(&self) -> *mut Free {
@@ -87,7 +113,7 @@ impl Pool {
     }
 }
 
-static POOLS: [Pool; KINDS] = [const { Pool { lock: Lock::new(), first: UnsafeCell::new(null_mut()) } }; KINDS];
+static POOLS: [Pool; KINDS] = [const { Pool { lock: Lock::new(), first: UnsafeCell::new(null_mut()), partial: UnsafeCell::new((null_mut(), 0)) } }; KINDS];
 
 /// Memory that nothing has been cut from yet.
 struct Fresh {
@@ -216,10 +242,17 @@ impl Own {
     unsafe fn hand_in(&mut self) {
         self.leave_run();
         for kind in 0..KINDS {
-            for b in [self.now[kind].0, self.spare[kind]] {
-                if !b.is_null() {
-                    POOLS[kind].put(b);
+            let (head, n) = self.now[kind];
+            if !head.is_null() {
+                let full = batch(kind);
+                if n >= full {
+                    POOLS[kind].put(head);
+                } else {
+                    POOLS[kind].put_partial(head, n, full);
                 }
+            }
+            if !self.spare[kind].is_null() {
+                POOLS[kind].put(self.spare[kind]);
             }
         }
         *self = Own::new();
@@ -286,7 +319,10 @@ pub fn trim() {
         let mut free: crate::hash::HashMap<usize, usize> = Default::default();
         for (kind, pool) in POOLS.iter().enumerate() {
             let mut all = Vec::new();
-            let mut b = pool.lock.with(|| std::mem::replace(&mut *pool.first.get(), null_mut()));
+            let (mut b, mut partial) = pool.lock.with(|| (
+                std::mem::replace(&mut *pool.first.get(), null_mut()),
+                std::mem::replace(&mut *pool.partial.get(), (null_mut(), 0)).0,
+            ));
             while !b.is_null() {
                 let next = (*b).batch;
                 while !b.is_null() {
@@ -296,16 +332,26 @@ pub fn trim() {
                 }
                 b = next;
             }
+            while !partial.is_null() {
+                all.push(partial as usize);
+                *free.entry(partial as usize & RUNS).or_insert(0) += (kind + 1) * STEP;
+                partial = (*partial).next;
+            }
             blocks.push(all);
         }
         for (kind, mut all) in blocks.into_iter().enumerate() {
             all.retain(|b| free[&(b & RUNS)] < RUN);
             all.sort_unstable();
-            for part in all.chunks(batch(kind) as usize) {
+            let full = batch(kind);
+            for part in all.chunks(full as usize) {
                 for (i, &b) in part.iter().enumerate() {
                     (*(b as *mut Free)).next = part.get(i + 1).map_or(null_mut(), |&n| n as *mut Free);
                 }
-                POOLS[kind].put(part[0] as *mut Free);
+                if part.len() == full as usize {
+                    POOLS[kind].put(part[0] as *mut Free);
+                } else {
+                    POOLS[kind].put_partial(part[0] as *mut Free, part.len() as u32, full);
+                }
             }
         }
         for run in free.into_iter().filter(|r| r.1 == RUN).map(|r| r.0) {
@@ -341,7 +387,7 @@ pub unsafe fn dealloc(p: *mut u8, size: usize) {
     if MINE.try_with(|m| (*m.0.get()).put(p, k)).is_err() {
         let b: *mut Free = p.cast();
         (*b).next = null_mut();
-        POOLS[k].put(b);
+        POOLS[k].put_partial(b, 1, batch(k));
     }
 }
 

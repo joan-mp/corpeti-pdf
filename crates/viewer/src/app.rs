@@ -1069,7 +1069,10 @@ impl App {
         match &mut self.mode {
             Mode::Page(t) => match named {
                 Some(NamedKey::Escape) => return self.mode = Mode::Read,
-                Some(NamedKey::Backspace) => return drop(t.pop()),
+                Some(NamedKey::Backspace) => {
+                    let _ = t.pop();
+                    return;
+                }
                 Some(NamedKey::Enter) => {
                     let n = t.parse::<usize>();
                     self.mode = Mode::Read;
@@ -1100,7 +1103,10 @@ impl App {
             }
             Mode::Password { path, text: t, .. } => match named {
                 Some(NamedKey::Escape) => return self.mode = Mode::Read,
-                Some(NamedKey::Backspace) => return drop(t.pop()),
+                Some(NamedKey::Backspace) => {
+                    let _ = t.pop();
+                    return;
+                }
                 Some(NamedKey::Enter) => {
                     let (p, t) = (path.clone(), t.clone());
                     return self.open(&p, &t);

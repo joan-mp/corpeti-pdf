@@ -863,7 +863,7 @@ impl Waiting {
                 });
             };
             match (&mut sheet, last) {
-                (Some(sheet), Some(last)) => px.par_chunks_mut(w * 4 * BAND).zip(&bands).zip(sheet.bands()).with_max_len(1).for_each(|((px, list), (b, part))| {
+                (Some(sheet), Some(_)) => px.par_chunks_mut(w * 4 * BAND).zip(&bands).zip(sheet.bands()).with_max_len(1).for_each(|((px, list), (b, part))| {
                     WALK.with_borrow_mut(|k| {
                         draw(b * BAND, px, list, k);
                         k.go(steps, clips.len() - 1);

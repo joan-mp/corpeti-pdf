@@ -9,6 +9,7 @@ use std::io::{self, Read};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Filter {
     Flate,
+    Brotli,
     Lzw,
     Ascii85,
     AsciiHex,
@@ -25,6 +26,7 @@ impl Filter {
     pub fn from_name(n: &[u8]) -> Filter {
         match n {
             b"FlateDecode" | b"Fl" => Filter::Flate,
+            b"BrotliDecode" => Filter::Brotli,
             b"LZWDecode" | b"LZW" => Filter::Lzw,
             b"ASCII85Decode" | b"A85" => Filter::Ascii85,
             b"ASCIIHexDecode" | b"AHx" => Filter::AsciiHex,
@@ -99,6 +101,7 @@ pub fn apply_chain<'a>(
         }
         src = match spec.filter {
             Filter::Flate => with_predictor(Box::new(FlateReader::new(src)), &spec.params),
+            Filter::Brotli => with_predictor(Box::new(brotli_decompressor::Decompressor::new(src, 4096)), &spec.params),
             Filter::Lzw => {
                 let early = param_i(&spec.params, "EarlyChange", 1) != 0;
                 with_predictor(Box::new(WholeReader::new(src, move |d| lzw_decode(d, early))), &spec.params)

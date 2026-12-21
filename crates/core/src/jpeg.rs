@@ -221,7 +221,6 @@ pub struct Jpeg<'a> {
     across: usize,
     down: usize,
     /// Samples in a unit.
-    wide: usize,
     high: usize,
     /// Units between markers, or 0.
     every: usize,
@@ -344,7 +343,6 @@ impl<'a> Jpeg<'a> {
             tables,
             across,
             down,
-            wide: eighths * most.0,
             high: eighths * most.1,
             every,
             rows,

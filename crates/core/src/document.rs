@@ -262,8 +262,8 @@ impl Document {
             functions: Default::default(),
             pages: PageTree::default(),
         };
-        // A catalog that doesn't resolve means a lying xref: repair.
-        if !doc.catalog().map(|c| c.get("Pages").is_some()).unwrap_or(false) && !repaired {
+        // A catalog or its /Pages root that doesn't resolve means a lying xref: repair.
+        if !doc.catalog().and_then(|c| c.get("Pages").map(|p| doc.resolve(p).as_dict().is_some())).unwrap_or(false) && !repaired {
             doc.do_repair();
         }
         if let Some(enc) = doc.trailer.get("Encrypt").cloned() {
@@ -398,10 +398,20 @@ impl Document {
                 }
             },
             Some(Entry::InStream { stream, index }) => {
-                let Some(stm) = self.objstm(stream) else { return Ok(Object::Null) };
+                let Some(stm) = self.objstm(stream) else {
+                    if self.do_repair() {
+                        return self.load(num);
+                    }
+                    return Ok(Object::Null);
+                };
                 match stm.find(num, index) {
                     Some(pos) => Ok(stm.parse_at(pos)),
-                    None => Ok(Object::Null),
+                    None => {
+                        if self.do_repair() {
+                            return self.load(num);
+                        }
+                        Ok(Object::Null)
+                    }
                 }
             }
         }
@@ -438,7 +448,6 @@ impl Document {
         let id = ObjRef::new(num, gen);
         let obj = match obj {
             Object::Dict(d) => {
-                let save = p.pos;
                 if p.expect_keyword(b"stream") {
                     let mut s = p.pos;
                     // EOL after the keyword: CRLF, LF, or (broken) CR.
@@ -458,7 +467,6 @@ impl Document {
                         id: Some(id),
                     }))
                 } else {
-                    p.pos = save;
                     Object::Dict(d)
                 }
             }
@@ -505,7 +513,7 @@ impl Document {
     }
 
     /// Run the repair scan once. Returns true if it ran now.
-    fn do_repair(&self) -> bool {
+    pub(crate) fn do_repair(&self) -> bool {
         if self.repaired.swap(true, Ordering::SeqCst) {
             return false;
         }

@@ -13,6 +13,7 @@ mod imp {
             #[derive(Clone, Copy)]
             pub struct $name(pub(super) $v);
             // SAFETY, of all below: the module is only there with AVX-512.
+            #[allow(dead_code)]
             impl $name {
                 #[inline(always)]
                 pub fn splat(v: $e) -> $name {

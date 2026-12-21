@@ -1877,10 +1877,11 @@ impl<'a> Interp<'a> {
         }
         self.depth += 1;
         let marked = std::mem::take(&mut self.marked);
+        let hidden = std::mem::replace(&mut self.hidden, 0);
         self.run_form_stream(s, id);
         // Sections cannot outlive the form.
         self.marked = marked;
-        self.hidden = 0;
+        self.hidden = hidden;
         self.depth -= 1;
         if id.is_some() {
             self.forms.pop();

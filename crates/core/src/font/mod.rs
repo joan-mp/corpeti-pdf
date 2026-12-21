@@ -238,7 +238,7 @@ impl Font {
         }
     }
 
-    fn load_simple(doc: &Document, dict: &Dict, base: String, subtype: &[u8]) -> Option<Font> {
+    fn load_simple(doc: &Document, dict: &Dict, base: String, _subtype: &[u8]) -> Option<Font> {
         let mut f = Font::blank(base.clone(), Kind::Simple);
         let desc = dict.get("FontDescriptor").map(|o| doc.resolve(o));
         let desc = desc.as_ref().and_then(|o| o.as_dict());
