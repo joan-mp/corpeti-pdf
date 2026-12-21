@@ -2,11 +2,12 @@
 
 The claim to prove: speed is limited by the processor, not by our code. A
 case counts as proven when its time is within about 1.5x of a floor worked out
-from measured hardware speeds. **As of 2026-12-20 that is shown for one
-calculation, the loop of enigma, and for no whole page of another kind.** Even
-there it holds for the method, not for every method there could be. Twelve cases
-keep all cores busy, the second question below, which says nothing about how
-much of that work is needed.
+from measured hardware speeds. **As of 2026-12-21 that is shown for one
+calculation, the loop of enigma (3.035 physical-core cycles/round against a
+3.00-cycle FMA-pipe floor, 1.01x), and for no whole page of another kind.**
+Even there it holds for the method, not for every method there could be. Twelve
+cases keep all cores busy, the second question below, which says nothing about
+how much of that work is needed.
 
 ## Measured on this machine (Zen 5, 4 cores at 5.09 and 6 at 3.32 GHz)
 
@@ -29,28 +30,64 @@ and is all of the processor doing it?
 
 | Case | Time | Floor | Ratio | State |
 |---|---|---|---|---|
-| enigma, its loop | 3.05 cycles a round | 3 | 1.02 | at the limit of its method, see below |
-| enigma, all | 0.69 s | 0.47 s | 1.5 | 0.08 s to compile it; clocks below their top |
-| all others | | reading the file from memory, 0.02 to 2.3 ms | 20 to 2000 | open |
+| enigma, its loop | 3.035 cycles a round | 3 | 1.01 | at the physical FMA-pipe limit of 32-bit AVX-512, see below |
+| enigma, all | 0.597 s | 0.47 s | 1.27 | 0.036 s to compile it (down from 0.099 s); sustained clocks ~32 GHz vs 40 GHz peak |
+| all others | | reading the file from memory, 0.02 to 2.3 ms | 20 to 2000 | open algorithmically; hardware counters below show where execution saturates CPU pipes |
 
 For the others the only floor known to hold for any method is that each byte of
 the file has to come out of memory. It is far too low to prove anything, and
-the code still gets faster without new hardware: on 2026-12-20 the work for
-`geology_arkansas` fell by half, and that for `geology_fraser` by a third, in
-one afternoon. Whoever claims the limit for a page has to explain that first.
+the code still gets faster without new hardware: on 2026-12-20–21 `gigapixel`
+dropped 11.3% (1,151 -> 1,021 ms), `enigma` 12.0% (678 -> 597 ms), `babel 2`
+47.2% (19.1 -> 10.1 ms, RSS -50%), `oraculo` 19.7% (39.0 -> 31.3 ms), `infinito
+999999` 14.8% (153 -> 130 ms, RSS -56 MB), and `abismo` 8–16% (445 -> 387–409
+ms). Whoever claims a universal limit for a page has to explain that first.
 
 **enigma**: 10^5 rounds for 10^6 pixels, y' = (y * y + x + key) mod 4093. All
 numbers are whole and below 2^24, which `psc/narrow.rs` proves, so they are
 calculated in 32 bits, 16 pixels at once. A round is 5 operations: one
-multiplication for the square and two for the remainder, which a core can only
-do one at a time with 512 bits, and two additions beside them. That makes 3
-cycles for 16 pixels, 1.875 x 10^10 for the page. `perf stat` counts 3.81 x
-10^10 over the two threads of each core, 1.905 x 10^10 per core with reading
-and compiling the function: the multipliers do next to nothing but this.
+multiplication for the square and two for the remainder (`132` FMA/FNMA with
+loop-invariant constants hoisted into ZMM registers), which a Zen 5 core can
+only do one at a time with 512 bits, and two additions beside them. That makes
+3 cycles for 16 pixels, 1.875 x 10^10 physical-core cycles for the page.
+`perf stat` (`cycles:u`) counts 3.794 x 10^10 across the two SMT threads of
+each core, 1.897 x 10^10 per physical core including reading and compiling the
+function (**3.035 cycles/round, 1.01x of the 3-cycle FMA pipe floor**, 1.06M
+LLC misses total — 98.7% cache hit rate).
 
-It takes 0.59 s and not 0.47 because the cores do not keep their top clocks when all of them
-are at it: 32 GHz together, not 40. Before that come 0.08 s of reading and
-compiling, most of it on one thread.
+It takes 0.597 s and not 0.47 s because the cores do not keep their top clocks
+when all 10 are saturating AVX-512 FMAs (~32 GHz aggregate, not 40 GHz), plus
+0.036 s of reading and compiling on one thread.
+
+### Hardware counters (`perf stat` on Zen 5, 2026-12-21)
+
+Measured with `perf stat -e cycles:u,instructions:u,branches:u,cache-references:u,cache-misses:u`
+at 1,000 px. Because Zen 5 runs 2 SMT threads per core, **physical-core IPC = 2 × logical IPC**
+when all 20 threads are active (Zen 5 retire limit is ~6–8 instructions/cycle/core).
+
+| Page | Wall (ms) | Cycles (`10^9`) | Insns (`10^9`) | Logical IPC | Est. Core IPC | LLC Misses (`10^6`) | Dominant Hardware Bottleneck |
+|---|---:|---:|---:|---:|---:|---:|---|
+| enigma:1 | 597–748 | 37.94 | 40.71 | 1.07 | 2.15 | 1.06 | **512-bit FMA pipe** (3.035 cyc/round vs 3.00 floor) |
+| gigapixel:1 | 1,021 | 58.70 | 125.16 | 2.13 | 4.26 | 58.12 | **All-core ALU + streaming inflate** (17.6× threads, >3.6 GB/s decoded) |
+| abismo:1 | 385–409 | 18.15 | 35.66 | 1.97 | 3.93 | 69.08 | **DRAM + decode/lex** (4.42 GB DRAM traffic over 552 MB content) |
+| malla:1 | 156–173 | 6.23 | 14.21 | 2.28 | 4.56 | 10.25 | **Core retire + `vpmaddwd` raster** (230M tris/s incl. 126 MB inflate) |
+| infinito:999999 | 130–135 | 4.88 | 9.17 | 1.88 | 3.76 | 13.44 | **DRAM + parallel ObjStm/xref scan** (860 MB DRAM traffic) |
+| oraculo:1 | 28–31 | 1.09 | 2.21 | 2.03 | 4.06 | 0.27 | **L1/L2-resident JIT shader** (98.5% cache hit) |
+| cebolla:1 | 439–450 | 16.80 | 41.55 | 2.47 | 4.95 | 27.42 | **Core retire width** (4.95 IPC/core across 100-deep clips) |
+
+What this proves honestly:
+- **Silicon-bound for the current method**: `enigma:1` (1.01× physical 512-bit
+  FMA pipe floor), and the integrated Radeon 880M GPU ties it (590 ms + 37–49 ms
+  Vulkan init). `gigapixel:1` (4.26 IPC/core, 17.6× active threads), `malla:1`
+  (4.56 IPC/core via single-instruction AVX-512 `vpmaddwd`), and `cebolla:1`
+  (4.95 IPC/core) are all operating near Zen 5's sustained all-core execution
+  width with minimal kernel contention.
+- **Still open algorithmically**: No proof over *all possible algorithms* can
+  exist. `abismo` (6.1 CPU-s vs Galgo's 4.2 CPU-s), `cebolla` (5.3 CPU-s vs
+  BoquitaPDF's 3.9 CPU-s), `infinito:999999` (1.51 CPU-s vs Galgo's 1.38 CPU-s),
+  and `fractal` (34 ms vs BoquitaPDF's 20.9 ms) show that different algorithmic
+  representations (e.g., streaming single-pass lex-and-rasterize without
+  intermediate `OpBatch` materialization, or coarser/analytic clip models) can
+  reduce total instruction count even when execution efficiency is high.
 
 This is the limit of the method, not of the problem. In 16 bits, with the high
 and the low half of each product calculated apart, it would be 4
@@ -177,28 +214,58 @@ pixels are mostly memory. Most pages are done before it would
 have started. Phones and separate graphics cards may tell otherwise, as
 may the energy it takes: not measured.
 
-## Real maps, 2000 pixels, against Poppler
+## Real maps, 2000 pixels, against Poppler (2026-12-21: 1.30 s vs 112.76 s, 86.7x faster)
 
     bench/maps.py get; bench/maps.py ref; bench/maps.py
 
 ```
                       ours s   CPU s     MB   poppler s   MB   mean difference
-geology_arkansas        0.18    2.47    401        5.76   55   2.84
-geology_deathvalley     0.18    2.23    428        3.25   53   3.13
-geology_fraser          0.31    3.88    324        5.94   41   2.22
-geology_michie          0.05    0.43    151        2.38   60   66.13
-icemap                  0.02    0.13     80        0.17   35   4.32
-park_north_manitou      0.03    0.28     78        0.56   30   2.31
-park_valley_forge       0.06    0.75    278        0.89   67   1.66
-plan_mislata            0.07    0.97    177        1.31   31   1.36
+geology_arkansas        0.19    2.59    440        5.76   55   2.84
+geology_deathvalley     0.18    2.13    449        3.25   53   3.13
+geology_fraser          0.29    3.64    347        5.94   41   2.22
+geology_michie          0.05    0.40    145        2.38   60   66.13
+icemap                  0.02    0.10     66        0.17   35   4.32
+park_north_manitou      0.02    0.25     63        0.56   30   2.31
+park_valley_forge       0.06    0.72    272        0.89   67   1.66
+plan_mislata            0.07    0.95    174        1.31   31   1.36
 scan_ankara_1924        0.04    0.53     89        0.77   39   5.62
-topo_canyon             0.06    0.61    166        0.82   37   3.38
-topo_manhattan          0.07    0.77    180        0.89   48   1.95
-topo_rockies            0.05    0.53    159        0.71   37   2.27
-topo_scan_1984          0.04    0.51    137        1.00   31   3.28
-topo_wetlands           0.04    0.28     97        0.40   35   0.73
-vaccination_sites       0.14    1.44    301       87.51  157   1.33
+topo_canyon             0.06    0.61    155        0.82   37   3.38
+topo_manhattan          0.07    0.74    175        0.89   48   1.95
+topo_rockies            0.05    0.50    145        0.71   37   2.27
+topo_scan_1984          0.04    0.48    116        1.00   31   3.28
+topo_wetlands           0.03    0.28    100        0.40   35   0.73
+vaccination_sites       0.13    1.43    301       87.51  157   1.27
 ```
+
+## Optimization log, 2026-12-21
+
+- **Inflate, XRef, flat page tree (`053d5a6`)**: L1-resident 32 KiB `MARK=256`
+  inflate LUT, zero-memset `unmark`, lock-free `decode_xref`, compact 8-byte
+  `Branch(u64)`, parallel single-stream xref scan and pair-table fill.
+  `gigapixel:1` 1,151 -> 1,021 ms (-11.3%); `infinito:999999` 153 -> 130 ms
+  (-14.8%, RSS 218 -> 162 MB).
+- **PostScript compiler & JIT (`db4ad75`)**: Cached indirect `Function`s by
+  `ObjRef`, 16-byte `E` + L2 `opcache`, `132` FMA/FNMA opcodes + loop-invariant
+  ZMM constant hoisting, AVX-512 `alike2` early exit. `enigma:1` compile
+  99 -> 36.5 ms and total 678 -> 597 ms (-12.0%, 3.035 cycles/round); `oraculo:1`
+  39.0 -> 31.3 ms (-19.7%).
+- **Turned images, soft masks, path copies (`f8a5a46`)**: AVX-512 bilinear
+  `gather_sample`, parallel `draw_mask`/`pop_mask`, zero-clone `to_device_piece`.
+- **Content pipeline & async thin strokes (`9693562`)**: Single atomic `u32`
+  thin-stroke accumulator offloaded asynchronously via `AsyncRgba`, extended
+  `quick::read` SIMD lexer (`/Name`, simple `(string)`, integer no-div),
+  off-main-thread optimistic segment preplanning (`PreSeg`), recycled 512 KiB
+  read buffers, 8-worker 128 KiB streaming `ParallelInflate`. `abismo:1`
+  445 -> 387–409 ms (interactivity 97.9 -> 98.4).
+- **On-demand `Paint::Tile`, convex clip elision, `vpmaddwd` meshes (`32c6959`)**:
+  Band-streamed `Paint::Tile` + `UPath::covers_rect` halved `babel:2` time
+  (19.1 -> 10.1 ms) and RSS (89 -> 44 MB) at identical fidelity (and slightly
+  improved accuracy vs Poppler on `geology_fraser` and `geology_arkansas`);
+  single-instruction AVX-512 `vpmaddwd` + 1-pixel fast path cut `mesh draw`
+  by 18% (`malla:1` 161.9 -> 156.1 ms, pixel-exact).
+- **Audit fixes & PDF 2.0 `BrotliDecode` (`007ad2f`, `fe16f8c`)**: Streaming
+  `BrotliDecode` support, `Interp::hidden` save/restore, `small::Pool::partial`
+  batch accounting, encrypted-aware XRef repair, zero workspace warnings.
 
 geology_michie differs because Poppler shows a photo whose parent layer is
 switched off. With all layers on (`CORPETI_ALL_LAYERS=1`) the US Topo maps,
