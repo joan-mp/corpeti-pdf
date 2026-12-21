@@ -228,6 +228,8 @@ struct Motion {
     glide: f64,
     /// What fingers on the touchpad do, and what goes on after it.
     fling: Fling,
+    /// In Markdown Split mode, whether active inertia targets the editor pane.
+    md_edit: bool,
 }
 
 #[derive(PartialEq)]
@@ -954,14 +956,26 @@ impl App {
         if self.ctrl {
             return self.zoom((if touchpad { dy / k * 0.005 } else { dy * 0.14 }).exp());
         }
-        if self.md.is_some() {
-            let step = -(py as f32) / self.k;
-            self.md_scroll_at_pointer(step);
-            self.show_bar();
-            return;
-        }
         let (px, py) = if self.shift && !touchpad { (py, px) } else { (px, py) };
         self.show_bar();
+        if self.md.is_some() {
+            let in_edit = self.md_pointer_in_edit();
+            self.motion.md_edit = in_edit;
+            if !touchpad {
+                self.motion.glide -= py;
+                return;
+            }
+            let now = Instant::now();
+            if ended && (px, py) == (0.0, 0.0) {
+                return self.motion.fling.lift(now);
+            }
+            self.motion.glide = 0.0;
+            let py = py * reach(self.md_area().h as f64);
+            self.motion.fling.drag(now, [0.0, -py]);
+            let hit = self.md_scroll_pane(in_edit, -py);
+            self.motion.fling.block(hit);
+            return;
+        }
         if !touchpad {
             self.motion.glide -= py;
             if let Some(b) = &mut self.book {
@@ -984,7 +998,13 @@ impl App {
 
     /// How far up and down the page goes for each pixel of the touchpad.
     pub fn reach(&self) -> f64 {
-        self.book.as_ref().map_or(1.0, |b| reach(b.view.h / self.k as f64))
+        if let Some(b) = &self.book {
+            reach(b.view.h / self.k as f64)
+        } else if self.md.is_some() {
+            reach(self.md_area().h as f64)
+        } else {
+            1.0
+        }
     }
 
     fn glide(&mut self, dy: f64) {
@@ -1015,25 +1035,36 @@ impl App {
         }
     }
 
-    fn md_scroll_at_pointer(&mut self, dy: f32) {
+    fn md_pointer_in_edit(&self) -> bool {
         let (ep, rp) = self.md_panes();
         let px = self.pointer.map(|p| p.0);
-        let in_edit = match (ep, rp, px) {
+        match (ep, rp, px) {
             (Some(e), Some(_), Some(x)) => x < e.x + e.w,
             (Some(_), None, _) => true,
             _ => false,
-        };
-        let fonts = self.fonts;
-        if let Some(md) = &mut self.md {
-            if in_edit {
-                if let Some(e) = ep {
-                    md.editor.scroll_by(dy, fonts, e.w, e.h, md.zoom);
-                }
-            } else if let Some(r) = rp {
-                let total = md.ensure_layout(fonts, r.w).total_h;
-                md.read_scroll = (md.read_scroll + dy).clamp(0.0, (total - r.h).max(0.0));
-            }
         }
+    }
+
+    /// Scroll a Markdown pane by `dy_px` physical pixels; returns `[hit_x, hit_y]`.
+    fn md_scroll_pane(&mut self, in_edit: bool, dy_px: f64) -> [bool; 2] {
+        let (ep, rp) = self.md_panes();
+        let fonts = self.fonts;
+        let dy = dy_px as f32 / self.k;
+        let Some(md) = &mut self.md else { return [true, true] };
+        if in_edit {
+            if let Some(e) = ep {
+                let before = md.editor.scroll_y;
+                md.editor.scroll_by(dy, fonts, e.w, e.h, md.zoom);
+                return [true, dy != 0.0 && (md.editor.scroll_y - before).abs() < 1e-4];
+            }
+        } else if let Some(r) = rp {
+            let total = md.ensure_layout(fonts, r.w).total_h;
+            let max_s = (total - r.h).max(0.0);
+            let before = md.read_scroll;
+            md.read_scroll = (md.read_scroll + dy).clamp(0.0, max_s);
+            return [true, dy != 0.0 && (md.read_scroll - before).abs() < 1e-4];
+        }
+        [true, true]
     }
 
     fn md_after_edit(&mut self) {
@@ -2165,20 +2196,23 @@ impl App {
                 }
                 return;
             }
-            let step = 72.0;
-            let page = self.md_area().h * 0.85;
+            let step = 72.0 * self.k as f64;
+            let page = self.md_area().h as f64 * self.k as f64 * 0.9;
+            self.motion.md_edit = false;
             match named {
-                Some(NamedKey::ArrowDown) => self.md_scroll_at_pointer(step),
-                Some(NamedKey::ArrowUp) => self.md_scroll_at_pointer(-step),
-                Some(NamedKey::Space) if self.shift => self.md_scroll_at_pointer(-page),
-                Some(NamedKey::PageDown | NamedKey::Space) => self.md_scroll_at_pointer(page),
-                Some(NamedKey::PageUp) => self.md_scroll_at_pointer(-page),
+                Some(NamedKey::ArrowDown) => self.glide(step),
+                Some(NamedKey::ArrowUp) => self.glide(-step),
+                Some(NamedKey::Space) if self.shift => self.glide(-page),
+                Some(NamedKey::PageDown | NamedKey::Space) => self.glide(page),
+                Some(NamedKey::PageUp) => self.glide(-page),
                 Some(NamedKey::Home) => {
+                    self.halt();
                     if let Some(md) = &mut self.md {
                         md.read_scroll = 0.0;
                     }
                 }
                 Some(NamedKey::End) => {
+                    self.halt();
                     if let Some(r) = self.md_panes().1 {
                         let fonts = self.fonts;
                         if let Some(md) = &mut self.md {
@@ -2193,8 +2227,8 @@ impl App {
                     }
                 }
                 _ => match ch.as_str() {
-                    "j" => self.md_scroll_at_pointer(step),
-                    "k" => self.md_scroll_at_pointer(-step),
+                    "j" => self.glide(step),
+                    "k" => self.glide(-step),
                     "+" | "=" => self.zoom_middle(1.15),
                     "-" | "_" => self.zoom_middle(1.0 / 1.15),
                     "/" => self.open_find(),
@@ -2255,24 +2289,30 @@ impl App {
     fn tick(&mut self, now: Instant) -> bool {
         let dt = self.last_tick.map_or(0.008, |t| (now - t).as_secs_f64());
         self.last_tick = None;
-        let m = &mut self.motion;
-        let flung = m.fling.step(now);
-        if m.glide == 0.0 && flung.is_none() {
+        let flung = self.motion.fling.step(now);
+        if self.motion.glide == 0.0 && flung.is_none() {
             return false;
         }
-        let Some(b) = &mut self.book else { return false };
-        let mut step = m.glide * (1.0 - (-dt / 0.045).exp());
-        if m.glide.abs() < 1.0 {
-            step = m.glide;
+        if self.book.is_none() && self.md.is_none() {
+            return false;
         }
-        m.glide -= step;
+        let mut step = self.motion.glide * (1.0 - (-dt / 0.045).exp());
+        if self.motion.glide.abs() < 1.0 {
+            step = self.motion.glide;
+        }
+        self.motion.glide -= step;
         let [dx, dy] = flung.unwrap_or_default();
-        let hit = b.view.scroll(dx, dy + step);
+        let hit = if let Some(b) = &mut self.book {
+            b.view.scroll(dx, dy + step)
+        } else {
+            let in_edit = self.motion.md_edit;
+            self.md_scroll_pane(in_edit, dy + step)
+        };
         if hit[1] {
-            m.glide = 0.0;
+            self.motion.glide = 0.0;
         }
-        m.fling.block(hit);
-        let moving = m.glide != 0.0 || m.fling.moving();
+        self.motion.fling.block(hit);
+        let moving = self.motion.glide != 0.0 || self.motion.fling.moving();
         self.last_tick = moving.then_some(now);
         self.show_bar();
         moving
