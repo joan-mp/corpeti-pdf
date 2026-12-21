@@ -18,10 +18,10 @@ A living checklist for Corpeti PDF & Markdown — designed to keep the UI calm a
 
 ## 1. Page Tools *(iLovePDF / Smallpdf Toolkit)*
 
-- [ ] **Merge PDFs**: combine multiple PDFs into one output file (viewer & `corpeti merge`)
-- [ ] **Split & Extract Pages**: export ranges (e.g., `1-3, 7, 10-12`), burst all pages, or split by outline chapter (`corpeti split`)
+- [x] **Merge PDFs**: combine multiple PDFs into one output file (viewer & `corpeti merge`)
+- [x] **Split & Extract Pages**: export ranges (e.g., `1-3, 7, 10-12`), burst all pages, or split by outline chapter (`corpeti split`)
 - [x] **Page Thumbnail Sidebar**: hiddable left-bar page thumbnail strip (`F9`) with lazy background rendering, aspect-accurate previews, active-page highlight, and click-to-jump
-- [ ] **Page Organizer (Thumbnail Grid)**: drag to reorder pages, delete pages, duplicate pages, and rotate individual pages (`90°/180°/270°`)
+- [x] **Page Organizer (Thumbnail Grid)**: drag to reorder pages, drag or copy/paste pages across windows, drop PDFs to insert, delete, duplicate, rotate individual pages (`90°/180°/270°`), and undo/redo (`Ctrl+Z`/`Ctrl+Y`)
 - [ ] **Crop Margins**: trim excess white borders per page or across the whole document
 - [ ] **Export Pages to Images**: render selected pages to PNG / JPEG / WebP at custom DPI (`corpeti export`)
 - [ ] **Images → PDF**: pack a folder of images/scans into a single PDF

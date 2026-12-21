@@ -5,6 +5,7 @@ pub mod color;
 pub mod content;
 pub mod crypt;
 pub mod document;
+pub mod edit;
 pub mod error;
 pub mod filters;
 pub mod font;

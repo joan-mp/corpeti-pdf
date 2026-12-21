@@ -266,6 +266,12 @@ pub enum Icon {
     Down,
     Up,
     Find,
+    RotateLeft,
+    RotateRight,
+    Duplicate,
+    Trash,
+    Insert,
+    Split,
 }
 
 /// A piece of interface, placed in logical pixels on the window.
@@ -454,6 +460,49 @@ impl<'a> Painter<'a> {
                 poly(&[(2.3, 2.3), (6.0, 6.0)], false);
             }
             Icon::Down => poly(&[(-3.6, -1.8), (0.0, 1.8), (3.6, -1.8)], false),
+            Icon::RotateLeft => {
+                // Counter-clockwise arc + arrowhead
+                let arc: Vec<_> = (0..=14)
+                    .map(|i| {
+                        let a = -std::f32::consts::FRAC_PI_2 - 0.35 + (i as f32 / 14.0) * (std::f32::consts::TAU * 0.72);
+                        (a.cos() * 5.0, a.sin() * 5.0)
+                    })
+                    .collect();
+                poly(&arc, false);
+                poly(&[(-5.6, -5.2), (-2.0, -5.0), (-3.8, -1.7)], false);
+            }
+            Icon::RotateRight => {
+                // Clockwise arc + arrowhead
+                let arc: Vec<_> = (0..=14)
+                    .map(|i| {
+                        let a = -std::f32::consts::FRAC_PI_2 + 0.35 - (i as f32 / 14.0) * (std::f32::consts::TAU * 0.72);
+                        (a.cos() * 5.0, a.sin() * 5.0)
+                    })
+                    .collect();
+                poly(&arc, false);
+                poly(&[(5.6, -5.2), (2.0, -5.0), (3.8, -1.7)], false);
+            }
+            Icon::Duplicate => {
+                poly(&[(-5.0, -2.0), (2.0, -2.0), (2.0, 5.5), (-5.0, 5.5)], true);
+                poly(&[(-2.0, -5.5), (5.0, -5.5), (5.0, 2.0)], false);
+            }
+            Icon::Trash => {
+                poly(&[(-5.5, -3.5), (5.5, -3.5)], false);
+                poly(&[(-2.2, -3.5), (-2.2, -5.5), (2.2, -5.5), (2.2, -3.5)], false);
+                poly(&[(-4.2, -3.5), (-3.6, 5.5), (3.6, 5.5), (4.2, -3.5)], false);
+                poly(&[(-1.4, -1.0), (-1.4, 3.2)], false);
+                poly(&[(1.4, -1.0), (1.4, 3.2)], false);
+            }
+            Icon::Insert => {
+                poly(&[(-5.0, -5.5), (1.5, -5.5), (4.5, -2.5), (4.5, 5.5), (-5.0, 5.5)], true);
+                poly(&[(-2.0, 0.8), (2.0, 0.8)], false);
+                poly(&[(0.0, -1.2), (0.0, 2.8)], false);
+            }
+            Icon::Split => {
+                poly(&[(-5.5, -5.5), (5.5, -5.5), (5.5, -1.5), (-5.5, -1.5)], true);
+                poly(&[(-5.5, 1.5), (5.5, 1.5), (5.5, 5.5), (-5.5, 5.5)], true);
+                poly(&[(0.0, -1.5), (0.0, 1.5)], false);
+            }
         }
         let Some(p) = p.finish() else { return };
         let stroke = Stroke { width: 1.5, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };

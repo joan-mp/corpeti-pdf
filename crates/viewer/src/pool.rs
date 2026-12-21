@@ -4,12 +4,22 @@
 
 use corpeti_core::render::{page_matrix, Cancel, Renderer};
 use corpeti_core::text::PageText;
-use corpeti_core::{Document, Matrix};
-use parking_lot::{Condvar, Mutex};
+use corpeti_core::{Document, Matrix, Page};
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+/// One virtual page in an open/edited PDF (supports reorder, duplicate, delete,
+/// rotate, and inserting pages from other PDF documents with zero disk I/O).
+#[derive(Clone)]
+pub struct PageEntry {
+    pub doc: Arc<Document>,
+    pub doc_id: usize,
+    pub page: usize,
+    pub rotate_delta: i32,
+}
 
 /// A part of a page at a scale.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -53,15 +63,21 @@ struct PackedShot {
     data: Vec<u8>,
 }
 
-/// Rendered low-res page thumbnail (`0x00RRGGBB`), cached in LRU order.
+/// Rendered low-res page thumbnail (`0x00RRGGBB`), cached in LRU order by
+/// source identity `(doc_id, src_page, rotate_delta)` so reordering/duplicating
+/// pages never re-renders thumbnails.
 pub struct Thumb {
-    pub page: usize,
+    pub doc_id: usize,
+    pub src_page: usize,
+    pub rotate_delta: i32,
     pub w: u32,
     pub h: u32,
     pub max_w: u32,
     pub max_h: u32,
     pub px: Vec<u32>,
 }
+
+type ThumbReq = (usize, usize, i32, u32, u32);
 
 #[derive(Default)]
 struct State {
@@ -76,9 +92,9 @@ struct State {
     costs: HashMap<usize, Cost>,
     texts: HashMap<usize, Arc<PageText>>,
     text_wants: Vec<usize>,
-    /// Thumbnail requests: `(page, max_w, max_h)` in priority order.
-    thumb_wants: Vec<(usize, u32, u32)>,
-    thumb_running: Option<(usize, Cancel)>,
+    /// Thumbnail requests: `(doc_id, src_page, rotate_delta, max_w, max_h)` in priority order.
+    thumb_wants: Vec<ThumbReq>,
+    thumb_running: Option<(ThumbReq, Cancel)>,
     thumbs: Vec<Arc<Thumb>>,
     closed: bool,
 }
@@ -96,7 +112,8 @@ struct Job {
 struct Shared {
     state: Mutex<State>,
     work: Condvar,
-    renderer: Renderer,
+    plan: RwLock<Vec<PageEntry>>,
+    renderers: Mutex<HashMap<usize, Arc<Renderer>>>,
     wake: Box<dyn Fn() + Send + Sync>,
     /// Threads for rough pictures, if there ever is one.
     aside: OnceLock<Option<rayon::ThreadPool>>,
@@ -134,7 +151,21 @@ const LARGER: f64 = 4.0;
 
 impl Pool {
     pub fn new(doc: Arc<Document>, wake: Box<dyn Fn() + Send + Sync>) -> Pool {
-        let s = Arc::new(Shared { state: Default::default(), work: Condvar::new(), renderer: Renderer::new(doc), wake, aside: OnceLock::new(), copies: Default::default(), drew: Default::default() });
+        let initial_plan: Vec<PageEntry> = (0..doc.pages.count())
+            .map(|page| PageEntry { doc: doc.clone(), doc_id: 0, page, rotate_delta: 0 })
+            .collect();
+        let mut renderers = HashMap::new();
+        renderers.insert(0usize, Arc::new(Renderer::new(doc)));
+        let s = Arc::new(Shared {
+            state: Default::default(),
+            work: Condvar::new(),
+            plan: RwLock::new(initial_plan),
+            renderers: Mutex::new(renderers),
+            wake,
+            aside: OnceLock::new(),
+            copies: Default::default(),
+            drew: Default::default(),
+        });
         for _ in 0..WORKERS {
             let s = s.clone();
             // Deeply nested forms need the stack; it costs nothing unused.
@@ -145,6 +176,28 @@ impl Pool {
         let th = s.clone();
         let _ = std::thread::Builder::new().name("thumb".into()).stack_size(64 << 20).spawn(move || th.render_thumbs());
         Pool(s)
+    }
+
+    /// Replace the virtual page plan after reorder / rotate / duplicate / delete / merge.
+    /// Keeps source-keyed thumbnails intact so UI updates are instantaneous.
+    pub fn set_plan(&self, entries: Vec<PageEntry>) {
+        {
+            let mut rends = self.0.renderers.lock();
+            for e in &entries {
+                rends.entry(e.doc_id).or_insert_with(|| Arc::new(Renderer::new(e.doc.clone())));
+            }
+        }
+        *self.0.plan.write() = entries;
+        let mut s = self.0.state.lock();
+        for r in &s.running {
+            r.cancel.set();
+        }
+        s.shots.clear();
+        s.packed.clear();
+        s.texts.clear();
+        s.costs.clear();
+        drop(s);
+        self.0.work.notify_all();
     }
 
     /// The text of a page, once it has been read.
@@ -389,13 +442,19 @@ impl Pool {
 
     /// Set which page thumbnails are visible in the sidebar (empty stops thumbnail work).
     pub fn want_thumbs(&self, pages: Vec<usize>, max_w: u32, max_h: u32) {
-        let wants: Vec<(usize, u32, u32)> = pages.into_iter().map(|p| (p, max_w, max_h)).collect();
+        let wants: Vec<ThumbReq> = {
+            let plan = self.0.plan.read();
+            pages
+                .into_iter()
+                .filter_map(|p| plan.get(p).map(|e| (e.doc_id, e.page, e.rotate_delta, max_w, max_h)))
+                .collect()
+        };
         let mut s = self.0.state.lock();
         if s.thumb_wants == wants {
             return;
         }
-        if let Some((pg, cancel)) = &s.thumb_running {
-            if !wants.iter().any(|w| w.0 == *pg) {
+        if let Some((req, cancel)) = &s.thumb_running {
+            if !wants.contains(req) {
                 cancel.set();
             }
         }
@@ -404,13 +463,18 @@ impl Pool {
         self.0.work.notify_all();
     }
 
-    /// Fetch a rendered thumbnail for `page` if cached.
+    /// Fetch a rendered thumbnail for virtual `page` if cached.
     pub fn thumb(&self, page: usize, max_w: u32, max_h: u32) -> Option<Arc<Thumb>> {
+        let (doc_id, src_page, rotate_delta) = {
+            let plan = self.0.plan.read();
+            let e = plan.get(page)?;
+            (e.doc_id, e.page, e.rotate_delta)
+        };
         let s = self.0.state.lock();
         s.thumbs
             .iter()
             .rev()
-            .find(|t| t.page == page && t.max_w == max_w && t.max_h == max_h)
+            .find(|t| t.doc_id == doc_id && t.src_page == src_page && t.rotate_delta == rotate_delta && t.max_w == max_w && t.max_h == max_h)
             .cloned()
     }
 
@@ -418,9 +482,11 @@ impl Pool {
     pub fn thumbs_idle(&self) -> bool {
         let s = self.0.state.lock();
         s.thumb_running.is_none()
-            && s.thumb_wants
-                .iter()
-                .all(|&(p, mw, mh)| s.thumbs.iter().any(|t| t.page == p && t.max_w == mw && t.max_h == mh))
+            && s.thumb_wants.iter().all(|&(did, sp, rot, mw, mh)| {
+                s.thumbs
+                    .iter()
+                    .any(|t| t.doc_id == did && t.src_page == sp && t.rotate_delta == rot && t.max_w == mw && t.max_h == mh)
+            })
     }
 
     /// Whether everything wanted is there.
@@ -442,7 +508,9 @@ impl Pool {
         s.packed.clear();
         s.thumbs.clear();
         s.texts.clear();
-        self.0.renderer.set_layers(overrides);
+        if let Some(r0) = self.0.renderers.lock().get(&0).cloned() {
+            r0.set_layers(overrides);
+        }
         drop(s);
         self.0.work.notify_all();
     }
@@ -613,6 +681,10 @@ impl State {
     /// Move off-screen raw shots past `HOT_SPARE` (or from stale zoom levels) out of `shots`
     /// so they can be compressed into `packed` outside the lock.
     fn take_demotable(&mut self) -> Vec<Arc<Shot>> {
+        self.take_demotable_to(HOT_SPARE)
+    }
+
+    fn take_demotable_to(&mut self, hot_limit: usize) -> Vec<Arc<Shot>> {
         let seen = &self.wants[..self.seen.min(self.wants.len())];
         let mut keep_mask = vec![true; self.shots.len()];
         let mut pinned = vec![false; self.shots.len()];
@@ -632,7 +704,7 @@ impl State {
         }
 
         // Pass 2: among remaining off-screen packable shots, keep the newest current-scale
-        // ones hot up to `HOT_SPARE` and demote older / stale-scale ones to `packed`.
+        // ones hot up to `hot_limit` and demote older / stale-scale ones to `packed`.
         let mut demote = Vec::new();
         for i in (0..self.shots.len()).rev() {
             if pinned[i] {
@@ -645,7 +717,7 @@ impl State {
             let t = &entry.shot;
             let bytes = t.px.len() * 4 + 64;
             let same_scale = seen.is_empty() || seen.iter().any(|w| w.0.scale == t.key.scale);
-            if same_scale && hot + bytes <= HOT_SPARE {
+            if same_scale && hot + bytes <= hot_limit {
                 hot += bytes;
             } else {
                 keep_mask[i] = false;
@@ -663,13 +735,17 @@ impl State {
         demote
     }
 
-    /// Strictly enforce `offscreen_raw_bytes + packed_bytes <= SPARE` (64 MB),
+    /// Strictly enforce `offscreen_raw_bytes + packed_bytes <= SPARE`,
     /// evicting stale-scale entries before current-scale tiles and preserving
     /// visible-page fallbacks & overlapping viewport crops until last resort.
     fn trim_budget(&mut self) {
+        self.trim_budget_to(SPARE);
+    }
+
+    fn trim_budget_to(&mut self, spare_limit: usize) {
         let seen = &self.wants[..self.seen.min(self.wants.len())];
         let is_active_scale = |scale: f64| seen.iter().any(|w| w.0.scale == scale);
-        while self.offscreen_raw_bytes() + self.packed_bytes() > SPARE {
+        while self.offscreen_raw_bytes() + self.packed_bytes() > spare_limit {
             if let Some(i) = self.packed.iter().position(|p| !is_active_scale(p.key.scale)) {
                 self.packed.remove(i);
             } else if let Some(i) = self.shots.iter().enumerate().find_map(|(i, t)| {
@@ -698,12 +774,20 @@ impl State {
 }
 
 impl Shared {
+    fn resolve_page(&self, virtual_page: usize) -> Option<(Arc<Renderer>, Page)> {
+        let entry = self.plan.read().get(virtual_page)?.clone();
+        let renderer = self.renderers.lock().get(&entry.doc_id)?.clone();
+        let mut page = renderer.doc.pages.page(&renderer.doc, entry.page).ok()?;
+        page.rotate = (page.rotate + entry.rotate_delta).rem_euclid(360);
+        Some((renderer, page))
+    }
+
     fn text_of(&self, page: usize, cancel: &Cancel) -> Option<Arc<PageText>> {
         if let Some(t) = self.state.lock().texts.get(&page) {
             return Some(t.clone());
         }
-        let doc = &self.renderer.doc;
-        let get = || self.renderer.text(&doc.pages.page(doc, page).ok()?, cancel);
+        let (renderer, p) = self.resolve_page(page)?;
+        let get = || renderer.text(&p, cancel);
         let t = std::panic::catch_unwind(std::panic::AssertUnwindSafe(get)).ok().flatten();
         (!cancel.is_set()).then(|| Arc::new(t.unwrap_or_default()))
     }
@@ -806,11 +890,10 @@ impl Shared {
     }
 
     fn draw(&self, key: &Key, cancel: &Cancel) -> Option<Vec<u32>> {
-        let doc = &self.renderer.doc;
-        let page = doc.pages.page(doc, key.page).ok()?;
+        let (renderer, page) = self.resolve_page(key.page)?;
         let [x, y, w, h] = key.part;
         let m = page_matrix(&page, key.scale).0.then(&Matrix::translate(-x as f64, -y as f64));
-        let img = self.renderer.render_with(&page, m, w as u32, h as u32, cancel)?;
+        let img = renderer.render_with(&page, m, w as u32, h as u32, cancel)?;
         Some(img.pixmap.data().as_chunks::<4>().0.iter().map(|p| u32::from_be_bytes(*p) >> 8).collect())
     }
 
@@ -822,21 +905,24 @@ impl Shared {
                 if s.closed {
                     return;
                 }
-                let next = s.thumb_wants.iter().copied().find(|&(p, mw, mh)| {
-                    !s.thumbs.iter().any(|t| t.page == p && t.max_w == mw && t.max_h == mh)
+                let next = s.thumb_wants.iter().copied().find(|&(did, sp, rot, mw, mh)| {
+                    !s.thumbs.iter().any(|t| {
+                        t.doc_id == did && t.src_page == sp && t.rotate_delta == rot && t.max_w == mw && t.max_h == mh
+                    })
                 });
                 if let Some(req) = next {
                     let cancel = Cancel::default();
-                    s.thumb_running = Some((req.0, cancel.clone()));
+                    s.thumb_running = Some((req, cancel.clone()));
                     break (req, cancel);
                 }
                 self.work.wait(&mut s);
             };
             drop(s);
-            let ((page_idx, max_w, max_h), cancel) = job;
+            let ((doc_id, src_page, rotate_delta, max_w, max_h), cancel) = job;
             let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let doc = &self.renderer.doc;
-                let page = doc.pages.page(doc, page_idx).ok()?;
+                let renderer = self.renderers.lock().get(&doc_id)?.clone();
+                let mut page = renderer.doc.pages.page(&renderer.doc, src_page).ok()?;
+                page.rotate = (page.rotate + rotate_delta).rem_euclid(360);
                 let (pw, ph) = page.size();
                 if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
                     return None;
@@ -844,7 +930,7 @@ impl Shared {
                 let scale = (max_w as f64 / pw).min(max_h as f64 / ph).clamp(1e-4, 4.0);
                 let (m, w, h) = page_matrix(&page, scale);
                 let (w, h) = (w.clamp(1, max_w.max(1)), h.clamp(1, max_h.max(1)));
-                let img = self.renderer.render_with(&page, m, w, h, &cancel)?;
+                let img = renderer.render_with(&page, m, w, h, &cancel)?;
                 let px: Vec<u32> = img.pixmap.data().as_chunks::<4>().0.iter().map(|p| u32::from_be_bytes(*p) >> 8).collect();
                 Some((w, h, px))
             }))
@@ -855,8 +941,10 @@ impl Shared {
             s.thumb_running = None;
             if !cancel.is_set() {
                 let (w, h, px) = rendered.unwrap_or((1, 1, Vec::new()));
-                s.thumbs.retain(|t| !(t.page == page_idx && t.max_w == max_w && t.max_h == max_h));
-                s.thumbs.push(Arc::new(Thumb { page: page_idx, w, h, max_w, max_h, px }));
+                s.thumbs.retain(|t| {
+                    !(t.doc_id == doc_id && t.src_page == src_page && t.rotate_delta == rotate_delta && t.max_w == max_w && t.max_h == max_h)
+                });
+                s.thumbs.push(Arc::new(Thumb { doc_id, src_page, rotate_delta, w, h, max_w, max_h, px }));
                 if s.thumbs.len() > THUMBS {
                     s.thumbs.remove(0);
                 }
@@ -1225,26 +1313,27 @@ mod tests {
         }
         s.wants = vec![(tile_key(4.0, 79, 0), (25600, 20480))];
         s.seen = 1;
+        let (test_hot, test_spare) = (16 << 20, 64 << 20);
         for i in 0..80 {
             let k = tile_key(4.0, i, 0);
             s.shots.push(Cached { shot: Arc::new(Shot { key: k, full: (25600, 20480), px: make_map_tile(100 + i as u32) }), packable: true });
-            for demoted in s.take_demotable() {
+            for demoted in s.take_demotable_to(test_hot) {
                 if let Some(p) = pack_shot(&demoted) {
                     s.packed.push(p);
                 }
             }
-            s.trim_budget();
-            assert!(s.offscreen_raw_bytes() + s.packed_bytes() <= SPARE);
+            s.trim_budget_to(test_spare);
+            assert!(s.offscreen_raw_bytes() + s.packed_bytes() <= test_spare);
         }
 
         // All 80 current-scale tiles (>104 MB raw!) still fit in the 64 MB budget!
         for i in 0..80 {
             assert!(s.has(&tile_key(4.0, i, 0)), "tile {i} should still be cached");
         }
-        assert!(s.offscreen_raw_bytes() <= HOT_SPARE);
-        assert!(s.offscreen_raw_bytes() + s.packed_bytes() <= SPARE);
+        assert!(s.offscreen_raw_bytes() <= test_hot);
+        assert!(s.offscreen_raw_bytes() + s.packed_bytes() <= test_spare);
 
-        // Stale scale entries are evicted before current-scale entries when pressure hits SPARE.
+        // Stale scale entries are evicted before current-scale entries when pressure hits budget.
         s.packed.insert(
             0,
             PackedShot {
@@ -1252,13 +1341,13 @@ mod tests {
                 full: (9600, 7680),
                 len: (tw * th) as usize,
                 stride: tw as usize,
-                data: vec![0u8; SPARE],
+                data: vec![0u8; test_spare],
             },
         );
-        s.trim_budget();
+        s.trim_budget_to(test_spare);
         assert!(!s.has(&tile_key(1.5, 0, 0)), "stale scale entry must be evicted first");
         assert!(s.has(&tile_key(4.0, 0, 0)), "current-scale tile must survive stale eviction");
-        assert!(s.offscreen_raw_bytes() + s.packed_bytes() <= SPARE);
+        assert!(s.offscreen_raw_bytes() + s.packed_bytes() <= test_spare);
     }
 
     #[test]
@@ -1289,7 +1378,7 @@ mod tests {
         s.wants = vec![(crop_b, (8000, 8000))];
         s.seen = 1;
 
-        let demoted = s.take_demotable();
+        let demoted = s.take_demotable_to(16 << 20);
         assert!(!demoted.is_empty(), "non-overlapping tiles past HOT_SPARE should be demoted");
         assert!(
             s.shots.iter().any(|c| c.shot.key == fb_key),

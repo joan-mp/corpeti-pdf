@@ -2,16 +2,19 @@
 
 use crate::editor::{Editor, EditorFindHit};
 use crate::fling::{reach, Fling};
+use crate::ipc;
 use crate::markdown::{self, Block, FindHit, MdLayout};
 use crate::paint::*;
 use crate::pinch::Pinch;
-use crate::pool::{Boxes, Key as Part, Pool, Shot, Thumb};
+use crate::pool::{Boxes, Key as Part, PageEntry, Pool, Shot, Thumb};
 use crate::recent::{Recent, Seen};
 use crate::view::{Fit, Placed, Spot, View};
+use corpeti_core::edit::{build_pdf, format_page_ranges, parse_page_ranges, split_by_outline, PageSpec};
 use corpeti_core::nav::{self, Link, OutlineItem, Target};
-use corpeti_core::render::{list_layers, page_matrix, Cancel, LayerItem};
 use corpeti_core::object::ObjRef;
+use corpeti_core::render::{list_layers, page_matrix, Cancel, LayerItem};
 use corpeti_core::{Document, Error};
+use parking_lot::RwLock;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -30,8 +33,14 @@ pub enum Event {
     Below { seq: u64, id: ObjRef, items: Vec<OutlineItem> },
     /// A file picked in the dialog.
     Chosen(PathBuf),
+    /// One or more PDFs picked to insert/merge into the current document.
+    InsertChosen(Vec<PathBuf>),
     /// A save destination picked in the dialog.
     SaveChosen(PathBuf),
+    /// A split/extract destination picked in the dialog.
+    SplitChosen { kind: SplitKind, range: String, dest: PathBuf },
+    /// Subtle status notification from a background save/export.
+    Toast(String),
     /// Text pasted from the system clipboard.
     Pasted(String),
     Pinch(Pinch),
@@ -89,6 +98,23 @@ enum SideTab {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SplitKind {
+    Range,
+    Burst,
+    Chapters,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PageAction {
+    RotateLeft,
+    RotateRight,
+    Duplicate,
+    Delete,
+    Insert,
+    Split,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MdView {
     Read,
     Split,
@@ -102,11 +128,13 @@ enum Mode {
     Page(String),
     /// Typing what to find.
     Find,
+    /// Extract / Split PDF dialog.
+    Split { kind: SplitKind, range: String, error: Option<String> },
     Password { path: PathBuf, text: String, wrong: bool },
     Message { title: String, text: String },
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 enum Drag {
     None,
     /// Pressed on the page here; whether it has moved since.
@@ -121,6 +149,8 @@ enum Drag {
     MdEditSelect,
     /// Dragging scrollbar in Markdown mode (grab offset, is_editor).
     MdBar(f32, bool),
+    /// Dragging one or more page thumbnails to reorder or drop into another window.
+    Thumb { pages: Vec<usize>, start: (f32, f32), moved: bool, drop_slot: usize },
 }
 
 /// A place in the text: a page and how many of its characters come before.
@@ -145,6 +175,16 @@ struct Book {
     doc: Arc<Document>,
     pool: Pool,
     view: View,
+    /// Virtual page list supporting instant reorder, rotate, duplicate, delete & merge.
+    pages: Vec<PageEntry>,
+    plan_arc: Arc<RwLock<Vec<PageEntry>>>,
+    next_doc_id: usize,
+    /// Selected pages in the Pages thumbnail organizer.
+    selected: HashSet<usize>,
+    sel_anchor: Option<usize>,
+    undo: Vec<Vec<PageEntry>>,
+    redo: Vec<Vec<PageEntry>>,
+    dirty: bool,
     outline: Vec<OutlineItem>,
     /// Outline entries whose children show.
     open: HashSet<usize>,
@@ -309,6 +349,12 @@ pub struct App {
     zoomed: Option<Instant>,
     /// Since when the pointer rests on a button.
     rest: Option<(Button, Instant)>,
+    /// Since when the pointer rests on a Pages organizer toolbar button.
+    side_tip: Option<(PageAction, Instant)>,
+    /// External file currently being dragged over the window (OS drag-and-drop).
+    hovered_file: Option<PathBuf>,
+    /// Auto-fading bottom-center toast message.
+    toast: Option<(String, Instant)>,
     missing: Option<Instant>,
     last_tick: Option<Instant>,
     bar_cache: Option<(BarLook, tiny_skia::Pixmap)>,
@@ -326,6 +372,7 @@ const STATUS_BAR: f32 = 24.0;
 const SIDEBAR: f32 = 288.0;
 const SIDE_TABS: f32 = 34.0;
 const LAYER_HDR: f32 = 28.0;
+const PAGE_HDR: f32 = 32.0;
 const ROW: f32 = 30.0;
 const THUMB_ROW: f32 = 192.0;
 const EDGE_GRAB: f32 = 6.0;
@@ -370,6 +417,9 @@ impl App {
             bar_until: None,
             zoomed: None,
             rest: None,
+            side_tip: None,
+            hovered_file: None,
+            toast: None,
             missing: None,
             last_tick: None,
             bar_cache: None,
@@ -518,7 +568,22 @@ impl App {
         match e {
             Event::Wake => {}
             Event::Chosen(p) => self.open(&p, ""),
-            Event::SaveChosen(p) => self.write_markdown_to(p),
+            Event::InsertChosen(paths) => {
+                let slot = self
+                    .book
+                    .as_ref()
+                    .map_or(0, |b| self.selected_pages_sorted().last().map_or(b.view.current(), |&p| p) + 1);
+                self.org_insert_pdfs(&paths, slot);
+            }
+            Event::SaveChosen(p) => {
+                if self.book.is_some() {
+                    self.write_pdf_to(p);
+                } else {
+                    self.write_markdown_to(p);
+                }
+            }
+            Event::SplitChosen { kind, range, dest } => self.execute_split(kind, &range, dest),
+            Event::Toast(msg) => self.show_toast(msg),
             Event::Pasted(text) => {
                 if self.mode == Mode::Find {
                     let clean: String = text.chars().filter(|c| !c.is_control()).collect();
@@ -529,11 +594,17 @@ impl App {
                         let cur = self.md.as_ref().and_then(|m| m.find.as_ref()).map_or(String::new(), |f| f.text.clone());
                         self.md_look_for(cur + &clean);
                     }
+                } else if let Mode::Split { kind: SplitKind::Range, range, error } = &mut self.mode {
+                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    range.push_str(&clean);
+                    *error = None;
                 } else if self.md_editor_active() {
                     if let Some(md) = &mut self.md {
                         md.editor.insert(&text);
                         self.md_after_edit();
                     }
+                } else if self.book.is_some() {
+                    self.org_paste_pages(&text);
                 }
             }
             Event::Opened { seq, .. } | Event::OpenedMd { seq, .. } | Event::Outline { seq, .. } | Event::Below { seq, .. } if seq != self.seq => {}
@@ -602,13 +673,13 @@ impl App {
         self.remember();
         self.halt();
         self.md = None;
-        let (tell, d) = (self.tell.clone(), doc.clone());
-        let sizer = Box::new(move |p| {
-            let (w, h) = d.pages.page(&d, p).map_or((612.0, 792.0), |p| p.size());
-            let ok = |v: f64| if v.is_finite() { v.clamp(1.0, 1e6) } else { 612.0 };
-            (ok(w), ok(h))
-        });
-        let mut view = View::new(doc.pages.count(), sizer);
+        let tell = self.tell.clone();
+        let pages: Vec<PageEntry> = (0..doc.pages.count())
+            .map(|page| PageEntry { doc: doc.clone(), doc_id: 0, page, rotate_delta: 0 })
+            .collect();
+        let plan_arc = Arc::new(RwLock::new(pages.clone()));
+        let sizer = make_plan_sizer(plan_arc.clone());
+        let mut view = View::new(pages.len(), sizer);
         let seen = self.recent.get(&path).cloned();
         if let Some(s) = &seen {
             view.fit = s.fit;
@@ -622,6 +693,14 @@ impl App {
             doc,
             pool,
             view,
+            pages,
+            plan_arc,
+            next_doc_id: 1,
+            selected: HashSet::new(),
+            sel_anchor: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            dirty: false,
             outline: Vec::new(),
             open: HashSet::new(),
             layers,
@@ -647,6 +726,556 @@ impl App {
         self.remember();
     }
 
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now() + Duration::from_millis(2600)));
+        self.dirty = true;
+    }
+
+    pub fn hover_file(&mut self, path: Option<PathBuf>) {
+        self.hovered_file = path;
+        self.dirty = true;
+    }
+
+    pub fn drop_file(&mut self, path: PathBuf) {
+        self.hovered_file = None;
+        let in_pages_sidebar = self.book.is_some()
+            && !is_markdown(&path)
+            && self.sidebar
+            && self.active_side_tab() == SideTab::Pages
+            && self.pointer.is_some_and(|(x, _)| x < self.side());
+        if in_pages_sidebar {
+            let slot = self
+                .pointer
+                .map(|(_, y)| self.thumb_drop_slot(y))
+                .unwrap_or_else(|| self.book.as_ref().map_or(0, |b| b.view.count));
+            self.org_insert_pdfs(&[path], slot);
+            return;
+        }
+        if self.book.is_some() && !is_markdown(&path) && self.shift {
+            let slot = self.book.as_ref().map_or(0, |b| b.view.current() + 1);
+            self.org_insert_pdfs(&[path], slot);
+            return;
+        }
+        self.open(&path, "");
+    }
+
+    /// Check if another Corpeti window just released a cross-window thumbnail drag onto us.
+    pub fn check_external_drag(&mut self) {
+        if self.book.is_none() || matches!(self.drag, Drag::Thumb { .. }) {
+            return;
+        }
+        let Some((pdf_path, _count)) = ipc::claim_cross_window_drag() else { return };
+        let in_pages_sidebar = self.sidebar
+            && self.active_side_tab() == SideTab::Pages
+            && self.pointer.is_some_and(|(x, _)| x < self.side());
+        let slot = if in_pages_sidebar {
+            self.pointer.map_or(0, |(_, y)| self.thumb_drop_slot(y))
+        } else {
+            self.book.as_ref().map_or(0, |b| b.view.current() + 1)
+        };
+        self.org_insert_pdfs(&[pdf_path], slot);
+    }
+
+    fn selected_pages_sorted(&self) -> Vec<usize> {
+        let Some(b) = &self.book else { return Vec::new() };
+        if b.pages.is_empty() {
+            return Vec::new();
+        }
+        let mut sel: Vec<usize> = b.selected.iter().copied().filter(|&p| p < b.pages.len()).collect();
+        if sel.is_empty() {
+            sel.push(b.view.current().min(b.pages.len() - 1));
+        } else {
+            sel.sort_unstable();
+        }
+        sel
+    }
+
+    fn apply_page_plan(&mut self, next: Vec<PageEntry>, focus_page: usize, next_sel: HashSet<usize>, push_undo: bool) {
+        if next.is_empty() {
+            return;
+        }
+        self.halt();
+        let a = self.area();
+        let k = self.k as f64;
+        let Some(b) = &mut self.book else { return };
+        if push_undo {
+            b.undo.push(b.pages.clone());
+            if b.undo.len() > 64 {
+                b.undo.remove(0);
+            }
+            b.redo.clear();
+        }
+        b.pages = next.clone();
+        *b.plan_arc.write() = next.clone();
+        b.pool.set_plan(next);
+
+        let fit = b.view.fit;
+        let scale = b.view.scale;
+        let mut view = View::new(b.pages.len(), make_plan_sizer(b.plan_arc.clone()));
+        view.fit = fit;
+        view.resize(a[2] as f64, a[3] as f64, k);
+        if fit == Fit::Free {
+            view.scale = scale;
+            view.zoom(1.0, 0.0, 0.0);
+        }
+        let focus = focus_page.min(b.pages.len() - 1);
+        view.go_page(focus);
+        b.view = view;
+        b.selected = next_sel.into_iter().filter(|&p| p < b.pages.len()).collect();
+        b.sel_anchor = Some(focus);
+        b.dirty = true;
+        b.parts.clear();
+        b.links.clear();
+        b.select = None;
+        if let Some(f) = b.find.take() {
+            f.cancel.set();
+        }
+        self.last_thumb_page = Some(focus);
+        self.side_cache = None;
+        self.bar_cache = None;
+        self.dirty = true;
+    }
+
+    fn org_rotate(&mut self, delta: i32) {
+        let sel = self.selected_pages_sorted();
+        let Some(b) = &self.book else { return };
+        if sel.is_empty() {
+            return;
+        }
+        let mut next = b.pages.clone();
+        for &p in &sel {
+            next[p].rotate_delta = (next[p].rotate_delta + delta).rem_euclid(360);
+        }
+        let focus = sel[0];
+        let keep_sel: HashSet<usize> = sel.iter().copied().collect();
+        self.apply_page_plan(next, focus, keep_sel, true);
+        let label = if sel.len() == 1 { format!("Rotated page {}", focus + 1) } else { format!("Rotated {} pages", sel.len()) };
+        self.show_toast(label);
+    }
+
+    fn org_duplicate(&mut self) {
+        let sel = self.selected_pages_sorted();
+        let Some(b) = &self.book else { return };
+        if sel.is_empty() {
+            return;
+        }
+        let insert_at = *sel.last().unwrap() + 1;
+        let clones: Vec<PageEntry> = sel.iter().map(|&p| b.pages[p].clone()).collect();
+        let n = clones.len();
+        let mut next = b.pages.clone();
+        next.splice(insert_at..insert_at, clones);
+        let next_sel: HashSet<usize> = (insert_at..insert_at + n).collect();
+        self.apply_page_plan(next, insert_at, next_sel, true);
+        self.show_toast(if n == 1 { "Duplicated 1 page".into() } else { format!("Duplicated {n} pages") });
+    }
+
+    fn org_delete(&mut self) {
+        let sel = self.selected_pages_sorted();
+        let Some(b) = &self.book else { return };
+        if sel.is_empty() {
+            return;
+        }
+        if sel.len() >= b.pages.len() {
+            self.show_toast("Can’t delete every page");
+            return;
+        }
+        let remove: HashSet<usize> = sel.iter().copied().collect();
+        let next: Vec<PageEntry> = b
+            .pages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| (!remove.contains(&i)).then(|| e.clone()))
+            .collect();
+        let focus = sel[0].min(next.len() - 1);
+        let n = sel.len();
+        self.apply_page_plan(next, focus, HashSet::from([focus]), true);
+        self.show_toast(if n == 1 { "Deleted 1 page  •  Ctrl+Z to undo".into() } else { format!("Deleted {n} pages  •  Ctrl+Z to undo") });
+    }
+
+    fn org_reorder(&mut self, mut dragged: Vec<usize>, drop_slot: usize) {
+        let Some(b) = &self.book else { return };
+        dragged.sort_unstable();
+        dragged.dedup();
+        dragged.retain(|&p| p < b.pages.len());
+        if dragged.is_empty() {
+            return;
+        }
+        let set: HashSet<usize> = dragged.iter().copied().collect();
+        let before = dragged.iter().filter(|&&p| p < drop_slot).count();
+        let insert_at = drop_slot.saturating_sub(before);
+        let mut remaining: Vec<PageEntry> = Vec::with_capacity(b.pages.len());
+        let mut moved: Vec<PageEntry> = Vec::with_capacity(dragged.len());
+        for (i, e) in b.pages.iter().enumerate() {
+            if set.contains(&i) {
+                moved.push(e.clone());
+            } else {
+                remaining.push(e.clone());
+            }
+        }
+        let insert_at = insert_at.min(remaining.len());
+        let n = moved.len();
+        // Skip no-op drop onto the exact same position
+        let same = dragged.len() == n && dragged.iter().enumerate().all(|(k, &p)| p == insert_at + k);
+        if same {
+            return;
+        }
+        remaining.splice(insert_at..insert_at, moved);
+        let next_sel: HashSet<usize> = (insert_at..insert_at + n).collect();
+        self.apply_page_plan(remaining, insert_at, next_sel, true);
+        self.show_toast(if n == 1 {
+            format!("Moved page to position {}", insert_at + 1)
+        } else {
+            format!("Moved {n} pages to position {}", insert_at + 1)
+        });
+    }
+
+    fn org_insert_pdfs(&mut self, paths: &[PathBuf], at_slot: usize) {
+        let Some(b) = &mut self.book else { return };
+        let mut added: Vec<PageEntry> = Vec::new();
+        let mut failed: Option<String> = None;
+        for path in paths {
+            match Document::open(path) {
+                Ok(doc) if doc.pages.count() > 0 => {
+                    let doc_id = b.next_doc_id;
+                    b.next_doc_id += 1;
+                    for p in 0..doc.pages.count() {
+                        added.push(PageEntry { doc: doc.clone(), doc_id, page: p, rotate_delta: 0 });
+                    }
+                }
+                Ok(_) => failed = Some(format!("{} has no pages", name(path))),
+                Err(e) => failed = Some(format!("Can’t read {}: {e}", name(path))),
+            }
+        }
+        if added.is_empty() {
+            if let Some(msg) = failed {
+                self.show_toast(msg);
+            }
+            return;
+        }
+        let n = added.len();
+        let slot = at_slot.min(b.pages.len());
+        let mut next = b.pages.clone();
+        next.splice(slot..slot, added);
+        let next_sel: HashSet<usize> = (slot..slot + n).collect();
+        self.apply_page_plan(next, slot, next_sel, true);
+        self.show_toast(if n == 1 {
+            "Inserted 1 page  •  Ctrl+Z to undo".into()
+        } else {
+            format!("Inserted {n} pages  •  Ctrl+Z to undo")
+        });
+    }
+
+    fn selected_page_specs(&self) -> Vec<PageSpec> {
+        let sel = self.selected_pages_sorted();
+        let Some(b) = &self.book else { return Vec::new() };
+        sel.into_iter()
+            .map(|p| {
+                let e = &b.pages[p];
+                PageSpec::rotated(e.doc.clone(), e.page, e.rotate_delta)
+            })
+            .collect()
+    }
+
+    fn org_copy_pages(&mut self) {
+        let specs = self.selected_page_specs();
+        if specs.is_empty() {
+            return;
+        }
+        let n = specs.len();
+        match ipc::write_clipboard_pages(&specs) {
+            Ok((_, token)) => {
+                self.copied = Some((token, false));
+                self.show_toast(if n == 1 {
+                    "Copied 1 page — Ctrl+V in any window".into()
+                } else {
+                    format!("Copied {n} pages — Ctrl+V in any window")
+                });
+            }
+            Err(e) => self.show_toast(format!("Copy failed: {e}")),
+        }
+    }
+
+    fn org_paste_pages(&mut self, text: &str) -> bool {
+        let Some(pdf_path) = ipc::parse_clipboard_pages(text) else { return false };
+        let slot = self
+            .book
+            .as_ref()
+            .map_or(0, |b| self.selected_pages_sorted().last().map_or(b.view.current(), |&p| p) + 1);
+        self.org_insert_pdfs(&[pdf_path], slot);
+        true
+    }
+
+    fn org_undo(&mut self) {
+        let Some(b) = &mut self.book else { return };
+        let Some(prev) = b.undo.pop() else { return };
+        b.redo.push(b.pages.clone());
+        let cur = b.view.current().min(prev.len().saturating_sub(1));
+        self.apply_page_plan(prev, cur, HashSet::from([cur]), false);
+        self.show_toast("Undone");
+    }
+
+    fn org_redo(&mut self) {
+        let Some(b) = &mut self.book else { return };
+        let Some(next) = b.redo.pop() else { return };
+        b.undo.push(b.pages.clone());
+        let cur = b.view.current().min(next.len().saturating_sub(1));
+        self.apply_page_plan(next, cur, HashSet::from([cur]), false);
+        self.show_toast("Redone");
+    }
+
+    pub fn save_pdf(&mut self, save_as: bool) {
+        let Some(b) = &self.book else { return };
+        if !save_as && b.dirty {
+            let path = b.path.clone();
+            self.write_pdf_to(path);
+            return;
+        }
+        let tell = self.tell.clone();
+        let suggested = b.path.clone();
+        std::thread::spawn(move || {
+            let mut c = std::process::Command::new("zenity");
+            c.args([
+                "--file-selection",
+                "--save",
+                "--confirm-overwrite",
+                "--title=Save PDF",
+                "--file-filter=PDF documents | *.pdf *.PDF",
+                "--file-filter=All files | *",
+            ]);
+            c.arg(format!("--filename={}", suggested.display()));
+            let Ok(o) = c.stderr(std::process::Stdio::null()).output() else { return };
+            let path = o.stdout.strip_suffix(b"\n").unwrap_or(&o.stdout);
+            if o.status.success() && !path.is_empty() {
+                tell(Event::SaveChosen(PathBuf::from(String::from_utf8_lossy(path).into_owned())));
+            }
+        });
+    }
+
+    fn write_pdf_to(&mut self, path: PathBuf) {
+        let Some(b) = &self.book else { return };
+        let specs: Vec<PageSpec> = b
+            .pages
+            .iter()
+            .map(|e| PageSpec::rotated(e.doc.clone(), e.page, e.rotate_delta))
+            .collect();
+        let bytes = match build_pdf(&specs) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.mode = Mode::Message { title: format!("Can’t save {}", name(&path)), text: e.to_string() };
+                return;
+            }
+        };
+        let tmp = path.with_extension("corpeti.tmp");
+        let res = std::fs::write(&tmp, &bytes)
+            .and_then(|_| std::fs::rename(&tmp, &path))
+            .or_else(|_| {
+                let _ = std::fs::remove_file(&tmp);
+                std::fs::write(&path, &bytes)
+            });
+        match res {
+            Ok(()) => {
+                if let Ok(doc) = Document::open(&path) {
+                    let cur = self.book.as_ref().map_or(0, |b| b.view.current());
+                    let pages: Vec<PageEntry> = (0..doc.pages.count())
+                        .map(|p| PageEntry { doc: doc.clone(), doc_id: 0, page: p, rotate_delta: 0 })
+                        .collect();
+                    if let Some(b) = &mut self.book {
+                        b.path = path.clone();
+                        b.doc = doc;
+                        b.pages = pages.clone();
+                        *b.plan_arc.write() = pages.clone();
+                        b.pool.set_plan(pages);
+                        b.next_doc_id = 1;
+                        b.undo.clear();
+                        b.redo.clear();
+                        b.dirty = false;
+                        b.view.go_page(cur.min(b.pages.len().saturating_sub(1)));
+                    }
+                    self.bar_cache = None;
+                    self.remember();
+                    self.recent.save();
+                } else if let Some(b) = &mut self.book {
+                    b.path = path.clone();
+                    b.dirty = false;
+                    self.bar_cache = None;
+                }
+                self.show_toast(format!("Saved {}", name(&path)));
+            }
+            Err(e) => {
+                self.mode = Mode::Message { title: format!("Can’t save {}", name(&path)), text: e.to_string() };
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn choose_insert_pdf(&mut self) {
+        let tell = self.tell.clone();
+        let dir = self
+            .book
+            .as_ref()
+            .and_then(|b| b.path.parent().map(Path::to_path_buf));
+        std::thread::spawn(move || {
+            let mut c = std::process::Command::new("zenity");
+            c.args([
+                "--file-selection",
+                "--multiple",
+                "--separator=\n",
+                "--title=Insert / Merge PDF(s)",
+                "--file-filter=PDF documents | *.pdf *.PDF *.Pdf",
+                "--file-filter=All files | *",
+            ]);
+            if let Some(d) = dir {
+                c.arg(format!("--filename={}/", d.display()));
+            }
+            let Ok(o) = c.stderr(std::process::Stdio::null()).output() else { return };
+            if o.status.success() {
+                let paths: Vec<PathBuf> = String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(PathBuf::from)
+                    .collect();
+                if !paths.is_empty() {
+                    tell(Event::InsertChosen(paths));
+                }
+            }
+        });
+    }
+
+    fn open_split_modal(&mut self) {
+        if self.book.is_none() {
+            return;
+        }
+        let sel = self.selected_pages_sorted();
+        let range = format_page_ranges(&sel);
+        self.mode = Mode::Split { kind: SplitKind::Range, range, error: None };
+        self.dirty = true;
+    }
+
+    fn run_split_export(&mut self) {
+        let Mode::Split { kind, range, .. } = self.mode.clone() else { return };
+        let Some(b) = &self.book else { return };
+        if kind == SplitKind::Range {
+            if let Err(e) = parse_page_ranges(&range, b.pages.len()) {
+                self.mode = Mode::Split { kind, range, error: Some(e.to_string()) };
+                return;
+            }
+        } else if kind == SplitKind::Chapters && split_by_outline(&b.doc).is_empty() {
+            self.mode = Mode::Split { kind, range, error: Some("This PDF has no outline chapters.".into()) };
+            return;
+        }
+        self.mode = Mode::Read;
+        let tell = self.tell.clone();
+        let base_dir = b.path.parent().map(Path::to_path_buf);
+        let stem = b.path.file_stem().and_then(|s| s.to_str()).unwrap_or("document").to_string();
+        std::thread::spawn(move || {
+            let mut c = std::process::Command::new("zenity");
+            if kind == SplitKind::Range {
+                c.args([
+                    "--file-selection",
+                    "--save",
+                    "--confirm-overwrite",
+                    "--title=Export Extracted Pages",
+                    "--file-filter=PDF documents | *.pdf *.PDF",
+                ]);
+                let fname = match &base_dir {
+                    Some(d) => format!("{}/{stem}_extract.pdf", d.display()),
+                    None => format!("{stem}_extract.pdf"),
+                };
+                c.arg(format!("--filename={fname}"));
+            } else {
+                c.args([
+                    "--file-selection",
+                    "--directory",
+                    if kind == SplitKind::Burst {
+                        "--title=Choose Output Folder for Burst Pages"
+                    } else {
+                        "--title=Choose Output Folder for Chapters"
+                    },
+                ]);
+                if let Some(d) = &base_dir {
+                    c.arg(format!("--filename={}/", d.display()));
+                }
+            }
+            let Ok(o) = c.stderr(std::process::Stdio::null()).output() else { return };
+            let path = o.stdout.strip_suffix(b"\n").unwrap_or(&o.stdout);
+            if o.status.success() && !path.is_empty() {
+                tell(Event::SplitChosen {
+                    kind,
+                    range,
+                    dest: PathBuf::from(String::from_utf8_lossy(path).into_owned()),
+                });
+            }
+        });
+    }
+
+    fn execute_split(&mut self, kind: SplitKind, range: &str, dest: PathBuf) {
+        let Some(b) = &self.book else { return };
+        let pages = b.pages.clone();
+        let doc = b.doc.clone();
+        let stem = b.path.file_stem().and_then(|s| s.to_str()).unwrap_or("document").to_string();
+        let range = range.to_string();
+        let tell = self.tell.clone();
+        std::thread::spawn(move || {
+            let msg = match kind {
+                SplitKind::Range => match parse_page_ranges(&range, pages.len()) {
+                    Ok(indices) => {
+                        let specs: Vec<PageSpec> = indices
+                            .iter()
+                            .map(|&i| PageSpec::rotated(pages[i].doc.clone(), pages[i].page, pages[i].rotate_delta))
+                            .collect();
+                        match build_pdf(&specs).and_then(|bytes| std::fs::write(&dest, &bytes).map_err(Error::from)) {
+                            Ok(()) => format!("Exported {} pages → {}", specs.len(), name(&dest)),
+                            Err(e) => format!("Export failed: {e}"),
+                        }
+                    }
+                    Err(e) => format!("Invalid range: {e}"),
+                },
+                SplitKind::Burst => {
+                    let width = pages.len().to_string().len().max(3);
+                    let mut ok = 0usize;
+                    let mut err = None;
+                    for (i, e) in pages.iter().enumerate() {
+                        let out_p = dest.join(format!("{stem}_p{:0width$}.pdf", i + 1));
+                        match build_pdf(&[PageSpec::rotated(e.doc.clone(), e.page, e.rotate_delta)])
+                            .and_then(|bytes| std::fs::write(&out_p, &bytes).map_err(Error::from))
+                        {
+                            Ok(()) => ok += 1,
+                            Err(e) => {
+                                err = Some(e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    match err {
+                        Some(e) => format!("Burst failed: {e}"),
+                        None => format!("Burst {ok} pages into {}", name(&dest)),
+                    }
+                }
+                SplitKind::Chapters => {
+                    let chunks = split_by_outline(&doc);
+                    let mut ok = 0usize;
+                    let mut err = None;
+                    for (idx, (title, idxs)) in chunks.iter().enumerate() {
+                        let specs: Vec<PageSpec> = idxs.iter().map(|&p| PageSpec::new(doc.clone(), p)).collect();
+                        let out_p = dest.join(format!("{:02}_{title}.pdf", idx + 1));
+                        match build_pdf(&specs).and_then(|bytes| std::fs::write(&out_p, &bytes).map_err(Error::from)) {
+                            Ok(()) => ok += 1,
+                            Err(e) => {
+                                err = Some(e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    match err {
+                        Some(e) => format!("Chapter split failed: {e}"),
+                        None => format!("Split into {ok} chapters in {}", name(&dest)),
+                    }
+                }
+            };
+            tell(Event::Toast(msg));
+        });
+    }
+
     /// Note where the reader is, for next time.
     pub fn remember(&mut self) {
         if let Some(b) = &self.book {
@@ -666,7 +1295,8 @@ impl App {
 
     pub fn title(&self) -> String {
         if let Some(b) = &self.book {
-            format!("{} — Corpeti PDF", name(&b.path))
+            let dot = if b.dirty { " •" } else { "" };
+            format!("{}{dot} — Corpeti PDF", name(&b.path))
         } else if let Some(md) = &self.md {
             let dot = if md.editor.dirty { " •" } else { "" };
             format!("{}{dot} — Corpeti", md.name())
@@ -762,10 +1392,51 @@ impl App {
         if self.side_tabs().len() > 1 {
             y += SIDE_TABS;
         }
-        if self.active_side_tab() == SideTab::Layers {
-            y += LAYER_HDR;
+        match self.active_side_tab() {
+            SideTab::Layers => y += LAYER_HDR,
+            SideTab::Pages => y += PAGE_HDR,
+            SideTab::Outline => {}
         }
         y + 6.0
+    }
+
+    fn page_toolbar_y(&self) -> f32 {
+        self.header() + if self.side_tabs().len() > 1 { SIDE_TABS } else { 0.0 }
+    }
+
+    fn page_action_buttons(&self) -> Vec<(PageAction, Area)> {
+        if self.active_side_tab() != SideTab::Pages || self.side() <= 0.0 {
+            return Vec::new();
+        }
+        let w = self.side();
+        let y = self.page_toolbar_y() + 3.0;
+        let h = PAGE_HDR - 6.0;
+        let actions = [
+            PageAction::RotateLeft,
+            PageAction::RotateRight,
+            PageAction::Duplicate,
+            PageAction::Delete,
+            PageAction::Insert,
+            PageAction::Split,
+        ];
+        let bw = ((w - 16.0 - 4.0 * (actions.len() as f32 - 1.0)) / actions.len() as f32).clamp(24.0, 42.0);
+        let total = bw * actions.len() as f32 + 4.0 * (actions.len() as f32 - 1.0);
+        let start_x = ((w - total) * 0.5).max(6.0);
+        actions
+            .into_iter()
+            .enumerate()
+            .map(|(i, act)| (act, Area::new(start_x + i as f32 * (bw + 4.0), y, bw, h)))
+            .collect()
+    }
+
+    fn page_action_at(&self, x: f32, y: f32) -> Option<PageAction> {
+        self.page_action_buttons().into_iter().find(|(_, a)| a.has(x, y)).map(|(act, _)| act)
+    }
+
+    fn thumb_drop_slot(&self, y: f32) -> usize {
+        let top = self.side_content_top();
+        let count = self.book.as_ref().map_or(0, |b| b.view.count);
+        ((y - top + self.side_scroll) / THUMB_ROW).round().clamp(0.0, count as f32) as usize
     }
 
     fn side_row_height(&self) -> f32 {
@@ -860,7 +1531,10 @@ impl App {
         left(Button::Open, 36.0, 8.0);
         if let Some(b) = &self.book {
             let n = b.view.count.to_string().len();
-            left(Button::PageField, (self.fonts.width(&format!("{0} / {0}", "0".repeat(n)), 13.0) + 24.0).max(72.0), 0.0);
+            left(Button::PageField, (self.fonts.width(&format!("{0} / {0}", "0".repeat(n)), 13.0) + 24.0).max(72.0), if b.dirty { 6.0 } else { 0.0 });
+            if b.dirty {
+                left(Button::Save, 34.0, 0.0);
+            }
         } else if self.md.is_some() {
             // Compact segmented pill: Read | Split | Edit, plus Save
             left(Button::MdRead, 48.0, 0.0);
@@ -1408,18 +2082,22 @@ impl App {
             Target::Uri(u) => browse(&u),
             Target::Page { index, x, y } => {
                 let Some(b) = &self.book else { return };
+                // Map original doc page index to its current virtual position.
+                let vpage = b.pages.iter().position(|e| e.doc_id == 0 && e.page == index).unwrap_or(index.min(b.pages.len().saturating_sub(1)));
                 let y = y.and_then(|y| {
-                    let p = b.doc.pages.page(&b.doc, index).ok()?;
+                    let e = b.pages.get(vpage)?;
+                    let mut p = e.doc.pages.page(&e.doc, e.page).ok()?;
+                    p.rotate = (p.rotate + e.rotate_delta).rem_euclid(360);
                     let at = page_matrix(&p, 1.0).0.apply(x.unwrap_or(p.crop_box.x0), y).1 / p.size().1;
                     (0.0..=1.0).contains(&at).then_some(at)
                 });
                 let above = 24.0 * self.k as f64;
                 self.jump(|v| match y {
                     Some(y) => {
-                        v.go(Spot { page: index, y });
+                        v.go(Spot { page: vpage, y });
                         v.scroll(0.0, -above);
                     }
-                    None => v.go_page(index),
+                    None => v.go_page(vpage),
                 });
             }
         }
@@ -1433,11 +2111,13 @@ impl App {
             return None;
         }
         let at = b.view.visible().into_iter().find(|p| px >= p.x && py >= p.y && px < p.x + p.w && py < p.y + p.h)?;
-        let page = b.doc.pages.page(&b.doc, at.page).ok()?;
+        let entry = b.pages.get(at.page)?.clone();
+        let mut page = entry.doc.pages.page(&entry.doc, entry.page).ok()?;
+        page.rotate = (page.rotate + entry.rotate_delta).rem_euclid(360);
         if b.links.len() > 64 {
             b.links.clear();
         }
-        let links = b.links.entry(at.page).or_insert_with(|| nav::links(&b.doc, &page));
+        let links = b.links.entry(at.page).or_insert_with(|| nav::links(&entry.doc, &page));
         let m = page_matrix(&page, b.view.scale).0;
         let (u, v) = ((px - at.x) as f64, (py - at.y) as f64);
         links.iter().rev().find(|l| {
@@ -1466,9 +2146,15 @@ impl App {
     }
 
     pub fn cursor(&mut self) -> CursorIcon {
-        let Some((x, y)) = self.pointer else { return CursorIcon::Default };
-        match self.drag {
+        let Some((x, y)) = self.pointer else {
+            return if matches!(self.drag, Drag::Thumb { moved: true, .. }) { CursorIcon::Copy } else { CursorIcon::Default };
+        };
+        match &self.drag {
             Drag::Pan { moved: true, .. } => return CursorIcon::Grabbing,
+            Drag::Thumb { moved: true, .. } => {
+                let (w, h) = self.logical();
+                return if x < 0.0 || y < 0.0 || x >= w || y >= h { CursorIcon::Copy } else { CursorIcon::Grabbing };
+            }
             Drag::Bar(_) | Drag::MdBar(_, _) => return CursorIcon::Default,
             Drag::Select | Drag::MdSelect | Drag::MdEditSelect => return CursorIcon::Text,
             _ => {}
@@ -1480,6 +2166,9 @@ impl App {
             return CursorIcon::Text;
         }
         if self.header_shown() && y < HEADER || x < self.side() || self.modal() {
+            if x < self.side() && self.active_side_tab() == SideTab::Pages && self.row_at(x, y).is_some() {
+                return CursorIcon::Grab;
+            }
             return CursorIcon::Default;
         }
         if let Some(a) = self.find_areas().filter(|a| a[0].has(x, y)) {
@@ -1520,7 +2209,7 @@ impl App {
     }
 
     fn modal(&self) -> bool {
-        matches!(self.mode, Mode::Password { .. } | Mode::Message { .. })
+        matches!(self.mode, Mode::Password { .. } | Mode::Message { .. } | Mode::Split { .. })
     }
 
     /// The pointer moved to a place in pixels, or left.
@@ -1530,12 +2219,27 @@ impl App {
         let Some((x, y)) = self.pointer else {
             self.reveal = false;
             self.rest = None;
+            self.side_tip = None;
             return;
         };
         self.reveal = self.fullscreen && y < if self.reveal { HEADER + 12.0 } else { 3.0 };
         let b = self.button_at(x, y);
         if b != self.rest.map(|r| r.0) {
             self.rest = b.map(|b| (b, Instant::now()));
+        }
+        let act = self.page_action_at(x, y);
+        if act != self.side_tip.map(|r| r.0) {
+            self.side_tip = act.map(|a| (a, Instant::now()));
+        }
+        if matches!(self.drag, Drag::Thumb { .. }) {
+            let slot = self.thumb_drop_slot(y);
+            if let Drag::Thumb { start, moved, drop_slot, .. } = &mut self.drag {
+                if *moved || (x - start.0).hypot(y - start.1) > 6.0 {
+                    *moved = true;
+                    *drop_slot = slot;
+                }
+            }
+            return;
         }
         match &mut self.drag {
             Drag::None => {
@@ -1614,6 +2318,7 @@ impl App {
                 }
                 self.show_bar();
             }
+            Drag::Thumb { .. } => {}
         }
     }
 
@@ -1629,9 +2334,45 @@ impl App {
 
     pub fn press(&mut self, down: bool, middle: bool) {
         self.dirty = true;
-        let Some((x, y)) = self.pointer else { return };
         if !down {
             let drag = std::mem::replace(&mut self.drag, Drag::None);
+            if let Drag::Thumb { pages, moved, drop_slot, .. } = drag {
+                if moved {
+                    let (w, h) = self.logical();
+                    let outside = self.pointer.is_none_or(|(x, y)| x < 0.0 || y < 0.0 || x >= w || y >= h);
+                    if outside {
+                        if let Some(b) = &self.book {
+                            let specs: Vec<PageSpec> = pages
+                                .iter()
+                                .filter_map(|&p| b.pages.get(p))
+                                .map(|e| PageSpec::rotated(e.doc.clone(), e.page, e.rotate_delta))
+                                .collect();
+                            if !specs.is_empty() {
+                                let n = specs.len();
+                                if let Ok((_, token)) = ipc::publish_cross_window_drag(&specs) {
+                                    self.copied = Some((token, false));
+                                    self.show_toast(if n == 1 {
+                                        "Dropped 1 page — hover another Corpeti window or Ctrl+V".into()
+                                    } else {
+                                        format!("Dropped {n} pages — hover another Corpeti window or Ctrl+V")
+                                    });
+                                }
+                            }
+                        }
+                    } else if self.pointer.is_some_and(|(x, _)| x < self.side() + 24.0) {
+                        self.org_reorder(pages, drop_slot);
+                    }
+                } else if let Some(&page) = pages.first() {
+                    if let Some(b) = &mut self.book {
+                        b.selected.clear();
+                        b.selected.insert(page);
+                        b.sel_anchor = Some(page);
+                    }
+                    self.jump(|v| v.go_page(page));
+                }
+                return;
+            }
+            let Some((x, y)) = self.pointer else { return };
             if drag == Drag::Select {
                 self.copy(true);
             } else if drag == Drag::MdSelect {
@@ -1656,8 +2397,10 @@ impl App {
             }
             return;
         }
+        let Some((x, y)) = self.pointer else { return };
         self.halt();
         self.rest = None;
+        self.side_tip = None;
         if let Some(d) = self.edge_at(x, y).filter(|_| !middle) {
             return self.asks.push(Ask::Resize(d));
         }
@@ -1683,6 +2426,25 @@ impl App {
             } else if all.has(x, y) {
                 return self.open_find();
             }
+        }
+        if matches!(self.mode, Mode::Split { .. }) {
+            let (card, tabs, cancel_btn, export_btn) = self.split_modal_areas();
+            if !card.has(x, y) || cancel_btn.has(x, y) {
+                self.mode = Mode::Read;
+            } else if export_btn.has(x, y) {
+                self.run_split_export();
+            } else {
+                for (k, a) in tabs {
+                    if a.has(x, y) {
+                        if let Mode::Split { kind, error, .. } = &mut self.mode {
+                            *kind = k;
+                            *error = None;
+                        }
+                        break;
+                    }
+                }
+            }
+            return;
         }
         if matches!(self.mode, Mode::Message { .. }) && (self.book.is_some() || self.md.is_some()) {
             self.mode = Mode::Read;
@@ -1722,10 +2484,55 @@ impl App {
                 }
                 return;
             }
-            // Page thumbnail click -> jump to page
+            // Page organizer toolbar & thumbnail multi-select / drag-to-reorder
             if self.active_side_tab() == SideTab::Pages {
+                if let Some(act) = self.page_action_at(x, y) {
+                    match act {
+                        PageAction::RotateLeft => self.org_rotate(-90),
+                        PageAction::RotateRight => self.org_rotate(90),
+                        PageAction::Duplicate => self.org_duplicate(),
+                        PageAction::Delete => self.org_delete(),
+                        PageAction::Insert => self.choose_insert_pdf(),
+                        PageAction::Split => self.open_split_modal(),
+                    }
+                    return;
+                }
                 if let Some(page) = self.row_at(x, y) {
-                    self.jump(|v| v.go_page(page));
+                    if self.ctrl {
+                        if let Some(b) = &mut self.book {
+                            if !b.selected.remove(&page) {
+                                b.selected.insert(page);
+                            }
+                            b.sel_anchor = Some(page);
+                        }
+                        self.jump(|v| v.go_page(page));
+                        return;
+                    }
+                    if self.shift {
+                        if let Some(b) = &mut self.book {
+                            let anchor = b.sel_anchor.unwrap_or(b.view.current());
+                            let (lo, hi) = (anchor.min(page), anchor.max(page));
+                            b.selected.clear();
+                            for p in lo..=hi {
+                                b.selected.insert(p);
+                            }
+                        }
+                        self.jump(|v| v.go_page(page));
+                        return;
+                    }
+                    let drag_pages = if let Some(b) = &self.book {
+                        if b.selected.contains(&page) && b.selected.len() > 1 {
+                            let mut v: Vec<usize> = b.selected.iter().copied().collect();
+                            v.sort_unstable();
+                            v
+                        } else {
+                            vec![page]
+                        }
+                    } else {
+                        vec![page]
+                    };
+                    let slot = self.thumb_drop_slot(y);
+                    self.drag = Drag::Thumb { pages: drag_pages, start: (x, y), moved: false, drop_slot: slot };
                 }
                 return;
             }
@@ -1982,7 +2789,13 @@ impl App {
                     md.layout = None;
                 }
             }
-            Button::Save => self.save_markdown(false),
+            Button::Save => {
+                if self.book.is_some() {
+                    self.save_pdf(false);
+                } else {
+                    self.save_markdown(false);
+                }
+            }
             Button::Find => {
                 let has = self.book.as_ref().is_some_and(|b| b.find.is_some())
                     || self.md.as_ref().is_some_and(|m| m.find.is_some());
@@ -2067,6 +2880,37 @@ impl App {
                     _ => {}
                 }
             }
+            Mode::Split { kind, range, error } => match named {
+                Some(NamedKey::Escape) => return self.mode = Mode::Read,
+                Some(NamedKey::Enter) => return self.run_split_export(),
+                Some(NamedKey::Tab) => {
+                    *kind = match *kind {
+                        SplitKind::Range => SplitKind::Burst,
+                        SplitKind::Burst => SplitKind::Chapters,
+                        SplitKind::Chapters => SplitKind::Range,
+                    };
+                    *error = None;
+                    return;
+                }
+                Some(NamedKey::Backspace) if *kind == SplitKind::Range => {
+                    if self.ctrl {
+                        range.clear();
+                    } else {
+                        let _ = range.pop();
+                    }
+                    *error = None;
+                    return;
+                }
+                _ if self.ctrl && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("v")) && *kind == SplitKind::Range => {
+                    return self.asks.push(Ask::Paste);
+                }
+                _ if *kind == SplitKind::Range && !typed.is_empty() && !typed.chars().any(|c| c.is_control()) => {
+                    range.push_str(typed);
+                    *error = None;
+                    return;
+                }
+                _ => return,
+            },
             Mode::Password { path, text: t, .. } => match named {
                 Some(NamedKey::Escape) => return self.mode = Mode::Read,
                 Some(NamedKey::Backspace) => {
@@ -2095,6 +2939,18 @@ impl App {
                 "q" | "w" => return self.asks.push(Ask::Quit),
                 "f" => return self.open_find(),
                 "s" if self.md.is_some() => return self.save_markdown(self.shift),
+                "s" if self.book.is_some() => return self.save_pdf(self.shift),
+                "z" if self.book.is_some() => {
+                    if self.shift {
+                        self.org_redo();
+                    } else {
+                        self.org_undo();
+                    }
+                    return;
+                }
+                "y" if self.book.is_some() => return self.org_redo(),
+                "v" if self.book.is_some() => return self.asks.push(Ask::Paste),
+                "d" if self.book.is_some() && self.sidebar && self.active_side_tab() == SideTab::Pages => return self.org_duplicate(),
                 "e" if self.md.is_some() => {
                     if let Some(md) = &mut self.md {
                         md.view = if md.view == MdView::Read { MdView::Edit } else { MdView::Read };
@@ -2130,10 +2986,26 @@ impl App {
                 }
                 "+" | "=" if self.md.is_some() => return self.zoom_middle(1.15),
                 "-" | "_" if self.md.is_some() => return self.zoom_middle(1.0 / 1.15),
-                "c" if self.book.is_some() => return self.copy(false),
+                "c" if self.book.is_some() => {
+                    if self.selected().is_some() {
+                        self.copy(false);
+                    } else if self.sidebar && self.active_side_tab() == SideTab::Pages {
+                        self.org_copy_pages();
+                    } else {
+                        self.copy(false);
+                    }
+                    return;
+                }
                 "a" if self.book.is_some() => {
+                    let over_pages = self.sidebar
+                        && self.active_side_tab() == SideTab::Pages
+                        && self.pointer.is_some_and(|(x, _)| x < self.side());
                     let b = self.book.as_mut().unwrap();
-                    b.select = Some(((0, 0), (b.view.count - 1, usize::MAX)));
+                    if over_pages {
+                        b.selected = (0..b.pages.len()).collect();
+                    } else {
+                        b.select = Some(((0, 0), (b.view.count - 1, usize::MAX)));
+                    }
                     return;
                 }
                 "g" | "l" if self.book.is_some() => return self.mode = Mode::Page(String::new()),
@@ -2423,7 +3295,18 @@ impl App {
                 }
             }
             Some(NamedKey::F9) => self.click(Button::Outline),
+            Some(NamedKey::Delete | NamedKey::Backspace)
+                if self.sidebar
+                    && self.active_side_tab() == SideTab::Pages
+                    && (self.pointer.is_some_and(|(x, _)| x < self.side())
+                        || self.book.as_ref().is_some_and(|b| !b.selected.is_empty())) =>
+            {
+                self.org_delete();
+            }
             _ => match ch.as_str() {
+                "r" if !self.ctrl && !self.alt && self.sidebar && self.active_side_tab() == SideTab::Pages => {
+                    self.org_rotate(if self.shift { -90 } else { 90 });
+                }
                 "+" | "=" => self.zoom_middle(1.2),
                 "-" | "_" => self.zoom_middle(1.0 / 1.2),
                 "0" if self.ctrl => self.fit(Fit::Auto),
@@ -2636,7 +3519,7 @@ impl App {
         self.dirty = false;
         self.wake_at = None;
         let mut moving = self.tick(now);
-        if let (Drag::Select, Some((_, y))) = (self.drag, self.pointer) {
+        if let (Drag::Select, Some((_, y))) = (&self.drag, self.pointer) {
             // Past the edges, the page goes along.
             let (top, bottom) = (self.header() + 12.0, self.logical().1 - 12.0);
             let past = (y - bottom).max(0.0) + (y - top).min(0.0);
@@ -2646,6 +3529,22 @@ impl App {
                 }
                 self.extend();
                 moving = true;
+            }
+        }
+        // Smooth auto-scroll while dragging thumbnails near the top/bottom of the sidebar.
+        if let (Drag::Thumb { moved: true, .. }, Some((x, y))) = (&self.drag, self.pointer) {
+            if x < self.side() + 24.0 {
+                let top = self.side_content_top() + 28.0;
+                let bottom = self.logical().1 - 28.0;
+                let past = (y - bottom).max(0.0) + (y - top).min(0.0);
+                if past != 0.0 {
+                    self.side_scroll_by((past.clamp(-48.0, 48.0) * 0.35 * self.k) as f64);
+                    let slot = self.thumb_drop_slot(y);
+                    if let Drag::Thumb { drop_slot, .. } = &mut self.drag {
+                        *drop_slot = slot;
+                    }
+                    moving = true;
+                }
             }
         }
         self.want(now);
@@ -2920,9 +3819,10 @@ impl App {
         let hover = self.pointer.and_then(|(x, y)| self.button_at(x, y));
         let typing = matches!(self.mode, Mode::Page(_));
         let md_view = self.md.as_ref().map(|m| m.view);
-        let md_dirty = self.md.as_ref().is_some_and(|m| m.editor.dirty);
+        let md_dirty = self.md.as_ref().is_some_and(|m| m.editor.dirty)
+            || self.book.as_ref().is_some_and(|b| b.dirty);
         let title = if let Some(b) = &self.book {
-            name(&b.path)
+            if b.dirty { format!("{} •", name(&b.path)) } else { name(&b.path) }
         } else if let Some(md) = &self.md {
             if md.editor.dirty { format!("{} •", md.name()) } else { md.name() }
         } else {
@@ -3049,6 +3949,25 @@ impl App {
     }
 
     fn draw_tip(&mut self, f: &mut Frame, now: Instant) {
+        if let Some((act, since)) = self.side_tip {
+            let until = since + Duration::from_millis(450);
+            if now < until {
+                self.wait(until);
+            } else if let Some((_, a)) = self.page_action_buttons().into_iter().find(|x| x.0 == act) {
+                let text = match act {
+                    PageAction::RotateLeft => "Rotate left  Shift+R",
+                    PageAction::RotateRight => "Rotate right  R",
+                    PageAction::Duplicate => "Duplicate page  Ctrl+D",
+                    PageAction::Delete => "Delete page  Del",
+                    PageAction::Insert => "Insert / Merge PDFs",
+                    PageAction::Split => "Extract / Split PDF",
+                };
+                let w = self.fonts.width(text, 12.2) + 18.0;
+                let x = (a.x + (a.w - w) * 0.5).clamp(6.0, (self.logical().0 - w - 6.0).max(6.0));
+                self.card(f, Area::new(x, a.y + a.h + 5.0, w, 26.0), |p, a| p.label(text, a, 12.2, TEXT));
+                return;
+            }
+        }
         let Some((b, since)) = self.rest else { return };
         let until = since + Duration::from_millis(500);
         if now < until {
@@ -3236,10 +4155,22 @@ impl App {
     }
 
     fn draw_side_pages(&mut self, f: &mut Frame, w: f32, top: f32, h: f32, tabs: &[(SideTab, &'static str)]) {
+        let page_btns = self.page_action_buttons();
+        let hover_act = self.pointer.and_then(|(x, y)| self.page_action_at(x, y));
+        let hover_row = self.pointer.and_then(|(x, y)| self.row_at(x, y));
+        let drag_state = match &self.drag {
+            Drag::Thumb { pages, moved: true, drop_slot, .. } => Some((pages.clone(), *drop_slot)),
+            _ => None,
+        };
+        let ext_drop_slot = self
+            .hovered_file
+            .as_ref()
+            .filter(|p| !is_markdown(p))
+            .and_then(|_| self.pointer.filter(|&(x, _)| x < w).map(|(_, y)| self.thumb_drop_slot(y)));
+
         let Some(b) = &self.book else { return };
         let k = self.k;
         let cur_page = b.view.current();
-        let hover = self.pointer.and_then(|(x, y)| self.row_at(x, y));
         let (max_w, max_h, mw_px, mh_px) = thumb_box(w, k);
 
         let all = Area::new(0.0, top, w, h - top);
@@ -3248,12 +4179,14 @@ impl App {
 
         let mut cur_y = top;
         if tabs.len() > 1 {
-            draw_side_tab_strip(&mut p, w, cur_y, SideTab::Pages, tabs);
             cur_y += SIDE_TABS;
         }
+        let hdr_top = cur_y;
+        cur_y += PAGE_HDR;
         let list_top = cur_y + 6.0;
         let first = (self.side_scroll / THUMB_ROW).floor().max(0.0) as usize;
         let mut blits: Vec<(Arc<Thumb>, [i32; 4])> = Vec::new();
+        let multi_sel = b.selected.len() > 1;
 
         for page in first..b.view.count {
             let slot_y = list_top + page as f32 * THUMB_ROW - self.side_scroll;
@@ -3264,7 +4197,11 @@ impl App {
                 continue;
             }
             let active = page == cur_page;
-            if hover == Some(page) {
+            let selected = b.selected.contains(&page);
+            let being_dragged = drag_state.as_ref().is_some_and(|(pgs, _)| pgs.contains(&page));
+            if selected && multi_sel {
+                p.rect(Area::new(10.0, slot_y + 3.0, w - 20.0, THUMB_ROW - 6.0), 8.0, ACCENT, 0.14);
+            } else if hover_row == Some(page) && drag_state.is_none() {
                 p.rect(Area::new(10.0, slot_y + 3.0, w - 20.0, THUMB_ROW - 6.0), 8.0, RAISED, 0.85);
             }
             let thumb = b.pool.thumb(page, mw_px, mh_px);
@@ -3278,13 +4215,13 @@ impl App {
             };
             let card_x = ((w - pw) * 0.5).round();
             let card_y = (slot_y + 10.0 + (max_h - ph) * 0.5).round();
-            if active {
-                p.rect(Area::new(card_x - 3.0, card_y - 3.0, pw + 6.0, ph + 6.0), 3.5, ACCENT, 1.0);
+            if active || selected {
+                p.rect(Area::new(card_x - 3.0, card_y - 3.0, pw + 6.0, ph + 6.0), 3.5, ACCENT, if active { 1.0 } else { 0.72 });
             } else {
                 p.rect(Area::new(card_x - 1.0, card_y - 1.0, pw + 2.0, ph + 2.0), 1.5, EDGE, 0.9);
             }
-            p.rect(Area::new(card_x, card_y, pw, ph), 0.0, [0xf8, 0xf8, 0xf6], 1.0);
-            if let Some(t) = thumb.filter(|t| !t.px.is_empty()) {
+            p.rect(Area::new(card_x, card_y, pw, ph), 0.0, if being_dragged { [0xbd, 0xbd, 0xba] } else { [0xf8, 0xf8, 0xf6] }, 1.0);
+            if let Some(t) = thumb.filter(|t| !t.px.is_empty() && !being_dragged) {
                 let dst = [
                     (card_x * k).round() as i32,
                     (card_y * k).round() as i32,
@@ -3295,14 +4232,43 @@ impl App {
             }
             let lbl = (page + 1).to_string();
             let lw = self.fonts.width(&lbl, 11.8);
-            p.text(&lbl, (w - lw) * 0.5, slot_y + 10.0 + max_h + 19.0, 11.8, if active { ACCENT } else { DIM });
+            p.text(&lbl, (w - lw) * 0.5, slot_y + 10.0 + max_h + 19.0, 11.8, if active || selected { ACCENT } else { DIM });
         }
 
-        // Re-paint top tab strip over any scrolled card peeking up into it
+        // Crisp amber insertion bar when dragging thumbnails or hovering an external PDF file
+        let drop_slot = drag_state
+            .as_ref()
+            .filter(|_| self.pointer.is_some_and(|(x, _)| x < w + 24.0))
+            .map(|(_, slot)| *slot)
+            .or(ext_drop_slot);
+        if let Some(slot) = drop_slot {
+            let line_y = (list_top + slot as f32 * THUMB_ROW - self.side_scroll).clamp(cur_y + 2.0, h - 4.0);
+            p.rect(Area::new(14.0, line_y - 1.5, w - 28.0, 3.0), 1.5, ACCENT, 1.0);
+            p.rect(Area::new(11.0, line_y - 4.0, 8.0, 8.0), 4.0, ACCENT, 1.0);
+            p.rect(Area::new(w - 19.0, line_y - 4.0, 8.0, 8.0), 4.0, ACCENT, 1.0);
+        }
+
+        // Paint top tab strip + compact Page Organizer toolbar over any scrolled card peeking up
+        p.rect(Area::new(0.0, top, w, cur_y - top), 0.0, BAR, 1.0);
         if tabs.len() > 1 {
-            p.rect(Area::new(0.0, top, w, SIDE_TABS), 0.0, BAR, 1.0);
             draw_side_tab_strip(&mut p, w, top, SideTab::Pages, tabs);
         }
+        let can_del = b.view.count > 1 && b.selected.len() < b.view.count;
+        for &(act, a) in &page_btns {
+            if hover_act == Some(act) {
+                p.rect(a, 6.0, RAISED, 1.0);
+            }
+            let (icon, col) = match act {
+                PageAction::RotateLeft => (Icon::RotateLeft, TEXT),
+                PageAction::RotateRight => (Icon::RotateRight, TEXT),
+                PageAction::Duplicate => (Icon::Duplicate, TEXT),
+                PageAction::Delete => (Icon::Trash, if can_del { TEXT } else { [0x58, 0x59, 0x60] }),
+                PageAction::Insert => (Icon::Insert, ACCENT),
+                PageAction::Split => (Icon::Split, TEXT),
+            };
+            p.icon(icon, a, col);
+        }
+        p.rect(Area::new(0.0, hdr_top + PAGE_HDR - 1.0, w - 1.0, 1.0), 0.0, EDGE, 0.8);
 
         // Subtle scrollbar indicator when the page list overflows vertically
         let view_h = (h - list_top).max(1.0);
@@ -3317,7 +4283,7 @@ impl App {
         p.rect(Area::new(w - 1.0, top, 1.0, h - top), 0.0, EDGE, 1.0);
         f.over(&p.pix, 0, (top * k).round() as i32);
 
-        // Blit rendered thumbnail bitmaps directly onto the framebuffer, clipped below tabs.
+        // Blit rendered thumbnail bitmaps directly onto the framebuffer, clipped below toolbar.
         let clip_top = (cur_y * k).round() as i32;
         let clip_w = ((w - 1.0) * k).round().max(0.0) as i32;
         let clip_h = ((h * k).round() as i32 - clip_top).max(0);
@@ -3325,6 +4291,23 @@ impl App {
         for (thumb, dst) in blits {
             blit_thumb(f, &thumb, dst, clip);
         }
+    }
+
+    fn split_modal_areas(&self) -> (Area, [(SplitKind, Area); 3], Area, Area) {
+        let (w, h) = self.logical();
+        let cw = (w - 32.0).clamp(280.0, 440.0);
+        let ch = 224.0;
+        let card = Area::new((w - cw) * 0.5, (h - ch) * 0.5, cw, ch);
+        let tw = (cw - 48.0 - 8.0) / 3.0;
+        let ty = card.y + 54.0;
+        let tabs = [
+            (SplitKind::Range, Area::new(card.x + 24.0, ty, tw, 30.0)),
+            (SplitKind::Burst, Area::new(card.x + 24.0 + tw + 4.0, ty, tw, 30.0)),
+            (SplitKind::Chapters, Area::new(card.x + 24.0 + (tw + 4.0) * 2.0, ty, tw, 30.0)),
+        ];
+        let export_btn = Area::new(card.x + card.w - 24.0 - 96.0, card.y + card.h - 48.0, 96.0, 32.0);
+        let cancel_btn = Area::new(export_btn.x - 84.0, card.y + card.h - 48.0, 76.0, 32.0);
+        (card, tabs, cancel_btn, export_btn)
     }
 
     fn draw_panels(&mut self, f: &mut Frame, now: Instant) {
@@ -3341,6 +4324,59 @@ impl App {
             return;
         }
         match self.mode.clone() {
+            Mode::Split { kind, range, error } => {
+                let (card, tabs, cancel_btn, export_btn) = self.split_modal_areas();
+                let count = self.book.as_ref().map_or(0, |b| b.pages.len());
+                let ch_count = self.book.as_ref().map_or(0, |b| split_by_outline(&b.doc).len());
+                self.card(f, card, |p, a| {
+                    p.text("Extract & Split PDF", a.x + 24.0, a.y + 36.0, 15.0, TEXT);
+                    for (k, ta) in tabs {
+                        let active = k == kind;
+                        p.rect(ta, 6.0, if active { ACCENT } else { BAR }, if active { 0.95 } else { 1.0 });
+                        let lbl = match k {
+                            SplitKind::Range => "Range",
+                            SplitKind::Burst => "Burst All",
+                            SplitKind::Chapters => "Chapters",
+                        };
+                        p.label(lbl, ta, 12.2, if active { EDGE } else { DIM });
+                    }
+                    let y_body = a.y + 102.0;
+                    match kind {
+                        SplitKind::Range => {
+                            let r = Area::new(a.x + 24.0, y_body, a.w - 48.0, 38.0);
+                            p.rect(r, 7.0, ACCENT, 1.0);
+                            p.rect(Area::new(r.x + 1.5, r.y + 1.5, r.w - 3.0, r.h - 3.0), 5.5, CANVAS, 1.0);
+                            let ty = r.y + r.h * 0.5 + 4.8;
+                            let end = if range.is_empty() {
+                                p.text(&format!("e.g. 1-3, 7, 10-{count}  (or odd / even)"), r.x + 12.0, ty, 13.0, DIM);
+                                r.x + 11.0
+                            } else {
+                                p.text(&range, r.x + 12.0, ty, 13.5, TEXT)
+                            };
+                            p.rect(Area::new(end + 1.5, r.y + 8.0, 1.5, r.h - 16.0), 0.0, ACCENT, 1.0);
+                            let note = error.as_deref().unwrap_or("1-based ranges, comma-separated. Enter to export.");
+                            p.text(note, a.x + 24.0, y_body + 56.0, 12.0, if error.is_some() { ALERT } else { DIM });
+                        }
+                        SplitKind::Burst => {
+                            p.text(&format!("Export all {count} pages as individual PDF files"), a.x + 24.0, y_body + 20.0, 13.5, TEXT);
+                            p.text("You’ll pick a destination folder next.", a.x + 24.0, y_body + 44.0, 12.2, DIM);
+                        }
+                        SplitKind::Chapters => {
+                            if ch_count > 0 {
+                                p.text(&format!("Split into {ch_count} PDFs by top-level outline chapters"), a.x + 24.0, y_body + 20.0, 13.5, TEXT);
+                                p.text("You’ll pick a destination folder next.", a.x + 24.0, y_body + 44.0, 12.2, DIM);
+                            } else {
+                                p.text("This PDF has no outline chapters.", a.x + 24.0, y_body + 20.0, 13.5, ALERT);
+                                p.text("Switch to Range or Burst All instead.", a.x + 24.0, y_body + 44.0, 12.2, DIM);
+                            }
+                        }
+                    }
+                    p.rect(cancel_btn, 6.0, BAR, 1.0);
+                    p.label("Cancel", cancel_btn, 12.8, DIM);
+                    p.rect(export_btn, 6.0, ACCENT, 0.95);
+                    p.label("Export…", export_btn, 12.8, EDGE);
+                });
+            }
             Mode::Password { path, text, wrong } => {
                 let cw = (w - 32.0).min(400.0);
                 let a = Area::new((w - cw) / 2.0, (h - 170.0) / 2.0, cw, 170.0);
@@ -3370,30 +4406,64 @@ impl App {
             }
             _ if self.book.is_none() && self.md.is_none() => self.draw_start(f),
             _ => {
-                let Some((x, y)) = self.pointer.filter(|_| self.drag == Drag::None) else { return };
-                if x < self.side() || self.header_shown() && y < HEADER {
-                    return;
+                if let Some((x, y)) = self.pointer.filter(|_| self.drag == Drag::None) {
+                    if x >= self.side() && !(self.header_shown() && y < HEADER) {
+                        let uri = if self.book.is_some() {
+                            self.link_at(x, y).and_then(|l| match l.target(&self.book.as_ref()?.doc)? {
+                                Target::Uri(u) => Some(u),
+                                _ => None,
+                            })
+                        } else if let Some(r) = self.md_panes().1.filter(|r| r.has(x, y)) {
+                            let fonts = self.fonts;
+                            self.md.as_mut().and_then(|md| {
+                                let doc_y = (y - r.y) + md.read_scroll;
+                                md.ensure_layout(fonts, r.w).link_at(x - r.x, doc_y).map(str::to_string)
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(u) = uri {
+                            let t = self.fonts.elide(&u, 12.5, (w - self.side()) * 0.7);
+                            let cw = self.fonts.width(&t, 12.5) + 20.0;
+                            let bot = if self.md.as_ref().is_some_and(|m| m.view != MdView::Read) { STATUS_BAR } else { 0.0 };
+                            let side = if y > h - 60.0 - bot && x < self.side() + cw + 20.0 { w - cw - 8.0 } else { self.side() + 8.0 };
+                            self.card(f, Area::new(side, h - 36.0 - bot, cw, 28.0), |p, a| p.label(&t, a, 12.5, TEXT));
+                        }
+                    }
                 }
-                let uri = if self.book.is_some() {
-                    self.link_at(x, y).and_then(|l| match l.target(&self.book.as_ref()?.doc)? {
-                        Target::Uri(u) => Some(u),
-                        _ => None,
-                    })
-                } else if let Some(r) = self.md_panes().1.filter(|r| r.has(x, y)) {
-                    let fonts = self.fonts;
-                    self.md.as_mut().and_then(|md| {
-                        let doc_y = (y - r.y) + md.read_scroll;
-                        md.ensure_layout(fonts, r.w).link_at(x - r.x, doc_y).map(str::to_string)
-                    })
-                } else {
-                    None
-                };
-                let Some(u) = uri else { return };
-                let t = self.fonts.elide(&u, 12.5, (w - self.side()) * 0.7);
-                let cw = self.fonts.width(&t, 12.5) + 20.0;
-                let bot = if self.md.as_ref().is_some_and(|m| m.view != MdView::Read) { STATUS_BAR } else { 0.0 };
-                let side = if y > h - 60.0 - bot && x < self.side() + cw + 20.0 { w - cw - 8.0 } else { self.side() + 8.0 };
-                self.card(f, Area::new(side, h - 36.0 - bot, cw, 28.0), |p, a| p.label(&t, a, 12.5, TEXT));
+            }
+        }
+        // Floating badge while dragging page thumbnails or hovering an external PDF to insert
+        if let (Drag::Thumb { pages, moved: true, .. }, Some((x, y))) = (&self.drag, self.pointer) {
+            let label = if x > self.side() + 24.0 {
+                format!("Drag to another Corpeti window ({} {})", pages.len(), if pages.len() == 1 { "page" } else { "pages" })
+            } else if pages.len() == 1 {
+                format!("Move Page {}", pages[0] + 1)
+            } else {
+                format!("Move {} pages", pages.len())
+            };
+            let cw = self.fonts.width(&label, 12.5) + 22.0;
+            let gx = (x + 14.0).clamp(6.0, (w - cw - 6.0).max(6.0));
+            let gy = (y - 14.0).clamp(HEADER + 6.0, (h - 36.0).max(HEADER + 6.0));
+            self.card(f, Area::new(gx, gy, cw, 28.0), |p, a| p.label(&label, a, 12.5, ACCENT));
+        } else if let (Some(hp), Some((x, y))) = (self.hovered_file.as_ref().filter(|p| !is_markdown(p)), self.pointer) {
+            if self.book.is_some() && self.sidebar && self.active_side_tab() == SideTab::Pages && x < self.side() {
+                let label = format!("Drop to insert {}", name(hp));
+                let cw = self.fonts.width(&label, 12.5) + 22.0;
+                let gx = (x + 12.0).clamp(6.0, (w - cw - 6.0).max(6.0));
+                let gy = (y - 14.0).clamp(HEADER + 6.0, (h - 36.0).max(HEADER + 6.0));
+                self.card(f, Area::new(gx, gy, cw, 28.0), |p, a| p.label(&label, a, 12.5, ACCENT));
+            }
+        }
+        // Calm bottom-center auto-fading toast
+        if let Some((msg, until)) = self.toast.clone() {
+            if now < until {
+                self.wait(until);
+                let cw = (self.fonts.width(&msg, 12.8) + 28.0).min((w - 32.0).max(120.0));
+                let tx = self.side() + ((w - self.side()) - cw) * 0.5;
+                self.card(f, Area::new(tx.max(8.0), h - 46.0, cw, 32.0), |p, a| p.label(&msg, a, 12.8, TEXT));
+            } else {
+                self.toast = None;
             }
         }
     }
@@ -3439,6 +4509,21 @@ impl App {
         }
         f.over(&p.pix, 0, (HEADER * self.k).round() as i32);
     }
+}
+
+fn make_plan_sizer(plan: Arc<RwLock<Vec<PageEntry>>>) -> Box<dyn Fn(usize) -> (f64, f64)> {
+    Box::new(move |idx| {
+        let entry = plan.read().get(idx).cloned();
+        let (w, h) = entry
+            .and_then(|e| {
+                let mut p = e.doc.pages.page(&e.doc, e.page).ok()?;
+                p.rotate = (p.rotate + e.rotate_delta).rem_euclid(360);
+                Some(p.size())
+            })
+            .unwrap_or((612.0, 792.0));
+        let ok = |v: f64| if v.is_finite() { v.clamp(1.0, 1e6) } else { 612.0 };
+        (ok(w), ok(h))
+    })
 }
 
 /// Logical & physical max bounding box `(max_w, max_h, max_w_px, max_h_px)` for sidebar page thumbnails.
@@ -3802,5 +4887,65 @@ mod tests {
         }
         assert!(app.side_scroll > at_lift + 10.0, "touchpad flick should coast kinetically after lift");
         assert_eq!(app.place(), initial_place);
+    }
+
+    #[test]
+    fn page_organizer_reorder_rotate_duplicate_delete_undo_and_copy_paste() {
+        let make_pdf = |n: usize| {
+            let mut kids = String::new();
+            let mut objs = String::new();
+            for i in 0..n {
+                let id = 3 + i;
+                kids.push_str(&format!("{id} 0 R "));
+                let h = 600 + i * 50;
+                objs.push_str(&format!("{id} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 500 {h}] >> endobj\n"));
+            }
+            let pdf = format!(
+                "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Count {n} /Kids [{kids}] >> endobj\n{objs}"
+            );
+            Document::from_bytes(pdf.into_bytes()).unwrap()
+        };
+
+        // Window A
+        let mut a = App::new(Arc::new(|_| {}));
+        a.resize(1000, 700, 1.0);
+        a.show(PathBuf::from("a.pdf"), make_pdf(4));
+        a.sidebar = true;
+        a.layout();
+        assert_eq!(a.book.as_ref().unwrap().pages.len(), 4);
+
+        // Rotate page 1 (index 0) +90°
+        a.org_rotate(90);
+        assert_eq!(a.book.as_ref().unwrap().pages[0].rotate_delta, 90);
+        assert!(a.book.as_ref().unwrap().dirty);
+
+        // Duplicate page 1 -> 5 pages
+        a.org_duplicate();
+        assert_eq!(a.book.as_ref().unwrap().pages.len(), 5);
+        assert_eq!(a.book.as_ref().unwrap().pages[1].rotate_delta, 90);
+
+        // Reorder page 4 (last) to slot 0
+        a.org_reorder(vec![4], 0);
+        assert_eq!(a.book.as_ref().unwrap().pages[0].page, 3);
+
+        // Delete page 0 -> back to 4 pages
+        a.org_delete();
+        assert_eq!(a.book.as_ref().unwrap().pages.len(), 4);
+
+        // Undo brings page back -> 5 pages
+        a.org_undo();
+        assert_eq!(a.book.as_ref().unwrap().pages.len(), 5);
+
+        // Copy selected page(s) from Window A and paste into Window B
+        a.org_copy_pages();
+        let token = a.copied.take().expect("clipboard token").0;
+        assert!(token.starts_with(ipc::CLIP_PREFIX));
+
+        let mut b = App::new(Arc::new(|_| {}));
+        b.resize(1000, 700, 1.0);
+        b.show(PathBuf::from("b.pdf"), make_pdf(2));
+        assert!(b.org_paste_pages(&token));
+        assert_eq!(b.book.as_ref().unwrap().pages.len(), 3);
+        assert!(b.book.as_ref().unwrap().dirty);
     }
 }

@@ -6,6 +6,7 @@
 mod app;
 mod editor;
 mod fling;
+mod ipc;
 mod markdown;
 mod math;
 mod math_syms;
@@ -259,7 +260,13 @@ impl ApplicationHandler<Event> for Shell {
                 let s = m.state();
                 (self.app.ctrl, self.app.alt, self.app.shift) = (s.control_key(), s.alt_key(), s.shift_key());
             }
-            WindowEvent::CursorMoved { position, .. } => self.app.point(Some((position.x, position.y))),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.app.point(Some((position.x, position.y)));
+                self.app.check_external_drag();
+            }
+            WindowEvent::CursorEntered { .. } | WindowEvent::Focused(true) => {
+                self.app.check_external_drag();
+            }
             WindowEvent::CursorLeft { .. } => self.app.point(None),
             WindowEvent::MouseInput { state, button: b @ (MouseButton::Left | MouseButton::Middle), .. } => self.app.press(state == ElementState::Pressed, b == MouseButton::Middle),
             WindowEvent::MouseInput { state: ElementState::Pressed, .. } => self.app.halt(),
@@ -269,7 +276,9 @@ impl ApplicationHandler<Event> for Shell {
             },
             WindowEvent::PinchGesture { delta, .. } => self.app.event(Event::Pinch(pinch::Pinch::Move { zoom: 1.0 + delta, dx: 0.0, dy: 0.0 })),
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if event.state == ElementState::Pressed => self.app.key(&event.logical_key, event.text.as_deref()),
-            WindowEvent::DroppedFile(p) => self.app.open(&p, ""),
+            WindowEvent::HoveredFile(p) => self.app.hover_file(Some(p)),
+            WindowEvent::HoveredFileCancelled => self.app.hover_file(None),
+            WindowEvent::DroppedFile(p) => self.app.drop_file(p),
             _ => return,
         }
         self.after(el);
@@ -316,7 +325,7 @@ fn main() {
     let mut args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     match args.first().map(|s| s.as_str()) {
         Some("--help" | "-h") => {
-            println!("usage: corpeti-pdf [FILE]\n\nSupports PDF (including layers) and Markdown (reading & editing).\nKeys: arrows, Space, Page Up/Down, Home, End; Ctrl +/-/0/1/2 zoom; digits or Ctrl+G go to page;\nCtrl+F find, Enter/Shift+Enter next and previous; Ctrl+C copy, Ctrl+V paste, Ctrl+A select all;\nMarkdown: Ctrl+N new, Ctrl+E read/edit, Ctrl+\\ split preview, Ctrl+S save, Ctrl+B/I/K format;\nF9 pages/contents/layers, F11 full screen, Alt+Left back, Ctrl+O open, Ctrl+Q quit");
+            println!("usage: corpeti-pdf [FILE]\n\nSupports PDF (layers, page organizer, merge/split) and Markdown (reading & editing).\nKeys: arrows, Space, Page Up/Down, Home, End; Ctrl +/-/0/1/2 zoom; digits or Ctrl+G go to page;\nCtrl+F find, Enter/Shift+Enter next and previous; Ctrl+C copy, Ctrl+V paste, Ctrl+A select all;\nPages sidebar (F9): drag to reorder or drag to another window, R/Shift+R rotate, Ctrl+D duplicate,\nDel delete, Ctrl+C/V copy-paste pages across windows, Ctrl+Z/Y undo/redo, Ctrl+S save;\nMarkdown: Ctrl+N new, Ctrl+E read/edit, Ctrl+\\ split preview, Ctrl+S save, Ctrl+B/I/K format;\nF9 pages/contents/layers, F11 full screen, Alt+Left back, Ctrl+O open, Ctrl+Q quit");
             return;
         }
         Some("--version") => return println!("corpeti-pdf {}", env!("CARGO_PKG_VERSION")),

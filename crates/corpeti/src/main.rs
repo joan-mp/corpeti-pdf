@@ -1,6 +1,8 @@
+use corpeti_core::edit::{build_pdf, parse_page_ranges, split_by_outline, PageSpec};
 use corpeti_core::render::{Cancel, Renderer};
 use corpeti_core::Document;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Pixel size with the long side at `side` (same rounding as the arena).
@@ -240,6 +242,197 @@ fn main() {
             eprintln!("{} characters in {:.1} ms", text.chars.len(), t.elapsed().as_secs_f64() * 1e3);
             let _ = std::io::stdout().write_all(text.text.as_bytes());
         }
-        _ => eprintln!("usage: corpeti info FILE... | text FILE PAGE | render FILE PAGE OUT.ppm [SIDE] | arena FILE SIDE PREFIX PAGE..."),
+        Some("merge") if args.len() >= 4 => cmd_merge(&args[2..]),
+        Some("split") if args.len() >= 3 => cmd_split(&args[2..]),
+        _ => eprintln!(
+            "usage: corpeti info FILE... | text FILE PAGE | render FILE PAGE OUT.ppm [SIDE] |\n       corpeti merge OUT.pdf IN1.pdf[:RANGES] IN2.pdf[:RANGES]... |\n       corpeti split FILE.pdf (--pages RANGES -o OUT.pdf | --burst [-o DIR] | --chapters [-o DIR]) |\n       corpeti arena FILE SIDE PREFIX PAGE..."
+        ),
+    }
+}
+
+fn cmd_merge(args: &[String]) {
+    let out_path = Path::new(&args[0]);
+    let inputs = &args[1..];
+    let t = Instant::now();
+    let mut specs = Vec::new();
+    for raw in inputs {
+        let (file, range) = if Path::new(raw).exists() {
+            (raw.as_str(), None)
+        } else if let Some((f, r)) = raw.rsplit_once(':') {
+            (f, Some(r))
+        } else {
+            (raw.as_str(), None)
+        };
+        let doc = match Document::open(file) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("corpeti merge: {file}: {e}");
+                std::process::exit(1);
+            }
+        };
+        let n = doc.pages.count();
+        let pages = match range {
+            Some(r) => match parse_page_ranges(r, n) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("corpeti merge: {file}:{r}: {e}");
+                    std::process::exit(1);
+                }
+            },
+            None => (0..n).collect(),
+        };
+        for p in pages {
+            specs.push(PageSpec::new(doc.clone(), p));
+        }
+    }
+    let bytes = match build_pdf(&specs) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("corpeti merge: {e}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(e) = std::fs::write(out_path, &bytes) {
+        eprintln!("corpeti merge: {}: {e}", out_path.display());
+        std::process::exit(1);
+    }
+    println!(
+        "merged {} pages from {} files -> {} ({:.1} KB in {:.1} ms)",
+        specs.len(),
+        inputs.len(),
+        out_path.display(),
+        bytes.len() as f64 / 1024.0,
+        t.elapsed().as_secs_f64() * 1e3
+    );
+}
+
+fn cmd_split(args: &[String]) {
+    let file = &args[0];
+    let mut pages_spec: Option<String> = None;
+    let mut burst = false;
+    let mut chapters = false;
+    let mut out_arg: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pages" | "-p" if i + 1 < args.len() => {
+                pages_spec = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--burst" => {
+                burst = true;
+                i += 1;
+            }
+            "--chapters" => {
+                chapters = true;
+                i += 1;
+            }
+            "-o" | "--out" if i + 1 < args.len() => {
+                out_arg = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            other => {
+                eprintln!("corpeti split: unknown argument {other}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let t = Instant::now();
+    let doc = match Document::open(file) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("corpeti split: {file}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let stem = Path::new(file)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("split");
+
+    if let Some(spec) = pages_spec {
+        let pages = match parse_page_ranges(&spec, doc.pages.count()) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("corpeti split: invalid --pages '{spec}': {e}");
+                std::process::exit(1);
+            }
+        };
+        let out_path = out_arg.unwrap_or_else(|| PathBuf::from(format!("{stem}_extract.pdf")));
+        let specs: Vec<PageSpec> = pages.iter().map(|&p| PageSpec::new(doc.clone(), p)).collect();
+        let bytes = match build_pdf(&specs) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("corpeti split: {e}");
+                std::process::exit(1);
+            }
+        };
+        if let Err(e) = std::fs::write(&out_path, &bytes) {
+            eprintln!("corpeti split: {}: {e}", out_path.display());
+            std::process::exit(1);
+        }
+        println!(
+            "extracted {} pages -> {} ({:.1} KB in {:.1} ms)",
+            specs.len(),
+            out_path.display(),
+            bytes.len() as f64 / 1024.0,
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    } else if chapters {
+        let chunks = split_by_outline(&doc);
+        if chunks.is_empty() {
+            eprintln!("corpeti split: {file} has no outline chapters");
+            std::process::exit(1);
+        }
+        let dir = out_arg.unwrap_or_else(|| PathBuf::from(format!("{stem}_chapters")));
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("corpeti split: {}: {e}", dir.display());
+            std::process::exit(1);
+        }
+        for (idx, (title, pages)) in chunks.iter().enumerate() {
+            let specs: Vec<PageSpec> = pages.iter().map(|&p| PageSpec::new(doc.clone(), p)).collect();
+            let bytes = build_pdf(&specs).unwrap_or_else(|e| {
+                eprintln!("corpeti split: {e}");
+                std::process::exit(1);
+            });
+            let out_path = dir.join(format!("{:02}_{title}.pdf", idx + 1));
+            if let Err(e) = std::fs::write(&out_path, &bytes) {
+                eprintln!("corpeti split: {}: {e}", out_path.display());
+                std::process::exit(1);
+            }
+        }
+        println!(
+            "split into {} chapter files in {} ({:.1} ms)",
+            chunks.len(),
+            dir.display(),
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    } else if burst {
+        let dir = out_arg.unwrap_or_else(|| PathBuf::from(format!("{stem}_pages")));
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("corpeti split: {}: {e}", dir.display());
+            std::process::exit(1);
+        }
+        let n = doc.pages.count();
+        let width = n.to_string().len().max(3);
+        for p in 0..n {
+            let bytes = build_pdf(&[PageSpec::new(doc.clone(), p)]).unwrap_or_else(|e| {
+                eprintln!("corpeti split: page {}: {e}", p + 1);
+                std::process::exit(1);
+            });
+            let out_path = dir.join(format!("{stem}_p{:0width$}.pdf", p + 1));
+            if let Err(e) = std::fs::write(&out_path, &bytes) {
+                eprintln!("corpeti split: {}: {e}", out_path.display());
+                std::process::exit(1);
+            }
+        }
+        println!(
+            "burst {n} pages into {} ({:.1} ms)",
+            dir.display(),
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    } else {
+        eprintln!("corpeti split: specify --pages RANGES, --burst, or --chapters");
+        std::process::exit(1);
     }
 }
