@@ -1460,6 +1460,7 @@ pub struct FindHit {
 
 pub struct MdLayout {
     pub width: f32,
+    pub max_col_w: Option<f32>,
     pub zoom: f32,
     pub total_h: f32,
     pub headings: Vec<HeadingEntry>,
@@ -1489,7 +1490,7 @@ impl MdLayout {
     #[cfg(test)]
     pub fn build(blocks: &[Block], fonts: &Fonts, pane_w: f32, zoom: f32, total_lines: usize) -> Self {
         let empty_details = HashSet::new();
-        Self::build_with(blocks, fonts, pane_w, zoom, total_lines, None, None, &empty_details)
+        Self::build_with(blocks, fonts, pane_w, Some(900.0), zoom, total_lines, None, None, &empty_details)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1497,6 +1498,7 @@ impl MdLayout {
         blocks: &[Block],
         fonts: &Fonts,
         pane_w: f32,
+        max_col_w: Option<f32>,
         zoom: f32,
         total_lines: usize,
         images: Option<&Arc<ImageStore>>,
@@ -1504,8 +1506,16 @@ impl MdLayout {
         open_details: &HashSet<usize>,
     ) -> Self {
         let zoom = zoom.clamp(0.6, 2.5);
-        let pad_x = (pane_w * 0.06).clamp(20.0, 48.0);
-        let col_w = (pane_w - pad_x * 2.0).clamp(180.0, 760.0 * zoom.sqrt());
+        let (pad_x, col_w) = match max_col_w {
+            None => {
+                let p = (pane_w * 0.03).clamp(20.0, 32.0);
+                (p, (pane_w - p * 2.0).max(180.0))
+            }
+            Some(cap) => {
+                let p = (pane_w * 0.05).clamp(20.0, 44.0);
+                (p, (pane_w - p * 2.0).clamp(180.0, cap.max(480.0) * zoom.sqrt()))
+            }
+        };
         let x0 = ((pane_w - col_w) / 2.0).max(pad_x);
         let top_pad = 28.0 * zoom;
 
@@ -1547,6 +1557,7 @@ impl MdLayout {
 
         MdLayout {
             width: pane_w,
+            max_col_w,
             zoom,
             total_h: b.y,
             headings: b.headings,

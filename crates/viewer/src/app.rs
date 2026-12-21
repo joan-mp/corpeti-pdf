@@ -202,11 +202,16 @@ struct Book {
     find: Option<Find>,
 }
 
+const MD_WIDTH_READING: f32 = 900.0;
+const MD_WIDTH_WIDE: f32 = 1240.0;
+
 struct MdDoc {
     path: Option<PathBuf>,
     editor: Editor,
     view: MdView,
     zoom: f32,
+    /// Maximum rendered column width in logical px (`None` = full pane width).
+    max_col_w: Option<f32>,
     read_scroll: f32,
     blocks_ver: u64,
     blocks: Vec<Block>,
@@ -238,6 +243,7 @@ impl MdDoc {
             editor,
             view,
             zoom: 1.0,
+            max_col_w: Some(MD_WIDTH_READING),
             read_scroll: 0.0,
             blocks_ver,
             blocks,
@@ -266,6 +272,7 @@ impl MdDoc {
         let cur_img_ver = self.images.version();
         let need = self.layout.as_ref().is_none_or(|l| {
             (l.width - pane_w).abs() > 0.5
+                || l.max_col_w != self.max_col_w
                 || (l.zoom - self.zoom).abs() > 0.001
                 || self.img_ver != cur_img_ver
                 || self.layout_details_ver != self.details_ver
@@ -277,6 +284,7 @@ impl MdDoc {
                 &self.blocks,
                 fonts,
                 pane_w,
+                self.max_col_w,
                 self.zoom,
                 total_lines,
                 Some(&self.images),
@@ -1588,10 +1596,11 @@ impl App {
             right(Button::ZoomOut, 32.0, 6.0);
             right(Button::Fit, 36.0, 2.0);
             right(Button::Find, 36.0, 0.0);
-        } else if self.md.is_some() && w > 520.0 {
+        } else if self.md.is_some() && w > 550.0 {
             right(Button::ZoomIn, 32.0, 0.0);
             right(Button::Percent, 54.0, 0.0);
             right(Button::ZoomOut, 32.0, 6.0);
+            right(Button::Fit, 36.0, 2.0);
             right(Button::Find, 36.0, 0.0);
         }
         out
@@ -1953,6 +1962,55 @@ impl App {
         self.halt();
         if let Some(b) = &mut self.book {
             b.view.set_fit(f);
+        }
+    }
+
+    fn md_set_width(&mut self, width: Option<f32>, label: impl Into<String>) {
+        let (_, rp) = self.md_panes();
+        let fonts = self.fonts;
+        if let Some(md) = &mut self.md {
+            let old_frac = rp.and_then(|r| {
+                let lay = md.layout.as_ref()?;
+                let max_s = (lay.total_h - r.h).max(0.0);
+                (max_s > 1.0).then_some((md.read_scroll / max_s).clamp(0.0, 1.0))
+            });
+            md.max_col_w = width;
+            md.layout = None;
+            if let (Some(frac), Some(r)) = (old_frac, rp) {
+                let new_total = md.ensure_layout(fonts, r.w).total_h;
+                md.read_scroll = frac * (new_total - r.h).max(0.0);
+            }
+        }
+        self.show_toast(label);
+    }
+
+    fn md_cycle_width(&mut self) {
+        let cur = self.md.as_ref().and_then(|m| m.max_col_w);
+        match cur {
+            Some(w) if w < MD_WIDTH_WIDE - 1.0 => self.md_set_width(Some(MD_WIDTH_WIDE), "Width: Wide (1240 px)"),
+            Some(_) => self.md_set_width(None, "Width: Full"),
+            None => self.md_set_width(Some(MD_WIDTH_READING), "Width: Reading (900 px)"),
+        }
+    }
+
+    fn md_toggle_full_width(&mut self) {
+        if self.md.as_ref().is_some_and(|m| m.max_col_w.is_none()) {
+            self.md_set_width(Some(MD_WIDTH_READING), "Width: Reading (900 px)");
+        } else {
+            self.md_set_width(None, "Width: Full");
+        }
+    }
+
+    fn md_nudge_width(&mut self, delta: f32) {
+        let (_, rp) = self.md_panes();
+        let pane_cap = rp.map_or(1600.0, |r| (r.w - 64.0).max(560.0));
+        let cur = self.md.as_ref().and_then(|m| m.max_col_w).unwrap_or(pane_cap);
+        let next = cur + delta;
+        if delta > 0.0 && next >= pane_cap {
+            self.md_set_width(None, "Width: Full");
+        } else {
+            let clamped = ((next / 20.0).round() * 20.0).clamp(560.0, pane_cap.max(560.0));
+            self.md_set_width(Some(clamped), format!("Width: {} px", clamped as u32));
         }
     }
 
@@ -2860,8 +2918,12 @@ impl App {
                 }
             }
             Button::Fit => {
-                let wide = self.book.as_ref().is_some_and(|b| b.view.fit == Fit::Width);
-                self.fit(if wide { Fit::Page } else { Fit::Width });
+                if self.md.is_some() {
+                    self.md_cycle_width();
+                } else {
+                    let wide = self.book.as_ref().is_some_and(|b| b.view.fit == Fit::Width);
+                    self.fit(if wide { Fit::Page } else { Fit::Width });
+                }
             }
             Button::Percent => {
                 if self.md.is_some() {
@@ -3036,6 +3098,22 @@ impl App {
                         md.zoom = 1.0;
                         md.layout = None;
                     }
+                    return;
+                }
+                "1" if self.md.is_some() => {
+                    self.md_toggle_full_width();
+                    return;
+                }
+                "2" if self.md.is_some() => {
+                    self.md_set_width(Some(MD_WIDTH_READING), "Width: Reading");
+                    return;
+                }
+                "]" if self.md.is_some() => {
+                    self.md_nudge_width(80.0);
+                    return;
+                }
+                "[" if self.md.is_some() => {
+                    self.md_nudge_width(-80.0);
                     return;
                 }
                 "+" | "=" if self.md.is_some() => return self.zoom_middle(1.15),
@@ -4045,6 +4123,11 @@ impl App {
             Button::Save => "Save  Ctrl+S",
             Button::Find => "Find  Ctrl+F",
             Button::PageField => "Go to page  Ctrl+G",
+            Button::Fit if self.md.as_ref().is_some_and(|m| m.max_col_w.is_none()) => "Reading width  Ctrl+2",
+            Button::Fit if self.md.as_ref().is_some_and(|m| m.max_col_w.is_some_and(|w| w >= MD_WIDTH_WIDE - 1.0)) => {
+                "Full width  Ctrl+1"
+            }
+            Button::Fit if self.md.is_some() => "Wider column  Ctrl+] / Ctrl+1",
             Button::Fit if self.book.as_ref().is_some_and(|b| b.view.fit == Fit::Width) => "Fit page  Ctrl+2",
             Button::Fit => "Fit width  Ctrl+1",
             Button::ZoomOut => "Zoom out  Ctrl+−",
