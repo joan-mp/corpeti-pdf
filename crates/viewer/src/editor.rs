@@ -61,6 +61,7 @@ const GUTTER_BG: Rgb = [0x20, 0x21, 0x25];
 const ACTIVE_LINE_BG: Rgb = [0x24, 0x26, 0x2c];
 const SEL_BG: Rgb = [0x35, 0x52, 0x7c];
 const CODE_TINT: Rgb = [0xa8, 0xd4, 0xb8];
+const MATH_TINT: Rgb = [0xc2, 0xb0, 0xf0];
 const LINK_TINT: Rgb = [0x8c, 0xc2, 0xf2];
 const QUOTE_TINT: Rgb = [0xb6, 0xb2, 0xa8];
 const MARKER_TINT: Rgb = [0xd4, 0x97, 0x54];
@@ -918,6 +919,8 @@ fn line_tint(line: &str, in_code: bool) -> Rgb {
     let t = line.trim_start();
     if t.starts_with('#') {
         ACCENT
+    } else if t.starts_with("$$") {
+        MATH_TINT
     } else if t.starts_with('>') {
         QUOTE_TINT
     } else if t == "---" || t == "***" || t == "___" {
@@ -978,6 +981,27 @@ fn draw_tinted_segment(p: &mut Painter, fonts: &Fonts, seg: &str, mut x: f32, y:
                 draw_chunk(p, &seg[i..i + 2 + rel], &mut x, CODE_TINT);
                 i += 2 + rel;
                 continue;
+            }
+        }
+        // Inline $math$ or $$math$$ (skip currency like "$5 and $10")
+        if bytes[i] == b'$' && (i == 0 || bytes[i - 1] != b'\\') {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+                if let Some(rel) = seg[i + 2..].find("$$") {
+                    draw_chunk(p, &seg[i..i + 4 + rel], &mut x, MATH_TINT);
+                    i += 4 + rel;
+                    continue;
+                }
+            } else if i + 1 < bytes.len() && !bytes[i + 1].is_ascii_whitespace() {
+                if let Some(rel) = seg[i + 1..].find('$') {
+                    let close = i + 1 + rel;
+                    let before_ok = rel > 0 && !bytes[close - 1].is_ascii_whitespace() && bytes[close - 1] != b'\\';
+                    let after_ok = close + 1 >= bytes.len() || !bytes[close + 1].is_ascii_digit();
+                    if before_ok && after_ok {
+                        draw_chunk(p, &seg[i..close + 1], &mut x, MATH_TINT);
+                        i = close + 1;
+                        continue;
+                    }
+                }
             }
         }
         // Inline [label](url)

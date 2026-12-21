@@ -24,6 +24,8 @@ pub enum Style {
     Bold,
     Italic,
     Mono,
+    Math,
+    MathItalic,
 }
 
 /// Fallback font stacks per style; the first face that has a character draws it.
@@ -72,6 +74,28 @@ const FACES_MONO: &[&str] = &[
     "C:\\Windows\\Fonts\\consola.ttf",
 ];
 
+const FACES_MATH: &[&str] = &[
+    "/usr/share/fonts/stix-fonts/STIXTwoMath-Regular.otf",
+    "/usr/share/fonts/google-noto/NotoSansMath-Regular.ttf",
+    "/usr/share/fonts/stix-fonts/STIXTwoText-Regular.otf",
+    "/usr/share/fonts/google-noto-vf/NotoSerif[wght].ttf",
+    "/usr/share/fonts/liberation-serif-fonts/LiberationSerif-Regular.ttf",
+    "/usr/share/fonts/gdouros-symbola/Symbola.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+    "/System/Library/Fonts/Supplemental/STIXGeneral.otf",
+    "C:\\Windows\\Fonts\\cambria.ttc",
+];
+
+const FACES_MATH_ITALIC: &[&str] = &[
+    "/usr/share/fonts/stix-fonts/STIXTwoText-Italic.otf",
+    "/usr/share/fonts/google-noto-vf/NotoSerif-Italic[wght].ttf",
+    "/usr/share/fonts/liberation-serif-fonts/LiberationSerif-Italic.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf",
+    "/usr/share/fonts/stix-fonts/STIXTwoMath-Regular.otf",
+    "/System/Library/Fonts/Supplemental/STIXGeneralItalic.otf",
+    "C:\\Windows\\Fonts\\cambriai.ttf",
+];
+
 struct FaceStack {
     paths: &'static [&'static str],
     faces: Vec<OnceCell<Option<ttf_parser::Face<'static>>>>,
@@ -95,7 +119,7 @@ impl FaceStack {
 }
 
 pub struct Fonts {
-    stacks: [FaceStack; 4],
+    stacks: [FaceStack; 6],
     /// Outline at one unit per em, y down, and advance.
     glyphs: RefCell<HashMap<(Style, char), (Option<Path>, f32)>>,
 }
@@ -108,6 +132,8 @@ impl Default for Fonts {
                 FaceStack::new(FACES_BOLD),
                 FaceStack::new(FACES_ITALIC),
                 FaceStack::new(FACES_MONO),
+                FaceStack::new(FACES_MATH),
+                FaceStack::new(FACES_MATH_ITALIC),
             ],
             glyphs: RefCell::new(HashMap::new()),
         }
@@ -143,6 +169,8 @@ impl Fonts {
             Style::Bold => 1,
             Style::Italic => 2,
             Style::Mono => 3,
+            Style::Math => 4,
+            Style::MathItalic => 5,
         }
     }
 
@@ -332,6 +360,22 @@ impl<'a> Painter<'a> {
         };
         let stroke = Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
         self.pix.stroke_path(&path, &paint(c, alpha), &stroke, self.to_px(), None);
+    }
+
+    /// Draw a crisp stroked polyline (used for math radicals, scalable delimiters, accents).
+    pub fn polyline(&mut self, pts: &[(f32, f32)], width: f32, c: Rgb, alpha: f32) {
+        if pts.len() < 2 {
+            return;
+        }
+        let mut pb = PathBuilder::new();
+        pb.move_to(pts[0].0, pts[0].1);
+        for &(x, y) in &pts[1..] {
+            pb.line_to(x, y);
+        }
+        if let Some(path) = pb.finish() {
+            let stroke = Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
+            self.pix.stroke_path(&path, &paint(c, alpha), &stroke, self.to_px(), None);
+        }
     }
 
     /// Draw a crisp check mark inside `a`.

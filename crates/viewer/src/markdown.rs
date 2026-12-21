@@ -1,5 +1,6 @@
 //! Markdown parser, outline extractor, and calm dark-theme reader layout/renderer.
 
+use crate::math::{self, MathBox};
 use crate::paint::{Area, Fonts, Frame, Painter, Rgb, Style, ACCENT, CANVAS, CODE_BG, DIM, EDGE, OK, TEXT};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -8,13 +9,14 @@ pub struct Span {
     pub bold: bool,
     pub italic: bool,
     pub code: bool,
+    pub math: bool,
     pub strike: bool,
     pub link: Option<String>,
 }
 
 impl Span {
     fn plain(text: impl Into<String>) -> Self {
-        Span { text: text.into(), bold: false, italic: false, code: false, strike: false, link: None }
+        Span { text: text.into(), bold: false, italic: false, code: false, math: false, strike: false, link: None }
     }
 
     fn style(&self) -> Style {
@@ -49,6 +51,7 @@ pub enum Block {
     Heading { level: u8, spans: Vec<Span>, plain: String, slug: String, line_idx: usize },
     Paragraph { spans: Vec<Span>, line_idx: usize },
     CodeBlock { lang: String, code: String, line_idx: usize },
+    MathBlock { tex: String, line_idx: usize },
     Quote { blocks: Vec<Block>, line_idx: usize },
     ListItem { indent: usize, kind: ListKind, spans: Vec<Span>, line_idx: usize },
     Table { headers: Vec<Vec<Span>>, aligns: Vec<Align>, rows: Vec<Vec<Vec<Span>>>, line_idx: usize },
@@ -96,7 +99,7 @@ fn parse_lines(lines: &[&str], base_line: usize) -> Vec<Block> {
             continue;
         }
 
-        // Fenced code block ``` or ~~~
+        // Fenced code block ``` or ~~~ (```math / ```latex renders as display math)
         if let Some((fence_ch, fence_len, lang)) = parse_fence_open(trimmed) {
             let start_line = base_line + i;
             i += 1;
@@ -110,7 +113,40 @@ fn parse_lines(lines: &[&str], base_line: usize) -> Vec<Block> {
                 code_lines.push(lines[i]);
                 i += 1;
             }
-            out.push(Block::CodeBlock { lang, code: code_lines.join("\n"), line_idx: start_line });
+            if matches!(lang.to_ascii_lowercase().as_str(), "math" | "latex" | "tex") {
+                out.push(Block::MathBlock { tex: code_lines.join("\n"), line_idx: start_line });
+            } else {
+                out.push(Block::CodeBlock { lang, code: code_lines.join("\n"), line_idx: start_line });
+            }
+            continue;
+        }
+
+        // Display math block $$ ... $$ (single-line or multi-line)
+        if let Some(after) = trimmed.strip_prefix("$$") {
+            let start_line = base_line + i;
+            if let Some(single) = after.strip_suffix("$$").filter(|_| !after.is_empty()) {
+                out.push(Block::MathBlock { tex: single.trim().to_string(), line_idx: start_line });
+                i += 1;
+                continue;
+            }
+            let mut tex_lines = Vec::new();
+            if !after.trim().is_empty() {
+                tex_lines.push(after.trim());
+            }
+            i += 1;
+            while i < lines.len() {
+                let t = lines[i].trim();
+                if let Some(before) = t.strip_suffix("$$") {
+                    if !before.trim().is_empty() {
+                        tex_lines.push(before.trim());
+                    }
+                    i += 1;
+                    break;
+                }
+                tex_lines.push(lines[i]);
+                i += 1;
+            }
+            out.push(Block::MathBlock { tex: tex_lines.join("\n"), line_idx: start_line });
             continue;
         }
 
@@ -230,6 +266,7 @@ fn parse_lines(lines: &[&str], base_line: usize) -> Vec<Block> {
             }
             if !para.is_empty()
                 && (parse_fence_open(lt).is_some()
+                    || lt.starts_with("$$")
                     || parse_atx_heading(lt).is_some()
                     || is_rule(lt)
                     || lt.starts_with('>')
@@ -438,6 +475,32 @@ pub fn parse_inlines(s: &str) -> Vec<Span> {
                 continue;
             }
         }
+        // Inline math: $$...$$ or $...$ (avoid currency like "$5 and $10")
+        if b == b'$' {
+            if i + 1 < len && bytes[i + 1] == b'$' {
+                if let Some(end_rel) = s[i + 2..].find("$$") {
+                    let inner = s[i + 2..i + 2 + end_rel].trim();
+                    if !inner.is_empty() {
+                        flush(&mut out, &mut buf);
+                        out.push(Span { text: inner.to_string(), math: true, ..Span::plain("") });
+                        i = i + 4 + end_rel;
+                        continue;
+                    }
+                }
+            } else if i + 1 < len && !bytes[i + 1].is_ascii_whitespace() {
+                if let Some(end_rel) = find_closing_math(&s[i + 1..]) {
+                    let inner = &s[i + 1..i + 1 + end_rel];
+                    let after_pos = i + 2 + end_rel;
+                    let after_is_digit = after_pos < len && bytes[after_pos].is_ascii_digit();
+                    if !inner.is_empty() && !after_is_digit {
+                        flush(&mut out, &mut buf);
+                        out.push(Span { text: inner.to_string(), math: true, ..Span::plain("") });
+                        i = after_pos;
+                        continue;
+                    }
+                }
+            }
+        }
         // Image ![alt](url) -> graceful inline badge
         if b == b'!' && i + 1 < len && bytes[i + 1] == b'[' {
             if let Some((label, url, next_i)) = parse_bracket_link(s, i + 1) {
@@ -548,6 +611,27 @@ pub fn parse_inlines(s: &str) -> Vec<Span> {
     }
     flush(&mut out, &mut buf);
     out
+}
+
+fn find_closing_math(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'$' {
+            // Closing $ must not be preceded by whitespace and not be $$
+            let doubled = i + 1 < bytes.len() && bytes[i + 1] == b'$';
+            if !doubled && i > 0 && !bytes[i - 1].is_ascii_whitespace() {
+                return Some(i);
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
 }
 
 fn find_closing_single(s: &str, delim: char) -> Option<usize> {
@@ -691,6 +775,7 @@ enum DrawCmd {
     StrokeRect { area: Area, radius: f32, width: f32, color: Rgb, alpha: f32 },
     Check { area: Area, color: Rgb },
     Run(TextRun),
+    Math { x: f32, y_base: f32, color: Rgb, box_: MathBox, char_start: usize, char_len: usize },
 }
 
 impl DrawCmd {
@@ -698,6 +783,7 @@ impl DrawCmd {
         match self {
             DrawCmd::Rect { area, .. } | DrawCmd::StrokeRect { area, .. } | DrawCmd::Check { area, .. } => (area.y, area.y + area.h),
             DrawCmd::Run(r) => (r.y_base - r.h, r.y_base + r.h * 0.35),
+            DrawCmd::Math { y_base, box_, .. } => (y_base - box_.ascent - 4.0, y_base + box_.descent + 4.0),
         }
     }
 }
@@ -837,10 +923,14 @@ impl MdLayout {
 
     fn y_for_byte(&self, byte_off: usize) -> f32 {
         for cmd in &self.cmds {
-            if let DrawCmd::Run(r) = cmd {
-                if byte_off >= r.char_start && byte_off <= r.char_start + r.text.len() {
+            match cmd {
+                DrawCmd::Run(r) if byte_off >= r.char_start && byte_off <= r.char_start + r.text.len() => {
                     return (r.y_base - r.size).max(0.0);
                 }
+                DrawCmd::Math { y_base, box_, char_start, char_len, .. } if byte_off >= *char_start && byte_off <= *char_start + *char_len => {
+                    return (y_base - box_.ascent).max(0.0);
+                }
+                _ => {}
             }
         }
         0.0
@@ -898,6 +988,23 @@ impl MdLayout {
                 DrawCmd::Check { area, color } => {
                     let a = Area::new(pane.x + area.x, pane.y + area.y - scroll_y, area.w, area.h);
                     p.check(a, *color);
+                }
+                DrawCmd::Math { x, y_base, color, box_, char_start, char_len } => {
+                    let sx = pane.x + *x;
+                    let sy = pane.y + *y_base - scroll_y;
+                    let r_end = *char_start + *char_len;
+                    if let Some((sa, sb)) = sel {
+                        if sb > *char_start && sa < r_end {
+                            p.rect(Area::new(sx - 2.0, sy - box_.ascent, box_.w + 4.0, box_.ascent + box_.descent), 3.0, [0x3b, 0x5c, 0x8a], 0.6);
+                        }
+                    }
+                    for (hi_idx, hit) in find_hits.iter().enumerate() {
+                        if hit.end > *char_start && hit.start < r_end {
+                            let col = if active_hit == Some(hi_idx) { ACCENT } else { [0x6e, 0x5a, 0x24] };
+                            p.rect(Area::new(sx - 2.0, sy - box_.ascent, box_.w + 4.0, box_.ascent + box_.descent), 3.0, col, 0.55);
+                        }
+                    }
+                    box_.draw(&mut p, sx, sy, *color);
                 }
                 DrawCmd::Run(r) => {
                     let sx = pane.x + r.x;
@@ -1121,6 +1228,35 @@ impl Builder<'_> {
                     }
                     self.y += box_h + sz * 0.75;
                 }
+                Block::MathBlock { tex, line_idx } => {
+                    self.note_line(*line_idx);
+                    let math_sz = 18.5 * self.zoom;
+                    let pad_x = 18.0 * self.zoom;
+                    let pad_y = 14.0 * self.zoom;
+                    let mut mb = math::layout_math(tex, self.fonts, math_sz, true);
+                    let avail_w = (max_w - pad_x * 2.0).max(80.0);
+                    if mb.w > avail_w {
+                        mb.scale(avail_w / mb.w);
+                    }
+                    let box_h = (mb.ascent + mb.descent) + pad_y * 2.0;
+                    let card = Area::new(x0, self.y, max_w, box_h);
+                    self.cmds.push(DrawCmd::Rect { area: card, radius: 7.0, color: CODE_BG, alpha: 0.72 });
+                    let ox = x0 + ((max_w - mb.w) * 0.5).max(pad_x);
+                    let baseline = self.y + pad_y + mb.ascent;
+                    let char_start = self.plain.len();
+                    self.plain.push_str(tex);
+                    let char_len = tex.len();
+                    self.plain.push('\n');
+                    self.cmds.push(DrawCmd::Math {
+                        x: ox,
+                        y_base: baseline,
+                        color: HEADING_INK,
+                        box_: mb,
+                        char_start,
+                        char_len,
+                    });
+                    self.y += box_h + sz * 0.78;
+                }
                 Block::Quote { blocks: inner, line_idx } => {
                     self.note_line(*line_idx);
                     let start_y = self.y;
@@ -1302,7 +1438,7 @@ impl Builder<'_> {
         default_ink: Rgb,
         align: Align,
     ) {
-        // Tokenize into words + spaces preserving styling
+        // Tokenize into words + spaces + inline math boxes preserving styling
         struct Piece<'a> {
             text: &'a str,
             span: &'a Span,
@@ -1310,9 +1446,27 @@ impl Builder<'_> {
             sz: f32,
             w: f32,
             is_space: bool,
+            math_box: Option<MathBox>,
         }
         let mut pieces = Vec::new();
         for sp in spans {
+            if sp.math {
+                let mut mb = math::layout_math(&sp.text, self.fonts, size * 1.04, false);
+                if mb.w > max_w && mb.w > 1.0 {
+                    mb.scale(max_w / mb.w);
+                }
+                let w = mb.w + 3.0;
+                pieces.push(Piece {
+                    text: &sp.text,
+                    span: sp,
+                    style: Style::Math,
+                    sz: size * 1.04,
+                    w,
+                    is_space: false,
+                    math_box: Some(mb),
+                });
+                continue;
+            }
             let style = sp.style();
             let sz = if sp.code { size * 0.88 } else { size };
             let mut idx = 0;
@@ -1325,7 +1479,7 @@ impl Builder<'_> {
                 }
                 let tok = &sp.text[start..idx];
                 let w = self.fonts.width_styled(style, tok, sz);
-                pieces.push(Piece { text: tok, span: sp, style, sz, w, is_space: is_sp });
+                pieces.push(Piece { text: tok, span: sp, style, sz, w, is_space: is_sp, math_box: None });
             }
         }
 
@@ -1347,10 +1501,10 @@ impl Builder<'_> {
             *line_ws.last_mut().unwrap() += pc.w + if pc.span.code { 5.0 } else { 0.0 };
         }
 
-        // Emit runs line-by-line
-        let baseline_off = size * 0.96;
+        // Emit runs line-by-line (expanding line height cleanly when tall inline math is present)
+        let default_asc = size * 0.96;
+        let default_desc = (line_h - default_asc).max(size * 0.32);
         for (li, line_pcs) in lines.into_iter().enumerate() {
-            // Trim trailing spaces on wrapped line
             let mut end = line_pcs.len();
             while end > 0 && pieces[line_pcs[end - 1]].is_space {
                 end -= 1;
@@ -1359,24 +1513,49 @@ impl Builder<'_> {
             if slice.is_empty() && li > 0 {
                 continue;
             }
+            let mut line_asc = default_asc;
+            let mut line_desc = default_desc;
+            for &pi in slice {
+                if let Some(mb) = &pieces[pi].math_box {
+                    line_asc = line_asc.max(mb.ascent + size * 0.14);
+                    line_desc = line_desc.max(mb.descent + size * 0.18);
+                }
+            }
             let used_w: f32 = slice.iter().map(|&pi| pieces[pi].w + if pieces[pi].span.code { 5.0 } else { 0.0 }).sum();
             let mut cx = match align {
                 Align::Left => x0,
                 Align::Center => x0 + ((max_w - used_w) / 2.0).max(0.0),
                 Align::Right => x0 + (max_w - used_w).max(0.0),
             };
-            let y_base = self.y + baseline_off;
+            let y_base = self.y + line_asc;
 
-            // Coalesce adjacent pieces with identical styling into single TextRuns
             let mut k = 0;
             while k < slice.len() {
                 let first = &pieces[slice[k]];
+                if let Some(mb) = &first.math_box {
+                    let char_start = self.plain.len();
+                    self.plain.push_str(first.text);
+                    let char_len = first.text.len();
+                    let col = if first.span.link.is_some() { ACCENT } else { HEADING_INK };
+                    self.cmds.push(DrawCmd::Math {
+                        x: cx + 1.5,
+                        y_base,
+                        color: col,
+                        box_: mb.clone(),
+                        char_start,
+                        char_len,
+                    });
+                    cx += first.w;
+                    k += 1;
+                    continue;
+                }
                 let mut text = String::from(first.text);
                 let mut w = first.w;
                 let mut m = k + 1;
                 while m < slice.len() {
                     let nxt = &pieces[slice[m]];
-                    if nxt.style == first.style
+                    if nxt.math_box.is_none()
+                        && nxt.style == first.style
                         && nxt.span.code == first.span.code
                         && nxt.span.strike == first.span.strike
                         && nxt.span.link == first.span.link
@@ -1424,7 +1603,7 @@ impl Builder<'_> {
                 k = m;
             }
             self.plain.push(' ');
-            self.y += line_h;
+            self.y += line_asc + line_desc;
         }
     }
 }
@@ -1472,6 +1651,18 @@ fn main() {}
         assert_eq!(s, "# Tasks\n- [x] First\n- [x] Second\n");
         assert!(toggle_task_line(&mut s, 2));
         assert_eq!(s, "# Tasks\n- [x] First\n- [ ] Second\n");
+    }
+
+    #[test]
+    fn parses_inline_and_display_math_without_currency_false_positives() {
+        let spans = parse_inlines("Costs $5 and $10, while $E = mc^2$ and $\\alpha + \\beta$ are math.");
+        assert_eq!(spans.iter().filter(|s| s.math).count(), 2);
+        assert!(spans.iter().any(|s| s.math && s.text == "E = mc^2"));
+        assert!(spans.iter().any(|s| s.math && s.text == "\\alpha + \\beta"));
+
+        let blocks = parse("$$\n\\frac{a}{b}\n$$\n\n```math\nx^2 + y^2 = r^2\n```\n");
+        assert!(matches!(&blocks[0], Block::MathBlock { tex, .. } if tex.contains("\\frac{a}{b}")));
+        assert!(matches!(&blocks[1], Block::MathBlock { tex, .. } if tex.contains("x^2")));
     }
 
     #[test]
