@@ -224,14 +224,22 @@ impl MdDoc {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum ScrollTarget {
+    #[default]
+    Main,
+    MdEdit,
+    Sidebar,
+}
+
 #[derive(Default)]
 struct Motion {
     /// Pixels left to glide after a key or a wheel step.
     glide: f64,
     /// What fingers on the touchpad do, and what goes on after it.
     fling: Fling,
-    /// In Markdown Split mode, whether active inertia targets the editor pane.
-    md_edit: bool,
+    /// Which scrollable viewport currently owns active glide/fling inertia.
+    target: ScrollTarget,
 }
 
 #[derive(PartialEq)]
@@ -973,23 +981,45 @@ impl App {
         self.bar_until = Some(Instant::now() + Duration::from_millis(900));
     }
 
+    fn side_scroll_by(&mut self, dy_px: f64) -> [bool; 2] {
+        if self.side() <= 0.0 {
+            return [true, true];
+        }
+        let rh = self.side_row_height();
+        let most = (self.side_row_count() as f32 * rh + 12.0 - (self.logical().1 - self.side_content_top())).max(0.0);
+        let before = self.side_scroll;
+        self.side_scroll = (self.side_scroll + dy_px as f32 / self.k).clamp(0.0, most);
+        let hit_y = dy_px != 0.0 && (self.side_scroll - before).abs() < 1e-4;
+        [true, hit_y]
+    }
+
     pub fn wheel(&mut self, dx: f64, dy: f64, touchpad: bool, ended: bool) {
         self.dirty = true;
         let k = self.k as f64;
-        // Whatever was moving, this is what counts now.
-        if touchpad {
-            self.motion.fling.hold();
-        } else {
-            self.motion.fling = Fling::default();
-        }
         // Steps of a wheel, or pixels.
         let (px, py) = if touchpad { (dx, dy) } else { (dx * 64.0 * k, dy * 64.0 * k) };
         if let Some((x, y)) = self.pointer {
             if x < self.side() && y > self.header() {
-                let rh = self.side_row_height();
-                let most = (self.side_row_count() as f32 * rh + 12.0 - (self.logical().1 - self.side_content_top())).max(0.0);
-                let times = if touchpad { reach((self.logical().1 - self.header()) as f64) } else { 1.0 };
-                self.side_scroll = (self.side_scroll - (py * times) as f32 / self.k).clamp(0.0, most);
+                if self.motion.target != ScrollTarget::Sidebar {
+                    self.motion = Motion { target: ScrollTarget::Sidebar, ..Default::default() };
+                } else if touchpad {
+                    self.motion.fling.hold();
+                } else {
+                    self.motion.fling = Fling::default();
+                }
+                if !touchpad {
+                    self.motion.glide -= py;
+                    return;
+                }
+                let now = Instant::now();
+                if ended && (px, py) == (0.0, 0.0) {
+                    return self.motion.fling.lift(now);
+                }
+                self.motion.glide = 0.0;
+                let py = py * reach((self.logical().1 - self.side_content_top()).max(1.0) as f64);
+                self.motion.fling.drag(now, [0.0, -py]);
+                let hit = self.side_scroll_by(-py);
+                self.motion.fling.block(hit);
                 return;
             }
         }
@@ -1000,7 +1030,14 @@ impl App {
         self.show_bar();
         if self.md.is_some() {
             let in_edit = self.md_pointer_in_edit();
-            self.motion.md_edit = in_edit;
+            let target = if in_edit { ScrollTarget::MdEdit } else { ScrollTarget::Main };
+            if self.motion.target != target {
+                self.motion = Motion { target, ..Default::default() };
+            } else if touchpad {
+                self.motion.fling.hold();
+            } else {
+                self.motion.fling = Fling::default();
+            }
             if !touchpad {
                 self.motion.glide -= py;
                 return;
@@ -1015,6 +1052,13 @@ impl App {
             let hit = self.md_scroll_pane(in_edit, -py);
             self.motion.fling.block(hit);
             return;
+        }
+        if self.motion.target != ScrollTarget::Main {
+            self.motion = Motion { target: ScrollTarget::Main, ..Default::default() };
+        } else if touchpad {
+            self.motion.fling.hold();
+        } else {
+            self.motion.fling = Fling::default();
         }
         if !touchpad {
             self.motion.glide -= py;
@@ -1038,6 +1082,11 @@ impl App {
 
     /// How far up and down the page goes for each pixel of the touchpad.
     pub fn reach(&self) -> f64 {
+        if let Some((x, y)) = self.pointer {
+            if x < self.side() && y > self.header() {
+                return reach((self.logical().1 - self.side_content_top()).max(1.0) as f64);
+            }
+        }
         if let Some(b) = &self.book {
             reach(b.view.h / self.k as f64)
         } else if self.md.is_some() {
@@ -1048,6 +1097,9 @@ impl App {
     }
 
     fn glide(&mut self, dy: f64) {
+        if self.motion.target != ScrollTarget::Main {
+            self.motion = Motion { target: ScrollTarget::Main, ..Default::default() };
+        }
         self.motion.glide += dy;
         self.show_bar();
     }
@@ -1891,6 +1943,9 @@ impl App {
     fn click(&mut self, b: Button) {
         match b {
             Button::Outline => {
+                if self.motion.target == ScrollTarget::Sidebar {
+                    self.halt();
+                }
                 self.sidebar = !self.sidebar;
                 if self.sidebar && self.active_side_tab() == SideTab::Pages {
                     self.scroll_thumbs_to_current();
@@ -2300,7 +2355,6 @@ impl App {
             }
             let step = 72.0 * self.k as f64;
             let page = self.md_area().h as f64 * self.k as f64 * 0.9;
-            self.motion.md_edit = false;
             match named {
                 Some(NamedKey::ArrowDown) => self.glide(step),
                 Some(NamedKey::ArrowUp) => self.glide(-step),
@@ -2404,11 +2458,16 @@ impl App {
         }
         self.motion.glide -= step;
         let [dx, dy] = flung.unwrap_or_default();
-        let hit = if let Some(b) = &mut self.book {
-            b.view.scroll(dx, dy + step)
-        } else {
-            let in_edit = self.motion.md_edit;
-            self.md_scroll_pane(in_edit, dy + step)
+        let hit = match self.motion.target {
+            ScrollTarget::Sidebar => self.side_scroll_by(dy + step),
+            ScrollTarget::MdEdit => self.md_scroll_pane(true, dy + step),
+            ScrollTarget::Main => {
+                if let Some(b) = &mut self.book {
+                    b.view.scroll(dx, dy + step)
+                } else {
+                    self.md_scroll_pane(false, dy + step)
+                }
+            }
         };
         if hit[1] {
             self.motion.glide = 0.0;
@@ -2416,7 +2475,9 @@ impl App {
         self.motion.fling.block(hit);
         let moving = self.motion.glide != 0.0 || self.motion.fling.moving();
         self.last_tick = moving.then_some(now);
-        self.show_bar();
+        if self.motion.target != ScrollTarget::Sidebar {
+            self.show_bar();
+        }
         moving
     }
 
@@ -3682,5 +3743,59 @@ mod tests {
         free.store(true, Ordering::Relaxed);
         window.join().unwrap();
         assert!(in_time, "it waited for the pages");
+    }
+
+    #[test]
+    fn sidebar_has_kinetic_scroll() {
+        // Minimal 12-page PDF so the thumbnail sidebar overflows and scrolls.
+        let mut kids = String::new();
+        let mut objs = String::new();
+        for i in 0..12 {
+            let id = 3 + i;
+            kids.push_str(&format!("{id} 0 R "));
+            objs.push_str(&format!("{id} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >> endobj\n"));
+        }
+        let pdf = format!(
+            "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Count 12 /Kids [{kids}] >> endobj\n{objs}"
+        );
+        let doc = Document::from_bytes(pdf.into_bytes()).unwrap();
+        let mut app = App::new(Arc::new(|_| {}));
+        app.resize(1000, 600, 1.0);
+        app.show(PathBuf::from("test.pdf"), doc);
+        app.sidebar = true;
+        app.layout();
+        let initial_place = app.place();
+        app.point(Some((120.0, 200.0)));
+
+        // 1) Mouse wheel triggers smooth glide on the sidebar without leaking to the main PDF.
+        app.wheel(0.0, -3.0, false, false);
+        assert_eq!(app.side_scroll, 0.0, "wheel should glide across ticks rather than jump instantly");
+        assert!(app.motion.glide > 0.0);
+        let mut t = Instant::now();
+        let moving = app.tick(t);
+        assert!(moving && app.side_scroll > 0.0);
+        for _ in 0..40 {
+            t += Duration::from_millis(16);
+            app.tick(t);
+        }
+        assert!(app.side_scroll > 100.0);
+        assert_eq!(app.place(), initial_place, "sidebar scroll must not move main document");
+
+        // 2) Touchpad flick + lift coasts kinetically via Fling.
+        let start_s = app.side_scroll;
+        for _ in 0..5 {
+            app.wheel(0.0, -24.0, true, false);
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        app.wheel(0.0, 0.0, true, true);
+        let at_lift = app.side_scroll;
+        assert!(at_lift > start_s);
+        let mut now = Instant::now();
+        for _ in 0..20 {
+            now += Duration::from_millis(16);
+            app.tick(now);
+        }
+        assert!(app.side_scroll > at_lift + 10.0, "touchpad flick should coast kinetically after lift");
+        assert_eq!(app.place(), initial_place);
     }
 }
