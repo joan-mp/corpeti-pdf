@@ -8,6 +8,7 @@ mod editor;
 mod fling;
 mod markdown;
 mod math;
+mod math_syms;
 mod paint;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 mod pinch;

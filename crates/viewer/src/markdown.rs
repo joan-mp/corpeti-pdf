@@ -1,6 +1,6 @@
 //! Markdown parser, outline extractor, and calm dark-theme reader layout/renderer.
 
-use crate::math::{self, MathBox};
+use crate::math::{self, MacroEnv, MathBox};
 use crate::paint::{Area, Fonts, Frame, Painter, Rgb, Style, ACCENT, CANVAS, CODE_BG, DIM, EDGE, OK, TEXT};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -835,6 +835,7 @@ impl MdLayout {
             plain: String::new(),
             cmds: Vec::new(),
             line_y: Vec::new(),
+            macros: MacroEnv::default(),
         };
         b.layout_blocks(blocks, x0, col_w, false);
         b.y += 48.0 * zoom;
@@ -1066,6 +1067,7 @@ struct Builder<'a> {
     plain: String,
     cmds: Vec<DrawCmd>,
     line_y: Vec<(usize, f32)>,
+    macros: MacroEnv,
 }
 
 impl Builder<'_> {
@@ -1233,15 +1235,22 @@ impl Builder<'_> {
                     let math_sz = 18.5 * self.zoom;
                     let pad_x = 18.0 * self.zoom;
                     let pad_y = 14.0 * self.zoom;
-                    let mut mb = math::layout_math(tex, self.fonts, math_sz, true);
-                    let avail_w = (max_w - pad_x * 2.0).max(80.0);
+                    let mut mb = math::layout_math_with_macros(tex, self.fonts, math_sz, true, &mut self.macros);
+                    // Macro-only definition block (e.g., $$\newcommand{\R}{\mathbb{R}}$$) produces no visual box
+                    if mb.ops.is_empty() && mb.tag.is_none() {
+                        continue;
+                    }
+                    let tag_str = mb.tag.take();
+                    let tag_sz = 14.0 * self.zoom;
+                    let tag_w = tag_str.as_ref().map_or(0.0, |t| self.fonts.width_styled(Style::Math, t, tag_sz) + 18.0 * self.zoom);
+                    let avail_w = (max_w - pad_x * 2.0 - tag_w).max(80.0);
                     if mb.w > avail_w {
                         mb.scale(avail_w / mb.w);
                     }
-                    let box_h = (mb.ascent + mb.descent) + pad_y * 2.0;
+                    let box_h = (mb.ascent + mb.descent).max(math_sz) + pad_y * 2.0;
                     let card = Area::new(x0, self.y, max_w, box_h);
                     self.cmds.push(DrawCmd::Rect { area: card, radius: 7.0, color: CODE_BG, alpha: 0.72 });
-                    let ox = x0 + ((max_w - mb.w) * 0.5).max(pad_x);
+                    let ox = x0 + (((max_w - tag_w) - mb.w) * 0.5).max(pad_x);
                     let baseline = self.y + pad_y + mb.ascent;
                     let char_start = self.plain.len();
                     self.plain.push_str(tex);
@@ -1255,6 +1264,26 @@ impl Builder<'_> {
                         char_start,
                         char_len,
                     });
+                    if let Some(tag) = tag_str {
+                        let tw = self.fonts.width_styled(Style::Math, &tag, tag_sz);
+                        let tx = x0 + max_w - pad_x - tw;
+                        let ty = self.y + box_h * 0.5 + tag_sz * 0.34;
+                        let t_start = self.plain.len();
+                        self.cmds.push(DrawCmd::Run(TextRun {
+                            x: tx,
+                            y_base: ty,
+                            w: tw,
+                            h: tag_sz,
+                            size: tag_sz,
+                            style: Style::Math,
+                            color: DIM,
+                            text: tag,
+                            code_bg: false,
+                            strike: false,
+                            underline: false,
+                            char_start: t_start,
+                        }));
+                    }
                     self.y += box_h + sz * 0.78;
                 }
                 Block::Quote { blocks: inner, line_idx } => {
@@ -1451,7 +1480,7 @@ impl Builder<'_> {
         let mut pieces = Vec::new();
         for sp in spans {
             if sp.math {
-                let mut mb = math::layout_math(&sp.text, self.fonts, size * 1.04, false);
+                let mut mb = math::layout_math_with_macros(&sp.text, self.fonts, size * 1.04, false, &mut self.macros);
                 if mb.w > max_w && mb.w > 1.0 {
                     mb.scale(max_w / mb.w);
                 }
