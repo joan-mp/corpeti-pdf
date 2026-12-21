@@ -2510,9 +2510,14 @@ impl App {
                 [x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)]
             };
             let (near, all) = (grow(vw / 16, vh / 8), p.w as i64 * p.h as i64);
-            // What was asked for is kept as long as it will do.
-            let old = b.parts.get(&p.page).filter(|o| o.scale == v.scale).map(|o| o.part);
-            let old = old.filter(|o| o[0] <= near[0] && o[1] <= near[1] && o[0] + o[2] >= near[0] + near[2] && o[1] + o[3] >= near[1] + near[3]);
+            // What was asked for is kept as long as it will do; also check any cached crop covering `near`.
+            let old = b
+                .parts
+                .get(&p.page)
+                .filter(|o| o.scale == v.scale)
+                .map(|o| o.part)
+                .filter(|o| o[0] <= near[0] && o[1] <= near[1] && o[0] + o[2] >= near[0] + near[2] && o[1] + o[3] >= near[1] + near[3])
+                .or_else(|| b.pool.covering(p.page, v.scale, near).map(|k| k.part));
             let [x, y, w, h] = grow(0, 0);
             let tile = |i: i32, j: i32, [tw, th]: [i32; 2]| [i * tw, j * th, tw.min(p.w - i * tw), th.min(p.h - j * th)];
             let key = |part| Part { page: p.page, scale: v.scale, part };

@@ -38,6 +38,21 @@ struct Cost {
     by_pixels: Option<bool>,
 }
 
+struct Cached {
+    shot: Arc<Shot>,
+    /// False once compression proved this tile is incompressible (e.g., noisy photo).
+    packable: bool,
+}
+
+/// Losslessly compressed off-screen `Shot` kept inside the 64 MB `SPARE` budget.
+struct PackedShot {
+    key: Key,
+    full: (i32, i32),
+    len: usize,
+    stride: usize,
+    data: Vec<u8>,
+}
+
 /// Rendered low-res page thumbnail (`0x00RRGGBB`), cached in LRU order.
 pub struct Thumb {
     pub page: usize,
@@ -54,8 +69,10 @@ struct State {
     /// How many of them are in sight; the others may be soon.
     seen: usize,
     running: Vec<Job>,
-    /// Most recently used last.
-    shots: Vec<Arc<Shot>>,
+    /// Uncompressed hot shots; most recently used last.
+    shots: Vec<Cached>,
+    /// Compressed off-screen shots; most recently used last.
+    packed: Vec<PackedShot>,
     costs: HashMap<usize, Cost>,
     texts: HashMap<usize, Arc<PageText>>,
     text_wants: Vec<usize>,
@@ -101,8 +118,10 @@ const SEARCHERS: usize = 4;
 const TEXTS: usize = 64;
 /// Maximum cached sidebar thumbnails (LRU).
 const THUMBS: usize = 256;
-/// Pages kept after they go out of sight.
+/// Pages/tiles kept after they go out of sight (raw hot + compressed cold combined).
 const SPARE: usize = 64 << 20;
+/// Portion of `SPARE` kept uncompressed in RAM for instant micro-pans.
+const HOT_SPARE: usize = 16 << 20;
 /// After that long with nothing to draw, memory is given back.
 const REST: Duration = Duration::from_millis(1500);
 /// What takes longer is slow: a rough picture comes first, only what is in
@@ -219,9 +238,25 @@ impl Pool {
     /// Set what is wanted, with each page's size in pixels.
     pub fn want(&self, wants: Vec<(Key, (i32, i32))>, seen: usize) {
         let mut s = self.0.state.lock();
-        if s.wants == wants && s.seen == seen {
+        let any_packed = wants.iter().any(|w| s.packed.iter().any(|p| p.key == w.0));
+        if s.wants == wants && s.seen == seen && !any_packed {
             return;
         }
+        // Extract any wanted tiles currently sitting in the compressed cache so
+        // they can be unpacked outside the lock and drawn on this exact frame.
+        let mut to_unpack = Vec::new();
+        if any_packed {
+            let mut i = 0;
+            while i < s.packed.len() {
+                if wants.iter().any(|w| w.0 == s.packed[i].key) {
+                    to_unpack.push(s.packed.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        // Promote wanted raw shots to the MRU end so active tiles stay hot.
+        s.touch_keys(&wants);
         for r in &s.running {
             let still = if r.rough { wants[..seen].iter().any(|w| w.0.page == r.key.page) } else { wants.iter().any(|w| w.0 == r.key) };
             if !still {
@@ -229,9 +264,63 @@ impl Pool {
             }
         }
         (s.wants, s.seen) = (wants, seen);
-        s.trim();
+        let to_pack = s.take_demotable();
+        s.trim_budget();
         drop(s);
+
+        if !to_unpack.is_empty() || !to_pack.is_empty() {
+            let unpacked: Vec<Arc<Shot>> = to_unpack
+                .into_iter()
+                .filter_map(|p| {
+                    let px = decompress_px(&p.data, p.len, p.stride)?;
+                    Some(Arc::new(Shot { key: p.key, full: p.full, px }))
+                })
+                .collect();
+            let packed: Vec<(Option<PackedShot>, Arc<Shot>)> = to_pack
+                .into_iter()
+                .map(|shot| (pack_shot(&shot), shot))
+                .collect();
+            let mut s = self.0.state.lock();
+            for shot in unpacked {
+                if !s.shots.iter().any(|t| t.shot.key == shot.key) {
+                    s.shots.push(Cached { shot, packable: true });
+                }
+            }
+            for (maybe_p, raw) in packed {
+                if s.wants.iter().any(|w| w.0 == raw.key) {
+                    if !s.shots.iter().any(|t| t.shot.key == raw.key) {
+                        s.shots.push(Cached { shot: raw, packable: maybe_p.is_some() });
+                    }
+                } else if let Some(p) = maybe_p {
+                    s.packed.retain(|x| x.key != p.key);
+                    s.packed.push(p);
+                } else if s.offscreen_raw_bytes() + s.packed_bytes() + raw.px.len() * 4 + 64 <= SPARE {
+                    if !s.shots.iter().any(|t| t.shot.key == raw.key) {
+                        s.shots.insert(0, Cached { shot: raw, packable: false });
+                    }
+                }
+            }
+            s.trim_budget();
+            drop(s);
+        }
         self.0.work.notify_all();
+    }
+
+    /// Find any cached shot (hot or compressed) at `(page, scale)` that fully covers `rect`.
+    pub fn covering(&self, page: usize, scale: f64, rect: [i32; 4]) -> Option<Key> {
+        let covers = |k: &Key| {
+            k.page == page
+                && k.scale == scale
+                && k.part[0] <= rect[0]
+                && k.part[1] <= rect[1]
+                && k.part[0] + k.part[2] >= rect[0] + rect[2]
+                && k.part[1] + k.part[3] >= rect[1] + rect[3]
+        };
+        let s = self.0.state.lock();
+        if let Some(t) = s.shots.iter().rev().find(|t| !t.shot.px.is_empty() && covers(&t.shot.key)) {
+            return Some(t.shot.key);
+        }
+        s.packed.iter().rev().find(|p| covers(&p.key)).map(|p| p.key)
     }
 
     /// The best picture there is of part of a page: one that covers it at the
@@ -245,9 +334,10 @@ impl Pool {
             let covered = over(0).max(0.0) * over(1).max(0.0) / (part[2] as f64 * part[3] as f64).max(1.0);
             (covered * 100.0).round() - (z.log2().abs()).min(50.0) / 100.0
         };
-        let (i, _) = s.shots.iter().enumerate().filter(|(_, t)| t.key.page == page).map(|(i, t)| (i, score(&t.key))).max_by(|a, b| a.1.total_cmp(&b.1))?;
-        let shot = s.shots.remove(i);
-        s.shots.push(shot.clone());
+        let (i, _) = s.shots.iter().enumerate().filter(|(_, t)| t.shot.key.page == page).map(|(i, t)| (i, score(&t.shot.key))).max_by(|a, b| a.1.total_cmp(&b.1))?;
+        let entry = s.shots.remove(i);
+        let shot = entry.shot.clone();
+        s.shots.push(entry);
         Some(shot)
     }
 
@@ -266,10 +356,23 @@ impl Pool {
         self.0.state.lock().has(key)
     }
 
-    /// All there is of a page at this scale.
+    /// All there is of a page at this scale, refreshing their LRU order.
     pub fn exact(&self, page: usize, scale: f64) -> Vec<Arc<Shot>> {
-        let s = self.0.state.lock();
-        s.shots.iter().filter(|t| t.key.page == page && t.key.scale == scale && !t.px.is_empty()).cloned().collect()
+        let mut s = self.0.state.lock();
+        let mut out = Vec::new();
+        let mut matched = Vec::new();
+        let mut keep = Vec::with_capacity(s.shots.len());
+        for t in s.shots.drain(..) {
+            if t.shot.key.page == page && t.shot.key.scale == scale && !t.shot.px.is_empty() {
+                out.push(t.shot.clone());
+                matched.push(t);
+            } else {
+                keep.push(t);
+            }
+        }
+        keep.extend(matched);
+        s.shots = keep;
+        out
     }
 
     /// Set which page thumbnails are visible in the sidebar (empty stops thumbnail work).
@@ -324,6 +427,7 @@ impl Pool {
             c.set();
         }
         s.shots.clear();
+        s.packed.clear();
         s.thumbs.clear();
         s.texts.clear();
         self.0.renderer.set_layers(overrides);
@@ -347,7 +451,21 @@ impl Drop for Pool {
 
 impl State {
     fn has(&self, key: &Key) -> bool {
-        self.shots.iter().any(|t| t.key == *key)
+        self.shots.iter().any(|t| t.shot.key == *key) || self.packed.iter().any(|p| p.key == *key)
+    }
+
+    fn touch_keys(&mut self, wants: &[(Key, (i32, i32))]) {
+        let mut hit = Vec::new();
+        let mut rest = Vec::with_capacity(self.shots.len());
+        for t in self.shots.drain(..) {
+            if wants.iter().any(|w| w.0 == t.shot.key) {
+                hit.push(t);
+            } else {
+                rest.push(t);
+            }
+        }
+        rest.extend(hit);
+        self.shots = rest;
     }
 
     fn slow(&self, page: usize, pixels: i64) -> bool {
@@ -368,8 +486,9 @@ impl State {
         if let Some(took) = took {
             self.learn(&shot, took);
         }
-        self.shots.push(Arc::new(shot));
-        self.trim();
+        self.packed.retain(|p| p.key != shot.key);
+        self.shots.push(Cached { shot: Arc::new(shot), packable: true });
+        self.trim_budget();
     }
 
     fn learn(&mut self, shot: &Shot, took: Duration) {
@@ -399,7 +518,7 @@ impl State {
             let size = (((full.0 as f64 * z) as i32).max(1), ((full.1 as f64 * z) as i32).max(1));
             let rough = Key { page: key.page, scale: key.scale * z, part: [0, 0, size.0, size.1] };
             // Any picture of the whole page that is not much worse will do.
-            let shown = self.shots.iter().any(|t| t.key.page == key.page && t.key.part == [0, 0, t.full.0, t.full.1] && t.key.scale > rough.scale * 0.7);
+            let shown = self.shots.iter().any(|t| t.shot.key.page == key.page && t.shot.key.part == [0, 0, t.shot.full.0, t.shot.full.1] && t.shot.key.scale > rough.scale * 0.7);
             let begun = self.running.iter().any(|r| r.rough && r.key.page == key.page && !r.cancel.is_set());
             if !shown && !begun {
                 let known = self.slow(key.page, w as i64);
@@ -423,14 +542,92 @@ impl State {
         later.map_or(Ok(None), Err)
     }
 
-    fn trim(&mut self) {
-        let mut spare = 0;
-        for i in (0..self.shots.len()).rev() {
-            if !self.wants.iter().any(|w| w.0 == self.shots[i].key) {
-                spare += self.shots[i].px.len() * 4 + 64;
-                if spare > SPARE {
-                    self.shots.remove(i);
+    fn offscreen_raw_bytes(&self) -> usize {
+        self.shots
+            .iter()
+            .filter(|t| !self.wants.iter().any(|w| w.0 == t.shot.key))
+            .map(|t| t.shot.px.len() * 4 + 64)
+            .sum()
+    }
+
+    fn packed_bytes(&self) -> usize {
+        self.packed.iter().map(|p| p.data.len() + 64).sum()
+    }
+
+    /// Move off-screen raw shots past `HOT_SPARE` (or from stale zoom levels) out of `shots`
+    /// so they can be compressed into `packed` outside the lock.
+    fn take_demotable(&mut self) -> Vec<Arc<Shot>> {
+        let seen = &self.wants[..self.seen.min(self.wants.len())];
+        // Keep 1 whole-page fallback hot per visible page so panning/zooming never flashes white.
+        let mut keep_fallback: Vec<usize> = Vec::new();
+        for w in seen {
+            if !keep_fallback.iter().any(|&idx| self.shots[idx].shot.key.page == w.0.page) {
+                if let Some(idx) = self
+                    .shots
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, t)| {
+                        t.shot.key.page == w.0.page
+                            && !t.shot.px.is_empty()
+                            && t.shot.key.part == [0, 0, t.shot.full.0, t.shot.full.1]
+                    })
+                    .map(|(i, _)| i)
+                {
+                    keep_fallback.push(idx);
                 }
+            }
+        }
+        let mut hot = 0usize;
+        let mut demote = Vec::new();
+        let mut keep_mask = vec![true; self.shots.len()];
+        for i in (0..self.shots.len()).rev() {
+            let entry = &self.shots[i];
+            let t = &entry.shot;
+            if self.wants.iter().any(|w| w.0 == t.key) || !entry.packable {
+                continue;
+            }
+            let bytes = t.px.len() * 4 + 64;
+            let protected = keep_fallback.contains(&i);
+            let same_scale = seen.is_empty() || seen.iter().any(|w| w.0.scale == t.key.scale);
+            if (same_scale || protected) && hot + bytes <= HOT_SPARE {
+                hot += bytes;
+            } else {
+                keep_mask[i] = false;
+            }
+        }
+        let mut kept = Vec::with_capacity(self.shots.len());
+        for (i, entry) in self.shots.drain(..).enumerate() {
+            if keep_mask[i] {
+                kept.push(entry);
+            } else if !entry.shot.px.is_empty() {
+                demote.push(entry.shot);
+            }
+        }
+        self.shots = kept;
+        demote
+    }
+
+    /// Strictly enforce `offscreen_raw_bytes + packed_bytes <= SPARE` (64 MB),
+    /// evicting stale-scale compressed entries before current-scale tiles.
+    fn trim_budget(&mut self) {
+        let seen = &self.wants[..self.seen.min(self.wants.len())];
+        let is_active_scale = |scale: f64| seen.iter().any(|w| w.0.scale == scale);
+        while self.offscreen_raw_bytes() + self.packed_bytes() > SPARE {
+            if let Some(i) = self.packed.iter().position(|p| !is_active_scale(p.key.scale)) {
+                self.packed.remove(i);
+            } else if let Some(i) = self
+                .shots
+                .iter()
+                .position(|t| !self.wants.iter().any(|w| w.0 == t.shot.key) && !is_active_scale(t.shot.key.scale))
+            {
+                self.shots.remove(i);
+            } else if !self.packed.is_empty() {
+                self.packed.remove(0);
+            } else if let Some(i) = self.shots.iter().position(|t| !self.wants.iter().any(|w| w.0 == t.shot.key)) {
+                self.shots.remove(i);
+            } else {
+                break;
             }
         }
     }
@@ -513,7 +710,31 @@ impl Shared {
                 if px.is_some() || !rough {
                     s.add(Shot { key, full, px: px.unwrap_or_default() }, (!rough).then(|| since.elapsed()));
                 }
+                let to_pack = s.take_demotable();
                 drop(s);
+                if !to_pack.is_empty() {
+                    let packed: Vec<(Option<PackedShot>, Arc<Shot>)> = to_pack
+                        .into_iter()
+                        .map(|shot| (pack_shot(&shot), shot))
+                        .collect();
+                    let mut s = self.state.lock();
+                    for (maybe_p, raw) in packed {
+                        if s.wants.iter().any(|w| w.0 == raw.key) {
+                            if !s.shots.iter().any(|t| t.shot.key == raw.key) {
+                                s.shots.push(Cached { shot: raw, packable: maybe_p.is_some() });
+                            }
+                        } else if let Some(p) = maybe_p {
+                            s.packed.retain(|x| x.key != p.key);
+                            s.packed.push(p);
+                        } else if s.offscreen_raw_bytes() + s.packed_bytes() + raw.px.len() * 4 + 64 <= SPARE {
+                            if !s.shots.iter().any(|t| t.shot.key == raw.key) {
+                                s.shots.insert(0, Cached { shot: raw, packable: false });
+                            }
+                        }
+                    }
+                    s.trim_budget();
+                    drop(s);
+                }
                 self.work.notify_all();
                 (self.wake)();
             }
@@ -580,6 +801,217 @@ impl Shared {
             }
         }
     }
+}
+
+fn pack_shot(shot: &Shot) -> Option<PackedShot> {
+    let stride = shot.key.part[2].max(1) as usize;
+    let data = compress_px(&shot.px, stride)?;
+    Some(PackedShot {
+        key: shot.key,
+        full: shot.full,
+        len: shot.px.len(),
+        stride,
+        data,
+    })
+}
+
+/// Fast, lossless, pure-Rust `u32` pixel codec tailored to PDF pages & vector maps:
+/// - `0x00..=0x3F`: literal run of `(tag + 1)` pixels (`1..=64`)
+/// - `0x40..=0x7E`: RLE repeat of `(tag - 0x40 + 2)` copies of next `u32`
+/// - `0x7F`: long RLE repeat (`u16` len + `u32` pixel)
+/// - `0x80..=0xBE`: previous-row (`-stride`) copy of `(tag - 0x80 + 2)` pixels
+/// - `0xBF`: long previous-row (`-stride`) copy (`u16` len)
+/// - `0xC0..=0xFF`: LZ match of `(tag - 0xC0 + 2)` pixels at `u16` pixel distance
+///
+/// Returns `None` if the tile is incompressible (>= 85% of raw size).
+fn compress_px(px: &[u32], stride: usize) -> Option<Vec<u8>> {
+    let len = px.len();
+    if len < 64 {
+        return None;
+    }
+    let raw_bytes = len * 4;
+    let limit = raw_bytes * 85 / 100;
+    let mut out = Vec::with_capacity((raw_bytes / 6).max(256));
+    let mut ht = [u32::MAX; 1024];
+    let hash2 = |a: u32, b: u32| -> usize {
+        ((a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA77)) >> 22) as usize
+    };
+    let flush_lit = |out: &mut Vec<u8>, px: &[u32], start: usize, end: usize| {
+        let mut p = start;
+        while p < end {
+            let chunk = (end - p).min(64);
+            out.push((chunk - 1) as u8);
+            for &v in &px[p..p + chunk] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            p += chunk;
+        }
+    };
+
+    let mut i = 0usize;
+    let mut lit_start = 0usize;
+    while i < len {
+        if out.len() >= limit {
+            return None;
+        }
+        let v = px[i];
+        // 1) Check horizontal RLE run
+        let mut rle = 1usize;
+        if i + 1 < len && px[i + 1] == v {
+            rle = 2;
+            let max_rle = (len - i).min(65535);
+            while rle < max_rle && px[i + rle] == v {
+                rle += 1;
+            }
+        }
+        // 2) Check previous-row (-stride) run
+        let mut prev = 0usize;
+        if stride > 0 && i >= stride && i + 1 < len && px[i - stride] == v && px[i + 1 - stride] == px[i + 1] {
+            prev = 2;
+            let max_prev = (len - i).min(65535);
+            while prev < max_prev && px[i + prev] == px[i + prev - stride] {
+                prev += 1;
+            }
+        }
+        if prev >= 2 && prev >= rle {
+            if lit_start < i {
+                flush_lit(&mut out, px, lit_start, i);
+            }
+            if prev <= 64 {
+                out.push(0x80 + (prev - 2) as u8);
+            } else {
+                out.push(0xBF);
+                out.extend_from_slice(&(prev as u16).to_le_bytes());
+            }
+            i += prev;
+            lit_start = i;
+            continue;
+        }
+        if rle >= 2 {
+            if lit_start < i {
+                flush_lit(&mut out, px, lit_start, i);
+            }
+            if rle <= 64 {
+                out.push(0x40 + (rle - 2) as u8);
+            } else {
+                out.push(0x7F);
+                out.extend_from_slice(&(rle as u16).to_le_bytes());
+            }
+            out.extend_from_slice(&v.to_le_bytes());
+            i += rle;
+            lit_start = i;
+            continue;
+        }
+        // 3) Check 2+-pixel LZ match via 4 KB L1 hash table
+        if i + 1 < len {
+            let h = hash2(v, px[i + 1]);
+            let cand = ht[h];
+            ht[h] = i as u32;
+            if cand != u32::MAX {
+                let c = cand as usize;
+                let dist = i - c;
+                if (1..=65535).contains(&dist) && px[c] == v && px[c + 1] == px[i + 1] {
+                    let mut mlen = 2usize;
+                    let max_m = (len - i).min(65);
+                    while mlen < max_m && px[c + mlen] == px[i + mlen] {
+                        mlen += 1;
+                    }
+                    if lit_start < i {
+                        flush_lit(&mut out, px, lit_start, i);
+                    }
+                    out.push(0xC0 + (mlen - 2) as u8);
+                    out.extend_from_slice(&(dist as u16).to_le_bytes());
+                    i += mlen;
+                    lit_start = i;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+        if i - lit_start == 64 {
+            flush_lit(&mut out, px, lit_start, i);
+            lit_start = i;
+        }
+    }
+    if lit_start < len {
+        flush_lit(&mut out, px, lit_start, len);
+    }
+    if out.len() >= limit {
+        return None;
+    }
+    out.shrink_to_fit();
+    Some(out)
+}
+
+fn decompress_px(data: &[u8], expected_len: usize, stride: usize) -> Option<Vec<u32>> {
+    let mut out = Vec::with_capacity(expected_len);
+    let mut pos = 0usize;
+    let read_u16 = |pos: &mut usize| -> Option<usize> {
+        let bytes: [u8; 2] = data.get(*pos..*pos + 2)?.try_into().ok()?;
+        *pos += 2;
+        Some(u16::from_le_bytes(bytes) as usize)
+    };
+    let read_u32 = |pos: &mut usize| -> Option<u32> {
+        let bytes: [u8; 4] = data.get(*pos..*pos + 4)?.try_into().ok()?;
+        *pos += 4;
+        Some(u32::from_le_bytes(bytes))
+    };
+    while pos < data.len() {
+        let tag = data[pos];
+        pos += 1;
+        match tag {
+            0x00..=0x3F => {
+                let n = tag as usize + 1;
+                let bytes = n * 4;
+                let slice = data.get(pos..pos + bytes)?;
+                if out.len() + n > expected_len {
+                    return None;
+                }
+                for c in slice.chunks_exact(4) {
+                    out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                }
+                pos += bytes;
+            }
+            0x40..=0x7F => {
+                let n = if tag == 0x7F { read_u16(&mut pos)? } else { (tag - 0x40) as usize + 2 };
+                let val = read_u32(&mut pos)?;
+                if out.len() + n > expected_len {
+                    return None;
+                }
+                out.resize(out.len() + n, val);
+            }
+            0x80..=0xBF => {
+                let n = if tag == 0xBF { read_u16(&mut pos)? } else { (tag - 0x80) as usize + 2 };
+                if stride == 0 || out.len() < stride || out.len() + n > expected_len {
+                    return None;
+                }
+                let mut left = n;
+                while left > 0 {
+                    let take = left.min(stride);
+                    let start = out.len() - stride;
+                    out.extend_from_within(start..start + take);
+                    left -= take;
+                }
+            }
+            0xC0..=0xFF => {
+                let n = (tag - 0xC0) as usize + 2;
+                let dist = read_u16(&mut pos)?;
+                if dist == 0 || dist > out.len() || out.len() + n > expected_len {
+                    return None;
+                }
+                if n <= dist {
+                    let start = out.len() - dist;
+                    out.extend_from_within(start..start + n);
+                } else {
+                    for _ in 0..n {
+                        let v = out[out.len() - dist];
+                        out.push(v);
+                    }
+                }
+            }
+        }
+    }
+    (out.len() == expected_len).then_some(out)
 }
 
 #[cfg(test)]
@@ -659,5 +1091,109 @@ mod tests {
         assert_eq!((s.costs[&0].by_pixels, s.costs[&1].by_pixels), (Some(true), Some(false)));
         assert!(s.slow(0, 4_000_000) && !s.slow(1, 16_000_000));
         assert_eq!((s.tiled(0, 4_000_000, 80_000), s.tiled(1, 4_000_000, 80_000)), (Some(true), Some(false)));
+    }
+
+    #[test]
+    fn pixel_codec_roundtrips_and_skips_incompressible() {
+        let (w, h) = (640usize, 512usize);
+        // 1) Solid white tile -> extreme compression
+        let white = vec![0x00ff_ffffu32; w * h];
+        let enc = compress_px(&white, w).unwrap();
+        assert!(enc.len() < 128, "solid tile should compress to <128B, got {}", enc.len());
+        assert_eq!(decompress_px(&enc, white.len(), w).unwrap(), white);
+
+        // 2) Map-like tile: background + diagonal roads + vertical/horizontal grid + text speckles
+        let mut map = vec![0x00f7_f5eeu32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                if x % 64 == 0 || y % 64 == 0 {
+                    map[y * w + x] = 0x00c8_c4b8;
+                }
+                if (x as isize - y as isize).abs() <= 2 {
+                    map[y * w + x] = 0x00d9_534f;
+                }
+                if (x + y * 2) % 97 == 0 && (x & 3) != 0 {
+                    map[y * w + x] = 0x0022_2222;
+                }
+            }
+        }
+        let enc = compress_px(&map, w).unwrap();
+        assert!(enc.len() * 10 < map.len() * 4, "map tile should compress >10x, got {} bytes", enc.len());
+        assert_eq!(decompress_px(&enc, map.len(), w).unwrap(), map);
+
+        // 3) Incompressible pseudo-random noise -> returns None (stored raw or skipped)
+        let mut seed = 0x1234_5678u32;
+        let noise: Vec<u32> = (0..w * h)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                seed & 0x00ff_ffff
+            })
+            .collect();
+        assert!(compress_px(&noise, w).is_none());
+    }
+
+    #[test]
+    fn two_tier_cache_stays_under_64mb_and_reuses_panned_tiles() {
+        let mut s = State::default();
+        let (tw, th) = (640i32, 512i32);
+        let tile_key = |scale: f64, gx: i32, gy: i32| Key {
+            page: 0,
+            scale,
+            part: [gx * tw, gy * th, tw, th],
+        };
+        let make_map_tile = |id: u32| -> Vec<u32> {
+            let mut px = vec![0x00f8_f6f0u32; (tw * th) as usize];
+            for y in 0..th as usize {
+                px[y * tw as usize + ((y + id as usize * 7) % tw as usize)] = 0x0033_55aa ^ id;
+                if y % 32 == 0 {
+                    for x in 0..tw as usize {
+                        px[y * tw as usize + x] = 0x00cc_ccbb;
+                    }
+                }
+            }
+            px
+        };
+
+        // Add 20 stale-scale tiles (scale 2.0) and 80 current-scale tiles (scale 4.0) = 131 MB raw!
+        for i in 0..20 {
+            let k = tile_key(2.0, i, 0);
+            s.shots.push(Cached { shot: Arc::new(Shot { key: k, full: (12800, 10240), px: make_map_tile(i as u32) }), packable: true });
+        }
+        s.wants = vec![(tile_key(4.0, 79, 0), (25600, 20480))];
+        s.seen = 1;
+        for i in 0..80 {
+            let k = tile_key(4.0, i, 0);
+            s.shots.push(Cached { shot: Arc::new(Shot { key: k, full: (25600, 20480), px: make_map_tile(100 + i as u32) }), packable: true });
+            for demoted in s.take_demotable() {
+                if let Some(p) = pack_shot(&demoted) {
+                    s.packed.push(p);
+                }
+            }
+            s.trim_budget();
+            assert!(s.offscreen_raw_bytes() + s.packed_bytes() <= SPARE);
+        }
+
+        // All 80 current-scale tiles (>104 MB raw!) still fit in the 64 MB budget!
+        for i in 0..80 {
+            assert!(s.has(&tile_key(4.0, i, 0)), "tile {i} should still be cached");
+        }
+        assert!(s.offscreen_raw_bytes() <= HOT_SPARE);
+        assert!(s.offscreen_raw_bytes() + s.packed_bytes() <= SPARE);
+
+        // Stale scale entries are evicted before current-scale entries when pressure hits SPARE.
+        s.packed.insert(
+            0,
+            PackedShot {
+                key: tile_key(1.5, 0, 0),
+                full: (9600, 7680),
+                len: (tw * th) as usize,
+                stride: tw as usize,
+                data: vec![0u8; SPARE],
+            },
+        );
+        s.trim_budget();
+        assert!(!s.has(&tile_key(1.5, 0, 0)), "stale scale entry must be evicted first");
+        assert!(s.has(&tile_key(4.0, 0, 0)), "current-scale tile must survive stale eviction");
+        assert!(s.offscreen_raw_bytes() + s.packed_bytes() <= SPARE);
     }
 }
