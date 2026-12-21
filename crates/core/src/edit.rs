@@ -1,6 +1,9 @@
 //! Pure-Rust lossless PDF page assembly: merge, split, extract, reorder,
 //! duplicate, delete, and rotate pages without re-encoding streams or images.
 
+use crate::annot::{
+    apply_form_update, build_annotation_object, build_flattened_signature, Annotation, BuiltStream, FormUpdate,
+};
 use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::geom::Rect;
@@ -19,15 +22,25 @@ pub struct PageSpec {
     pub page: usize,
     /// Additional clockwise rotation in degrees (normalized to 0, 90, 180, 270).
     pub rotate_delta: i32,
+    /// New ISO PDF annotations (highlights, notes, ink, shapes, signatures) to add to this page.
+    pub annotations: Vec<Annotation>,
+    /// Updated AcroForm widget field values on this page.
+    pub form_updates: Vec<FormUpdate>,
 }
 
 impl PageSpec {
     pub fn new(doc: Arc<Document>, page: usize) -> Self {
-        PageSpec { doc, page, rotate_delta: 0 }
+        PageSpec { doc, page, rotate_delta: 0, annotations: Vec::new(), form_updates: Vec::new() }
     }
 
     pub fn rotated(doc: Arc<Document>, page: usize, rotate_delta: i32) -> Self {
-        PageSpec { doc, page, rotate_delta: rotate_delta.rem_euclid(360) }
+        PageSpec {
+            doc,
+            page,
+            rotate_delta: rotate_delta.rem_euclid(360),
+            annotations: Vec::new(),
+            form_updates: Vec::new(),
+        }
     }
 }
 
@@ -48,6 +61,9 @@ pub fn write_pages(specs: &[PageSpec], out: &mut Vec<u8>) -> Result<()> {
     //   3 .. 3 + specs.len() -> /Page objects
     let mut copier = Copier::new(3 + specs.len() as u32);
     let mut page_objs: Vec<(u32, Object)> = Vec::with_capacity(specs.len());
+    let mut built_streams: Vec<BuiltStream> = Vec::new();
+    let mut form_fields_refs: Vec<Object> = Vec::new();
+    let mut any_form_update = false;
 
     // Pre-register each source page's original ObjRef -> its first output ObjRef
     // so internal links & annotations pointing to retained pages stay valid.
@@ -94,23 +110,135 @@ pub fn write_pages(specs: &[PageSpec], out: &mut Vec<u8>) -> Result<()> {
             dict.retain(|k| k.as_bytes() != b"Rotate");
         }
 
-        // Rewrite /Annots so each annotation's /P points to this new page rather
-        // than pulling in old pages or creating duplicate-page cross-links.
-        let remapped_annots = dict.get("Annots").cloned().map(|ann| {
-            copier.remap_annots(&spec.doc, sid, &ann, ObjRef::new(out_num, 0))
+        // Rewrite /Annots so each annotation's /P points to this new page,
+        // apply any AcroForm updates, and append newly created annotations.
+        let mut annot_objs = dict.get("Annots").map_or_else(Vec::new, |ann| {
+            copier.remap_annots_vec(
+                &spec.doc,
+                sid,
+                ann,
+                ObjRef::new(out_num, 0),
+                &spec.form_updates,
+                &mut built_streams,
+                &mut page_objs,
+                &mut form_fields_refs,
+            )
         });
+        if !spec.form_updates.is_empty() {
+            any_form_update = true;
+        }
+        let mut flat_ops = String::new();
+        let mut flat_xobjs: Vec<(String, ObjRef)> = Vec::new();
+        for (aidx, ann) in spec.annotations.iter().enumerate() {
+            if let Annotation::Signature { rect, strokes, image_rgba, color, stroke_width, flatten: true } = ann {
+                let (ops, xobj, mut streams) = build_flattened_signature(
+                    *rect,
+                    strokes,
+                    image_rgba.as_ref(),
+                    *color,
+                    *stroke_width,
+                    aidx,
+                    &mut || copier.alloc(),
+                );
+                flat_ops.push_str(&ops);
+                if let Some(x) = xobj {
+                    flat_xobjs.push(x);
+                }
+                built_streams.append(&mut streams);
+            } else if let Some((ann_obj, mut streams)) =
+                build_annotation_object(ann, ObjRef::new(out_num, 0), &mut || copier.alloc())
+            {
+                let ann_num = copier.alloc();
+                built_streams.append(&mut streams);
+                // Store each newly added annotation as an indirect object so viewers can reference it cleanly
+                page_objs.push((ann_num, ann_obj));
+                annot_objs.push(Object::Ref(ObjRef::new(ann_num, 0)));
+            }
+        }
+        let remapped_annots = (!annot_objs.is_empty()).then(|| Object::Array(Arc::new(annot_objs)));
 
         let mut new_dict = Dict::new();
         for (k, v) in dict.iter() {
             if k.as_bytes() == b"Parent" {
                 new_dict.push(k.clone(), v.clone());
             } else if k.as_bytes() == b"Annots" {
-                if let Some(ann) = &remapped_annots {
-                    new_dict.push(k.clone(), ann.clone());
-                }
+                // Handled uniformly below so pages without prior /Annots also get new annotations.
+                continue;
             } else {
                 let mapped = copier.remap_obj(&spec.doc, sid, v, 0);
                 new_dict.push(k.clone(), mapped);
+            }
+        }
+        if let Some(ann) = remapped_annots {
+            new_dict.insert("Annots", ann);
+        }
+
+        // If any signatures were flattened onto this page, wrap existing contents in q ... Q
+        // and append a trailing content stream + XObject resources.
+        if !flat_ops.is_empty() {
+            let wrap_q_num = copier.alloc();
+            let wrap_q_bytes = b"q\n".to_vec();
+            let mut qd = Dict::new();
+            qd.insert("Length", Object::Int(wrap_q_bytes.len() as i64));
+            built_streams.push(BuiltStream { num: wrap_q_num, dict: qd, data: wrap_q_bytes });
+
+            let sig_num = copier.alloc();
+            let mut sig_body = String::from("\nQ\n");
+            sig_body.push_str(&flat_ops);
+            let sig_bytes = sig_body.into_bytes();
+            let mut sd = Dict::new();
+            sd.insert("Length", Object::Int(sig_bytes.len() as i64));
+            built_streams.push(BuiltStream { num: sig_num, dict: sd, data: sig_bytes });
+
+            let mut new_contents = vec![Object::Ref(ObjRef::new(wrap_q_num, 0))];
+            if let Some(existing_c) = new_dict.get("Contents").cloned() {
+                match existing_c {
+                    Object::Array(arr) => new_contents.extend(arr.iter().cloned()),
+                    other => new_contents.push(other),
+                }
+            }
+            new_contents.push(Object::Ref(ObjRef::new(sig_num, 0)));
+            new_dict.insert("Contents", Object::Array(Arc::new(new_contents)));
+
+            if !flat_xobjs.is_empty() {
+                let mut res_dict = match new_dict.get("Resources").cloned() {
+                    Some(Object::Dict(d)) => (*d).clone(),
+                    Some(Object::Ref(r)) => {
+                        // Look up the original page's resources directly so we don't mutate shared ones
+                        page.resources.as_ref().map(|d| {
+                            let mut nd = Dict::new();
+                            for (k, v) in d.iter() {
+                                nd.push(k.clone(), copier.remap_obj(&spec.doc, sid, v, 0));
+                            }
+                            nd
+                        }).unwrap_or_default()
+                        .also_drop(r)
+                    }
+                    _ => Dict::new(),
+                };
+                let mut xobj_dict = match res_dict.get("XObject").cloned() {
+                    Some(Object::Dict(d)) => (*d).clone(),
+                    _ => {
+                        page.resources
+                            .as_ref()
+                            .and_then(|res| res.get("XObject"))
+                            .map(|o| spec.doc.resolve(o))
+                            .and_then(|o| o.as_dict().cloned())
+                            .map(|d| {
+                                let mut nd = Dict::new();
+                                for (k, v) in d.iter() {
+                                    nd.push(k.clone(), copier.remap_obj(&spec.doc, sid, v, 0));
+                                }
+                                nd
+                            })
+                            .unwrap_or_default()
+                    }
+                };
+                for (xname, xref) in flat_xobjs {
+                    xobj_dict.insert(xname.as_str(), Object::Ref(xref));
+                }
+                res_dict.insert("XObject", Object::Dict(Arc::new(xobj_dict)));
+                new_dict.insert("Resources", Object::Dict(Arc::new(res_dict)));
             }
         }
         page_objs.push((out_num, Object::Dict(Arc::new(new_dict))));
@@ -153,6 +281,26 @@ pub fn write_pages(specs: &[PageSpec], out: &mut Vec<u8>) -> Result<()> {
     if let Some(oc) = oc_props {
         catalog.insert("OCProperties", oc);
     }
+    if !form_fields_refs.is_empty() {
+        let mut acro = Dict::new();
+        acro.insert("Fields", Object::Array(Arc::new(form_fields_refs)));
+        if any_form_update {
+            acro.insert("NeedAppearances", Object::Bool(true));
+        }
+        // Provide standard /Helv font in /DR so all PDF viewers can edit saved text fields too.
+        let mut helv = Dict::new();
+        helv.insert("Type", Object::Name(Name::new(b"Font")));
+        helv.insert("Subtype", Object::Name(Name::new(b"Type1")));
+        helv.insert("BaseFont", Object::Name(Name::new(b"Helvetica")));
+        helv.insert("Encoding", Object::Name(Name::new(b"WinAnsiEncoding")));
+        let mut fonts = Dict::new();
+        fonts.insert("Helv", Object::Dict(Arc::new(helv)));
+        let mut dr = Dict::new();
+        dr.insert("Font", Object::Dict(Arc::new(fonts)));
+        acro.insert("DR", Object::Dict(Arc::new(dr)));
+        acro.insert("DA", Object::String(Name::new(b"/Helv 11 Tf 0 g")));
+        catalog.insert("AcroForm", Object::Dict(Arc::new(acro)));
+    }
 
     let kids: Vec<Object> = (0..specs.len())
         .map(|i| Object::Ref(ObjRef::new(3 + i as u32, 0)))
@@ -173,6 +321,9 @@ pub fn write_pages(specs: &[PageSpec], out: &mut Vec<u8>) -> Result<()> {
     write_indirect(out, &mut offsets, 2, &Object::Dict(Arc::new(pages_dict)), None);
     for (num, obj) in &page_objs {
         write_indirect(out, &mut offsets, *num, obj, None);
+    }
+    for bs in &built_streams {
+        write_indirect(out, &mut offsets, bs.num, &Object::Dict(Arc::new(bs.dict.clone())), Some(&bs.data));
     }
     for (num, obj, stream_bytes) in &extra_objs {
         write_indirect(out, &mut offsets, *num, obj, stream_bytes.as_deref());
@@ -461,32 +612,88 @@ impl Copier {
         }
     }
 
-    fn remap_annots(&mut self, doc: &Arc<Document>, sid: usize, annots: &Object, page_ref: ObjRef) -> Object {
+    #[allow(clippy::too_many_arguments)]
+    fn remap_annots_vec(
+        &mut self,
+        doc: &Arc<Document>,
+        sid: usize,
+        annots: &Object,
+        page_ref: ObjRef,
+        form_updates: &[FormUpdate],
+        built_streams: &mut Vec<BuiltStream>,
+        indirect_objs: &mut Vec<(u32, Object)>,
+        form_fields_refs: &mut Vec<Object>,
+    ) -> Vec<Object> {
         let resolved = doc.resolve(annots);
         let Some(arr) = resolved.as_array() else {
-            return Object::Array(Arc::new(Vec::new()));
+            return Vec::new();
         };
         let mut out_arr = Vec::with_capacity(arr.len());
-        for item in arr {
+        for (idx, item) in arr.iter().enumerate() {
             let a = doc.resolve(item);
             let Some(d) = a.as_dict() else { continue };
+            let is_widget = d.name("Subtype") == Some(b"Widget");
+            let update = form_updates.iter().rev().find(|u| u.annot_index == idx);
             let mut nd = Dict::new();
             for (k, v) in d.iter() {
                 let kb = k.as_bytes();
                 if kb == b"P" {
                     nd.push(k.clone(), Object::Ref(page_ref));
                 } else if kb == b"Popup" {
-                    // Skip circular popup back-links unless needed
+                    continue;
+                } else if is_widget && update.is_some() && matches!(kb, b"V" | b"AS" | b"AP" | b"Parent") {
+                    // Replace with updated value & freshly generated appearance stream below.
                     continue;
                 } else {
                     nd.push(k.clone(), self.remap_obj(doc, sid, v, 0));
                 }
             }
-            out_arr.push(Object::Dict(Arc::new(nd)));
+            if is_widget {
+                if let Some(upd) = update {
+                    // Materialize inherited field attributes (/FT, /T, /Ff, /Opt, /MaxLen, /DA)
+                    // when detaching from a shared /Parent so the saved widget stays self-contained.
+                    let mut cur = d.clone();
+                    for _ in 0..8 {
+                        let Some(par) = cur.get("Parent").map(|o| doc.resolve(o)) else { break };
+                        let Some(pd) = par.as_dict() else { break };
+                        for key in ["FT", "T", "Ff", "Opt", "MaxLen", "DA", "Q"] {
+                            if !nd.contains(key) {
+                                if let Some(val) = pd.get(key) {
+                                    nd.insert(key, self.remap_obj(doc, sid, val, 0));
+                                }
+                            }
+                        }
+                        cur = pd.clone();
+                    }
+                    let rect = d
+                        .get("Rect")
+                        .map(|o| doc.resolve_deep(o))
+                        .and_then(|o| o.f64_array())
+                        .and_then(|v| Rect::from_slice(&v))
+                        .unwrap_or(Rect::new(0.0, 0.0, 100.0, 20.0));
+                    let mut streams = apply_form_update(&mut nd, rect, &upd.value, &mut || self.alloc());
+                    built_streams.append(&mut streams);
+                }
+                let w_num = self.alloc();
+                // Emit widget as an indirect Dict object so Catalog /AcroForm /Fields can reference it!
+                indirect_objs.push((w_num, Object::Dict(Arc::new(nd))));
+                let wref = Object::Ref(ObjRef::new(w_num, 0));
+                form_fields_refs.push(wref.clone());
+                out_arr.push(wref);
+            } else {
+                out_arr.push(Object::Dict(Arc::new(nd)));
+            }
         }
-        Object::Array(Arc::new(out_arr))
+        out_arr
     }
 }
+
+trait AlsoDrop: Sized {
+    fn also_drop<T>(self, _: T) -> Self {
+        self
+    }
+}
+impl<S> AlsoDrop for S {}
 
 fn collect_oc_properties(specs: &[PageSpec], copier: &mut Copier) -> Option<Object> {
     let mut seen_docs = Vec::new();
@@ -776,5 +983,104 @@ mod tests {
         assert_eq!(format_page_ranges(&[0, 1, 2, 6, 9, 10, 11]), "1-3, 7, 10-12");
         assert!(parse_page_ranges("0-2", 5).is_err());
         assert!(parse_page_ranges("6", 5).is_err());
+    }
+
+    #[test]
+    fn annotations_forms_and_signatures_roundtrip_and_render() {
+        use crate::annot::{existing_notes, form_fields, FormKind, FormValue};
+
+        // Build a minimal PDF containing interactive AcroForm fields (Text, CheckBox, Radio, Choice)
+        let pdf_src = b"%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 6 0 R 7 0 R 8 0 R] >> >> endobj
+2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Font << /F1 4 0 R >> >> /Annots [5 0 R 6 0 R 7 0 R 8 0 R] >> endobj
+4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj
+5 0 obj << /Type /Annot /Subtype /Widget /FT /Tx /T (FullName) /Rect [50 700 260 724] /V (Alice) /DA (/F1 12 Tf 0 g) >> endobj
+6 0 obj << /Type /Annot /Subtype /Widget /FT /Btn /T (Agree) /Rect [50 660 66 676] /V /Off /AS /Off >> endobj
+7 0 obj << /Type /Annot /Subtype /Widget /FT /Btn /Ff 32768 /T (Plan) /Rect [50 620 66 636] /V /Off /AS /Off /AP << /N << /Pro 9 0 R /Off 9 0 R >> >> >> endobj
+8 0 obj << /Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (Country) /Rect [50 570 220 594] /Opt [(Spain) (France) (Japan)] /V (Spain) >> endobj
+9 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 16 16] /Length 0 >>\nstream\n\nendstream\nendobj
+";
+        let doc = Document::from_bytes(pdf_src.to_vec()).unwrap();
+        let page0 = doc.pages.page(&doc, 0).unwrap();
+        let fields = form_fields(&doc, &page0);
+        assert_eq!(fields.len(), 4);
+        assert!(matches!(&fields[0].kind, FormKind::Text { value, .. } if value == "Alice"));
+        assert!(matches!(&fields[1].kind, FormKind::CheckBox { checked: false, .. }));
+        assert!(matches!(&fields[2].kind, FormKind::Radio { state_name, selected: false, .. } if state_name == "Pro"));
+        assert!(matches!(&fields[3].kind, FormKind::Choice { options, value, .. } if options.len() == 3 && value == "Spain"));
+
+        let mut spec = PageSpec::new(doc.clone(), 0);
+        spec.form_updates = vec![
+            FormUpdate { annot_index: 0, value: FormValue::Text("Joan Corpeti".into()) },
+            FormUpdate { annot_index: 1, value: FormValue::CheckBox { checked: true, on_state: "Yes".into() } },
+            FormUpdate { annot_index: 2, value: FormValue::Radio { selected: true, state_name: "Pro".into() } },
+            FormUpdate { annot_index: 3, value: FormValue::Choice("Japan".into()) },
+        ];
+        spec.annotations = vec![
+            Annotation::Highlight {
+                quads: vec![[50.0, 520.0, 240.0, 520.0, 50.0, 504.0, 240.0, 504.0]],
+                color: [1.0, 0.85, 0.2],
+                opacity: 0.45,
+                note: "Important".into(),
+            },
+            Annotation::Underline {
+                quads: vec![[50.0, 490.0, 200.0, 490.0, 50.0, 476.0, 200.0, 476.0]],
+                color: [0.2, 0.6, 1.0],
+                note: String::new(),
+            },
+            Annotation::StrikeOut {
+                quads: vec![[50.0, 460.0, 180.0, 460.0, 50.0, 446.0, 180.0, 446.0]],
+                color: [0.9, 0.25, 0.25],
+                note: String::new(),
+            },
+            Annotation::StickyNote { x: 320.0, y: 500.0, color: [1.0, 0.82, 0.24], text: "Check figure 3".into() },
+            Annotation::FreeText {
+                rect: Rect::new(50.0, 380.0, 280.0, 420.0),
+                text: "Reviewed and approved".into(),
+                font_size: 13.0,
+                color: [0.1, 0.1, 0.15],
+            },
+            Annotation::Ink {
+                strokes: vec![vec![(50.0, 320.0), (90.0, 340.0), (140.0, 310.0)]],
+                color: [0.1, 0.3, 0.85],
+                width: 2.2,
+                opacity: 1.0,
+            },
+            Annotation::Arrow { from: (200.0, 320.0), to: (320.0, 360.0), color: [0.85, 0.2, 0.2], width: 2.0 },
+            Annotation::RectShape { rect: Rect::new(50.0, 220.0, 170.0, 280.0), color: [0.2, 0.7, 0.4], width: 2.0, fill: None },
+            Annotation::CircleShape { rect: Rect::new(200.0, 220.0, 300.0, 280.0), color: [0.8, 0.5, 0.1], width: 2.0, fill: None },
+            Annotation::Signature {
+                rect: Rect::new(50.0, 110.0, 220.0, 170.0),
+                strokes: vec![vec![(0.05, 0.8), (0.3, 0.2), (0.55, 0.7), (0.95, 0.3)]],
+                image_rgba: None,
+                color: [0.08, 0.12, 0.35],
+                stroke_width: 2.0,
+                flatten: true,
+            },
+        ];
+
+        let out_bytes = build_pdf(&[spec]).unwrap();
+        let reloaded = Document::from_bytes(out_bytes).unwrap();
+        let rp = reloaded.pages.page(&reloaded, 0).unwrap();
+
+        // Check updated AcroForm fields persisted cleanly
+        let rfields = form_fields(&reloaded, &rp);
+        assert_eq!(rfields.len(), 4);
+        assert!(matches!(&rfields[0].kind, FormKind::Text { value, .. } if value == "Joan Corpeti"));
+        assert!(matches!(&rfields[1].kind, FormKind::CheckBox { checked: true, .. }));
+        assert!(matches!(&rfields[2].kind, FormKind::Radio { selected: true, .. }));
+        assert!(matches!(&rfields[3].kind, FormKind::Choice { value, .. } if value == "Japan"));
+
+        // Check sticky note + highlight note persisted
+        let notes = existing_notes(&reloaded, &rp);
+        assert!(notes.iter().any(|n| n.text == "Check figure 3"));
+        assert!(notes.iter().any(|n| n.text == "Important"));
+
+        // Render the reloaded page and verify pixels were actually painted (not all white)
+        let renderer = crate::render::Renderer::new(reloaded.clone());
+        let pix = renderer.render(&rp, 600, 800, &crate::render::Cancel::default()).unwrap();
+        let non_white = pix.pixmap.data().chunks_exact(4).filter(|p| p[0] != 255 || p[1] != 255 || p[2] != 255).count();
+        assert!(non_white > 1500, "expected annotations + filled forms + flattened signature to render visibly, got {non_white} pixels");
     }
 }

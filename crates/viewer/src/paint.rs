@@ -296,6 +296,9 @@ pub enum Icon {
     Trash,
     Insert,
     Split,
+    Annotate,
+    Spread,
+    SplitPane,
 }
 
 /// A piece of interface, placed in logical pixels on the window.
@@ -405,6 +408,61 @@ impl<'a> Painter<'a> {
         if let Some(path) = pb.finish() {
             let stroke = Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
             self.pix.stroke_path(&path, &paint(c, alpha), &stroke, self.to_px(), None);
+        }
+    }
+
+    /// Draw a filled polygon (used for arrowheads and highlight quads).
+    pub fn fill_poly(&mut self, pts: &[(f32, f32)], c: Rgb, alpha: f32) {
+        if pts.len() < 3 {
+            return;
+        }
+        let mut pb = PathBuilder::new();
+        pb.move_to(pts[0].0, pts[0].1);
+        for &(x, y) in &pts[1..] {
+            pb.line_to(x, y);
+        }
+        pb.close();
+        if let Some(path) = pb.finish() {
+            self.pix.fill_path(&path, &paint(c, alpha), FillRule::Winding, self.to_px(), None);
+        }
+    }
+
+    /// Stroke an ellipse inside `a`.
+    pub fn stroke_ellipse(&mut self, a: Area, width: f32, c: Rgb, alpha: f32) {
+        if a.w <= 0.5 || a.h <= 0.5 {
+            return;
+        }
+        let (cx, cy, rx, ry) = (a.x + a.w * 0.5, a.y + a.h * 0.5, a.w * 0.5, a.h * 0.5);
+        let (kx, ky) = (rx * 0.55228475, ry * 0.55228475);
+        let mut pb = PathBuilder::new();
+        pb.move_to(cx + rx, cy);
+        pb.cubic_to(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry);
+        pb.cubic_to(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy);
+        pb.cubic_to(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry);
+        pb.cubic_to(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy);
+        pb.close();
+        if let Some(path) = pb.finish() {
+            let stroke = Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
+            self.pix.stroke_path(&path, &paint(c, alpha), &stroke, self.to_px(), None);
+        }
+    }
+
+    /// Draw a filled ellipse inside `a`.
+    pub fn fill_ellipse(&mut self, a: Area, c: Rgb, alpha: f32) {
+        if a.w <= 0.5 || a.h <= 0.5 {
+            return;
+        }
+        let (cx, cy, rx, ry) = (a.x + a.w * 0.5, a.y + a.h * 0.5, a.w * 0.5, a.h * 0.5);
+        let (kx, ky) = (rx * 0.55228475, ry * 0.55228475);
+        let mut pb = PathBuilder::new();
+        pb.move_to(cx + rx, cy);
+        pb.cubic_to(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry);
+        pb.cubic_to(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy);
+        pb.cubic_to(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry);
+        pb.cubic_to(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy);
+        pb.close();
+        if let Some(path) = pb.finish() {
+            self.pix.fill_path(&path, &paint(c, alpha), FillRule::Winding, self.to_px(), None);
         }
     }
 
@@ -542,6 +600,21 @@ impl<'a> Painter<'a> {
                 poly(&[(-5.5, -5.5), (5.5, -5.5), (5.5, -1.5), (-5.5, -1.5)], true);
                 poly(&[(-5.5, 1.5), (5.5, 1.5), (5.5, 5.5), (-5.5, 5.5)], true);
                 poly(&[(0.0, -1.5), (0.0, 1.5)], false);
+            }
+            Icon::Annotate => {
+                // Sleek angled pen / markup nib
+                poly(&[(-5.2, 5.2), (-2.0, 4.4), (5.2, -2.8), (2.8, -5.2), (-4.4, 2.0)], true);
+                poly(&[(1.0, -3.4), (3.4, -1.0)], false);
+            }
+            Icon::Spread => {
+                // Two open facing book pages
+                poly(&[(-6.6, -5.0), (-0.8, -4.4), (-0.8, 5.2), (-6.6, 4.6)], true);
+                poly(&[(0.8, -4.4), (6.6, -5.0), (6.6, 4.6), (0.8, 5.2)], true);
+            }
+            Icon::SplitPane => {
+                // Side-by-side split document panes
+                poly(&[(-6.5, -5.2), (6.5, -5.2), (6.5, 5.2), (-6.5, 5.2)], true);
+                poly(&[(0.0, -5.2), (0.0, 5.2)], false);
             }
         }
         let Some(p) = p.finish() else { return };

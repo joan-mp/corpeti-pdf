@@ -31,11 +31,11 @@ A living checklist for Corpeti PDF & Markdown — designed to keep the UI calm a
 
 ## 2. Annotations, Forms & Signing *(Acrobat Pro / PDF Expert)*
 
-- [ ] **Text Markup**: highlight, underline, and strikethrough saved as standard ISO PDF annotations
-- [ ] **Sticky Notes & Free-Text**: place comments or type text directly onto a page
-- [ ] **Freehand Ink & Shapes**: pen drawing, arrows, rectangles, and circles
-- [ ] **Interactive AcroForms**: fill text fields, toggle checkboxes/radios, pick dropdowns, and save filled PDFs cleanly
-- [ ] **Sign PDF**: draw or import a signature, store locally, place/resize on any page, and optionally flatten into page content
+- [x] **Text Markup**: highlight, underline, and strikethrough saved as standard ISO PDF annotations
+- [x] **Sticky Notes & Free-Text**: place comments or type text directly onto a page
+- [x] **Freehand Ink & Shapes**: pen drawing, arrows, rectangles, and circles
+- [x] **Interactive AcroForms**: fill text fields, toggle checkboxes/radios, pick dropdowns, and save filled PDFs cleanly
+- [x] **Sign PDF**: draw or import a signature, store locally, place/resize on any page, and optionally flatten into page content
 
 ---
 
@@ -60,9 +60,9 @@ A living checklist for Corpeti PDF & Markdown — designed to keep the UI calm a
 
 ## 5. Power Reading & Technical Extras
 
-- [ ] **Floating Cross-Reference Hover Previews**: hovering over internal PDF links (citations, equations, figures, tables, footnotes, or sections) renders a crisp floating preview card of the target page region right beside the cursor without losing your reading position
-- [ ] **Two-Page Spread & Split-Document PDF View**: read two pages side-by-side, or split one PDF to reference figures/tables while reading another section
-- [ ] **DjVu Document Support**: native DjVu reader with fast background page rendering, bookmarks/outline, and text layer selection/search
+- [x] **Floating Cross-Reference Hover Previews**: hovering over internal PDF links (citations, equations, figures, tables, footnotes, or sections) renders a crisp floating preview card of the target page region right beside the cursor without losing your reading position
+- [x] **Two-Page Spread & Split-Document PDF View**: read two pages side-by-side, or split one PDF to reference figures/tables while reading another section
+- [x] **DjVu Document Support**: native DjVu reader with fast background page rendering, bookmarks/outline, and text layer selection/search
 - [ ] **Smart Dark / Sepia Reading Mode**: invert page background and text ink for night reading while preserving natural photo/image colors
 - [ ] **Map & Blueprint Measurement Tool**: calibrated distance and area ruler (pairs with PDF Layers for GIS maps and CAD plans)
 - [ ] **Local Offline OCR** *(optional `tesseract` hook)*: add an invisible searchable text layer to scanned image-only PDFs

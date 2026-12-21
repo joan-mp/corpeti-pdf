@@ -17,6 +17,8 @@ install -m644 crates/viewer/data/corpeti-pdf.svg "$data/icons/hicolor/scalable/a
 update-desktop-database "$data/applications" 2>/dev/null || true
 if [ "$1" = --default ]; then
     xdg-mime default corpeti-pdf.desktop application/pdf
+    xdg-mime default corpeti-pdf.desktop image/vnd.djvu
+    xdg-mime default corpeti-pdf.desktop image/x-djvu
     xdg-mime default corpeti-pdf.desktop text/markdown
     xdg-mime default corpeti-pdf.desktop text/x-markdown
 fi

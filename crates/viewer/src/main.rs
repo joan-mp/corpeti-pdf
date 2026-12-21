@@ -3,7 +3,9 @@
 //! corpeti-pdf [FILE]
 //! corpeti-pdf --snapshot OUT.ppm WIDTHxHEIGHT@SCALE [FILE] [ACTION...]
 
+mod annot_ui;
 mod app;
+mod djvu;
 mod editor;
 mod fling;
 mod ipc;

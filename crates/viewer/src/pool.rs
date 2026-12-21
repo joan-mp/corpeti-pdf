@@ -2,6 +2,7 @@
 //! first; workers draw what is missing, and stop drawing what it no longer
 //! wants.
 
+use crate::djvu::DjvuDoc;
 use corpeti_core::render::{page_matrix, Cancel, Renderer};
 use corpeti_core::text::PageText;
 use corpeti_core::{Document, Matrix, Page};
@@ -11,14 +12,81 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-/// One virtual page in an open/edited PDF (supports reorder, duplicate, delete,
-/// rotate, and inserting pages from other PDF documents with zero disk I/O).
+/// Backing document for one virtual page (PDF or DjVu).
+#[derive(Clone)]
+pub enum PageSource {
+    Pdf(Arc<Document>),
+    Djvu(Arc<DjvuDoc>),
+}
+
+/// One virtual page in an open/edited PDF or DjVu (supports reorder, duplicate,
+/// delete, rotate, and inserting pages from other PDF documents with zero disk I/O).
 #[derive(Clone)]
 pub struct PageEntry {
-    pub doc: Arc<Document>,
+    pub doc: Option<Arc<Document>>,
+    pub source: PageSource,
     pub doc_id: usize,
     pub page: usize,
     pub rotate_delta: i32,
+}
+
+impl PageEntry {
+    pub fn pdf(doc: Arc<Document>, doc_id: usize, page: usize, rotate_delta: i32) -> Self {
+        PageEntry {
+            doc: Some(doc.clone()),
+            source: PageSource::Pdf(doc),
+            doc_id,
+            page,
+            rotate_delta,
+        }
+    }
+
+    pub fn djvu(djvu: Arc<DjvuDoc>, doc_id: usize, page: usize, rotate_delta: i32) -> Self {
+        PageEntry {
+            doc: None,
+            source: PageSource::Djvu(djvu),
+            doc_id,
+            page,
+            rotate_delta,
+        }
+    }
+
+    pub fn size_pt(&self) -> (f64, f64) {
+        match &self.source {
+            PageSource::Pdf(doc) => {
+                if let Ok(mut p) = doc.pages.page(doc, self.page) {
+                    p.rotate = (p.rotate + self.rotate_delta).rem_euclid(360);
+                    p.size()
+                } else {
+                    (612.0, 792.0)
+                }
+            }
+            PageSource::Djvu(djvu) => {
+                let (w, h) = djvu.page_size_pt(self.page);
+                if self.rotate_delta.rem_euclid(180) == 90 { (h, w) } else { (w, h) }
+            }
+        }
+    }
+}
+
+/// High-DPI cropped preview rendered asynchronously for cross-reference hover popups.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct PreviewReq {
+    pub page: usize,
+    /// Normalized vertical target inside the page (0.0 = top, 1.0 = bottom).
+    pub focus_y_milli: u16,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub struct PreviewShot {
+    pub req: PreviewReq,
+    pub w: u32,
+    pub h: u32,
+    /// Normalized y inside the preview pixmap where the target anchor sits (`0.0..=1.0`).
+    pub marker_y: f32,
+    /// `0x00RRGGBB` pixel buffer.
+    pub px: Vec<u32>,
 }
 
 /// A part of a page at a scale.
@@ -96,6 +164,10 @@ struct State {
     thumb_wants: Vec<ThumbReq>,
     thumb_running: Option<(ThumbReq, Cancel)>,
     thumbs: Vec<Arc<Thumb>>,
+    /// Floating cross-reference hover preview request & cached result.
+    preview_want: Option<PreviewReq>,
+    preview_running: Option<(PreviewReq, Cancel)>,
+    preview: Option<Arc<PreviewShot>>,
     closed: bool,
 }
 
@@ -114,6 +186,7 @@ struct Shared {
     work: Condvar,
     plan: RwLock<Vec<PageEntry>>,
     renderers: Mutex<HashMap<usize, Arc<Renderer>>>,
+    djvus: Mutex<HashMap<usize, Arc<DjvuDoc>>>,
     wake: Box<dyn Fn() + Send + Sync>,
     /// Threads for rough pictures, if there ever is one.
     aside: OnceLock<Option<rayon::ThreadPool>>,
@@ -152,15 +225,34 @@ const LARGER: f64 = 4.0;
 impl Pool {
     pub fn new(doc: Arc<Document>, wake: Box<dyn Fn() + Send + Sync>) -> Pool {
         let initial_plan: Vec<PageEntry> = (0..doc.pages.count())
-            .map(|page| PageEntry { doc: doc.clone(), doc_id: 0, page, rotate_delta: 0 })
+            .map(|page| PageEntry::pdf(doc.clone(), 0, page, 0))
             .collect();
         let mut renderers = HashMap::new();
         renderers.insert(0usize, Arc::new(Renderer::new(doc)));
+        Self::spawn(initial_plan, renderers, HashMap::new(), wake)
+    }
+
+    pub fn new_djvu(djvu: Arc<DjvuDoc>, wake: Box<dyn Fn() + Send + Sync>) -> Pool {
+        let initial_plan: Vec<PageEntry> = (0..djvu.page_count())
+            .map(|page| PageEntry::djvu(djvu.clone(), 0, page, 0))
+            .collect();
+        let mut djvus = HashMap::new();
+        djvus.insert(0usize, djvu);
+        Self::spawn(initial_plan, HashMap::new(), djvus, wake)
+    }
+
+    fn spawn(
+        initial_plan: Vec<PageEntry>,
+        renderers: HashMap<usize, Arc<Renderer>>,
+        djvus: HashMap<usize, Arc<DjvuDoc>>,
+        wake: Box<dyn Fn() + Send + Sync>,
+    ) -> Pool {
         let s = Arc::new(Shared {
             state: Default::default(),
             work: Condvar::new(),
             plan: RwLock::new(initial_plan),
             renderers: Mutex::new(renderers),
+            djvus: Mutex::new(djvus),
             wake,
             aside: OnceLock::new(),
             copies: Default::default(),
@@ -183,8 +275,16 @@ impl Pool {
     pub fn set_plan(&self, entries: Vec<PageEntry>) {
         {
             let mut rends = self.0.renderers.lock();
+            let mut djvus = self.0.djvus.lock();
             for e in &entries {
-                rends.entry(e.doc_id).or_insert_with(|| Arc::new(Renderer::new(e.doc.clone())));
+                match &e.source {
+                    PageSource::Pdf(doc) => {
+                        rends.entry(e.doc_id).or_insert_with(|| Arc::new(Renderer::new(doc.clone())));
+                    }
+                    PageSource::Djvu(dj) => {
+                        djvus.entry(e.doc_id).or_insert_with(|| dj.clone());
+                    }
+                }
             }
         }
         *self.0.plan.write() = entries;
@@ -196,6 +296,7 @@ impl Pool {
         s.packed.clear();
         s.texts.clear();
         s.costs.clear();
+        s.preview = None;
         drop(s);
         self.0.work.notify_all();
     }
@@ -478,6 +579,40 @@ impl Pool {
             .cloned()
     }
 
+    /// Request an asynchronous cropped cross-reference preview for a target page region.
+    pub fn want_preview(&self, req: Option<PreviewReq>) {
+        let mut s = self.0.state.lock();
+        if s.preview_want == req {
+            return;
+        }
+        if let Some((cur, cancel)) = &s.preview_running {
+            if Some(*cur) != req {
+                cancel.set();
+            }
+        }
+        s.preview_want = req;
+        if req.is_none() {
+            s.preview = None;
+        }
+        drop(s);
+        self.0.work.notify_all();
+    }
+
+    /// Fetch the rendered cross-reference preview if it matches `req`.
+    pub fn preview(&self, req: PreviewReq) -> Option<Arc<PreviewShot>> {
+        let s = self.0.state.lock();
+        s.preview.as_ref().filter(|p| p.req == req).cloned()
+    }
+
+    /// Whether the requested cross-reference preview (if any) has finished rendering.
+    pub fn preview_idle(&self) -> bool {
+        let s = self.0.state.lock();
+        match s.preview_want {
+            None => true,
+            Some(req) => s.preview_running.is_none() && s.preview.as_ref().is_some_and(|p| p.req == req),
+        }
+    }
+
     /// Whether all requested thumbnails are finished.
     pub fn thumbs_idle(&self) -> bool {
         let s = self.0.state.lock();
@@ -504,10 +639,14 @@ impl Pool {
         if let Some((_, c)) = &s.thumb_running {
             c.set();
         }
+        if let Some((_, c)) = &s.preview_running {
+            c.set();
+        }
         s.shots.clear();
         s.packed.clear();
         s.thumbs.clear();
         s.texts.clear();
+        s.preview = None;
         if let Some(r0) = self.0.renderers.lock().get(&0).cloned() {
             r0.set_layers(overrides);
         }
@@ -522,6 +661,9 @@ impl Drop for Pool {
         s.closed = true;
         s.running.iter().for_each(|r| r.cancel.set());
         if let Some((_, c)) = &s.thumb_running {
+            c.set();
+        }
+        if let Some((_, c)) = &s.preview_running {
             c.set();
         }
         drop(s);
@@ -786,10 +928,22 @@ impl Shared {
         if let Some(t) = self.state.lock().texts.get(&page) {
             return Some(t.clone());
         }
-        let (renderer, p) = self.resolve_page(page)?;
-        let get = || renderer.text(&p, cancel);
-        let t = std::panic::catch_unwind(std::panic::AssertUnwindSafe(get)).ok().flatten();
-        (!cancel.is_set()).then(|| Arc::new(t.unwrap_or_default()))
+        let entry = self.plan.read().get(page)?.clone();
+        match &entry.source {
+            PageSource::Pdf(_) => {
+                let (renderer, p) = self.resolve_page(page)?;
+                let get = || renderer.text(&p, cancel);
+                let t = std::panic::catch_unwind(std::panic::AssertUnwindSafe(get)).ok().flatten();
+                (!cancel.is_set()).then(|| Arc::new(t.unwrap_or_default()))
+            }
+            PageSource::Djvu(dj) => {
+                if cancel.is_set() {
+                    return None;
+                }
+                let pt = dj.page_text(entry.page);
+                (!cancel.is_set()).then(|| Arc::new(pt))
+            }
+        }
     }
 
     /// Read the text of pages as it is wanted, the last one first.
@@ -890,20 +1044,78 @@ impl Shared {
     }
 
     fn draw(&self, key: &Key, cancel: &Cancel) -> Option<Vec<u32>> {
-        let (renderer, page) = self.resolve_page(key.page)?;
-        let [x, y, w, h] = key.part;
-        let m = page_matrix(&page, key.scale).0.then(&Matrix::translate(-x as f64, -y as f64));
-        let img = renderer.render_with(&page, m, w as u32, h as u32, cancel)?;
-        Some(img.pixmap.data().as_chunks::<4>().0.iter().map(|p| u32::from_be_bytes(*p) >> 8).collect())
+        let entry = self.plan.read().get(key.page)?.clone();
+        match &entry.source {
+            PageSource::Pdf(_) => {
+                let (renderer, page) = self.resolve_page(key.page)?;
+                let [x, y, w, h] = key.part;
+                let m = page_matrix(&page, key.scale).0.then(&Matrix::translate(-x as f64, -y as f64));
+                let img = renderer.render_with(&page, m, w as u32, h as u32, cancel)?;
+                Some(img.pixmap.data().as_chunks::<4>().0.iter().map(|p| u32::from_be_bytes(*p) >> 8).collect())
+            }
+            PageSource::Djvu(dj) => {
+                if cancel.is_set() {
+                    return None;
+                }
+                let (px, _) = dj.render_page(entry.page, key.scale, key.part, entry.rotate_delta)?;
+                (!cancel.is_set()).then_some(px)
+            }
+        }
     }
 
-    /// Dedicated low-footprint worker that renders only visible sidebar thumbnails.
+    fn render_preview_job(&self, req: PreviewReq, cancel: &Cancel) -> Option<PreviewShot> {
+        let entry = self.plan.read().get(req.page)?.clone();
+        let (pw, ph) = entry.size_pt();
+        if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
+            return None;
+        }
+        let out_w = req.width.max(32);
+        let out_h = req.height.max(32);
+        // Fit page width into the preview card width so text is crisp and readable.
+        let scale = (out_w as f64 / pw).clamp(0.2, 4.0);
+        let full_w = (pw * scale).round().max(1.0) as i32;
+        let full_h = (ph * scale).round().max(1.0) as i32;
+        let crop_w = (out_w as i32).min(full_w).max(1);
+        let crop_h = (out_h as i32).min(full_h).max(1);
+        let focus_px = (req.focus_y_milli as f64 / 1000.0).clamp(0.0, 1.0) * full_h as f64;
+        // Place the target anchor ~22% down from the top of the preview card (so context above & below is visible)
+        let max_y = (full_h - crop_h).max(0);
+        let crop_y = (focus_px - crop_h as f64 * 0.22).round().clamp(0.0, max_y as f64) as i32;
+        let marker_y = ((focus_px - crop_y as f64) / crop_h.max(1) as f64).clamp(0.0, 1.0) as f32;
+
+        let px = match &entry.source {
+            PageSource::Pdf(_) => {
+                let (renderer, page) = self.resolve_page(req.page)?;
+                let m = page_matrix(&page, scale).0.then(&Matrix::translate(0.0, -crop_y as f64));
+                let img = renderer.render_with(&page, m, crop_w as u32, crop_h as u32, cancel)?;
+                img.pixmap.data().as_chunks::<4>().0.iter().map(|p| u32::from_be_bytes(*p) >> 8).collect()
+            }
+            PageSource::Djvu(dj) => {
+                let (px, _) = dj.render_page(entry.page, scale, [0, crop_y, crop_w, crop_h], entry.rotate_delta)?;
+                px
+            }
+        };
+        Some(PreviewShot { req, w: crop_w as u32, h: crop_h as u32, marker_y, px })
+    }
+
+    /// Dedicated low-footprint worker that renders cross-reference previews (priority) and sidebar thumbnails.
     fn render_thumbs(&self) {
+        enum JobKind {
+            Preview(PreviewReq, Cancel),
+            Thumb(ThumbReq, Cancel),
+        }
         loop {
             let mut s = self.state.lock();
             let job = loop {
                 if s.closed {
                     return;
+                }
+                if let Some(req) = s.preview_want {
+                    if s.preview.as_ref().is_none_or(|p| p.req != req) {
+                        let cancel = Cancel::default();
+                        s.preview_running = Some((req, cancel.clone()));
+                        break JobKind::Preview(req, cancel);
+                    }
                 }
                 let next = s.thumb_wants.iter().copied().find(|&(did, sp, rot, mw, mh)| {
                     !s.thumbs.iter().any(|t| {
@@ -913,43 +1125,75 @@ impl Shared {
                 if let Some(req) = next {
                     let cancel = Cancel::default();
                     s.thumb_running = Some((req, cancel.clone()));
-                    break (req, cancel);
+                    break JobKind::Thumb(req, cancel);
                 }
                 self.work.wait(&mut s);
             };
             drop(s);
-            let ((doc_id, src_page, rotate_delta, max_w, max_h), cancel) = job;
-            let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let renderer = self.renderers.lock().get(&doc_id)?.clone();
-                let mut page = renderer.doc.pages.page(&renderer.doc, src_page).ok()?;
-                page.rotate = (page.rotate + rotate_delta).rem_euclid(360);
-                let (pw, ph) = page.size();
-                if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
-                    return None;
-                }
-                let scale = (max_w as f64 / pw).min(max_h as f64 / ph).clamp(1e-4, 4.0);
-                let (m, w, h) = page_matrix(&page, scale);
-                let (w, h) = (w.clamp(1, max_w.max(1)), h.clamp(1, max_h.max(1)));
-                let img = renderer.render_with(&page, m, w, h, &cancel)?;
-                let px: Vec<u32> = img.pixmap.data().as_chunks::<4>().0.iter().map(|p| u32::from_be_bytes(*p) >> 8).collect();
-                Some((w, h, px))
-            }))
-            .ok()
-            .flatten();
 
-            let mut s = self.state.lock();
-            s.thumb_running = None;
-            if !cancel.is_set() {
-                let (w, h, px) = rendered.unwrap_or((1, 1, Vec::new()));
-                s.thumbs.retain(|t| {
-                    !(t.doc_id == doc_id && t.src_page == src_page && t.rotate_delta == rotate_delta && t.max_w == max_w && t.max_h == max_h)
-                });
-                s.thumbs.push(Arc::new(Thumb { doc_id, src_page, rotate_delta, w, h, max_w, max_h, px }));
-                if s.thumbs.len() > THUMBS {
-                    s.thumbs.remove(0);
+            match job {
+                JobKind::Preview(req, cancel) => {
+                    let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.render_preview_job(req, &cancel)
+                    }))
+                    .ok()
+                    .flatten();
+                    let mut s = self.state.lock();
+                    s.preview_running = None;
+                    if !cancel.is_set() && s.preview_want == Some(req) {
+                        if let Some(shot) = rendered {
+                            s.preview = Some(Arc::new(shot));
+                        }
+                        drop(s);
+                        (self.wake)();
+                    }
                 }
-                drop(s);
-                (self.wake)();
+                JobKind::Thumb((doc_id, src_page, rotate_delta, max_w, max_h), cancel) => {
+                    let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if let Some(renderer) = self.renderers.lock().get(&doc_id).cloned() {
+                            let mut page = renderer.doc.pages.page(&renderer.doc, src_page).ok()?;
+                            page.rotate = (page.rotate + rotate_delta).rem_euclid(360);
+                            let (pw, ph) = page.size();
+                            if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
+                                return None;
+                            }
+                            let scale = (max_w as f64 / pw).min(max_h as f64 / ph).clamp(1e-4, 4.0);
+                            let (m, w, h) = page_matrix(&page, scale);
+                            let (w, h) = (w.clamp(1, max_w.max(1)), h.clamp(1, max_h.max(1)));
+                            let img = renderer.render_with(&page, m, w, h, &cancel)?;
+                            let px: Vec<u32> = img.pixmap.data().as_chunks::<4>().0.iter().map(|p| u32::from_be_bytes(*p) >> 8).collect();
+                            return Some((w, h, px));
+                        }
+                        if let Some(dj) = self.djvus.lock().get(&doc_id).cloned() {
+                            let (pw, ph) = dj.page_size_pt(src_page);
+                            let (ew, eh) = if rotate_delta.rem_euclid(180) == 90 { (ph, pw) } else { (pw, ph) };
+                            if ew <= 0.0 || eh <= 0.0 {
+                                return None;
+                            }
+                            let scale = (max_w as f64 / ew).min(max_h as f64 / eh).clamp(1e-4, 4.0);
+                            let (px, (fw, fh)) = dj.render_page(src_page, scale, [0, 0, 0, 0], rotate_delta)?;
+                            return Some((fw as u32, fh as u32, px));
+                        }
+                        None
+                    }))
+                    .ok()
+                    .flatten();
+
+                    let mut s = self.state.lock();
+                    s.thumb_running = None;
+                    if !cancel.is_set() {
+                        let (w, h, px) = rendered.unwrap_or((1, 1, Vec::new()));
+                        s.thumbs.retain(|t| {
+                            !(t.doc_id == doc_id && t.src_page == src_page && t.rotate_delta == rotate_delta && t.max_w == max_w && t.max_h == max_h)
+                        });
+                        s.thumbs.push(Arc::new(Thumb { doc_id, src_page, rotate_delta, w, h, max_w, max_h, px }));
+                        if s.thumbs.len() > THUMBS {
+                            s.thumbs.remove(0);
+                        }
+                        drop(s);
+                        (self.wake)();
+                    }
+                }
             }
         }
     }

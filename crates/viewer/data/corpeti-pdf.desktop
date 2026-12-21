@@ -1,14 +1,14 @@
 [Desktop Entry]
 Type=Application
 Name=Corpeti PDF
-GenericName=PDF & Markdown Reader
-GenericName[es]=Lector de PDF y Markdown
-Comment=Read PDFs and read or edit Markdown documents
-Comment[es]=Leer PDFs y leer o editar documentos Markdown
+GenericName=PDF, DjVu & Markdown Reader
+GenericName[es]=Lector de PDF, DjVu y Markdown
+Comment=Read PDFs and DjVu documents, and read or edit Markdown
+Comment[es]=Leer PDFs y documentos DjVu, y leer o editar Markdown
 Exec=@BIN@/corpeti-pdf %f
 Icon=corpeti-pdf
 Terminal=false
 Categories=Office;Viewer;TextEditor;
-MimeType=application/pdf;text/markdown;text/x-markdown;
+MimeType=application/pdf;image/vnd.djvu;image/x-djvu;text/markdown;text/x-markdown;
 StartupWMClass=corpeti-pdf
 StartupNotify=false

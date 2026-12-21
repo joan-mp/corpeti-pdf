@@ -1,5 +1,10 @@
 //! The reader: everything it shows and how it answers, without the window.
 
+use crate::annot_ui::{
+    self, ActiveFormEdit, ActiveNoteEdit, AnnotDraft, AnnotState, AnnotTool, SavedSignature, SignPadHit, SignPadState,
+    ToolbarHit, ANNOT_COLORS,
+};
+use crate::djvu::{self, DjvuDoc, DjvuOutline};
 use crate::editor::{Editor, EditorFindHit};
 use crate::fling::{reach, Fling};
 use crate::ipc;
@@ -7,9 +12,10 @@ use crate::markdown::{self, Block, FindHit, MdLayout};
 use crate::md_media::ImageStore;
 use crate::paint::*;
 use crate::pinch::Pinch;
-use crate::pool::{Boxes, Key as Part, PageEntry, Pool, Shot, Thumb};
+use crate::pool::{Boxes, Key as Part, PageEntry, Pool, PreviewReq, Shot, Thumb};
 use crate::recent::{Recent, Seen};
-use crate::view::{Fit, Placed, Spot, View};
+use crate::view::{Fit, Placed, Spot, Spread, View};
+use corpeti_core::annot::{existing_notes, form_fields, Annotation, FormKind, FormUpdate, FormValue};
 use corpeti_core::edit::{build_pdf, format_page_ranges, parse_page_ranges, split_by_outline, PageSpec};
 use corpeti_core::nav::{self, Link, OutlineItem, Target};
 use corpeti_core::object::ObjRef;
@@ -29,6 +35,8 @@ pub enum Event {
     Wake,
     Opened { seq: u64, path: PathBuf, result: Opened },
     OpenedMd { seq: u64, path: PathBuf, result: Result<String, String> },
+    OpenedDjvu { seq: u64, path: PathBuf, result: Result<(Arc<DjvuDoc>, Vec<DjvuOutline>), String> },
+    SigFileChosen(PathBuf),
     Outline { seq: u64, items: Vec<OutlineItem> },
     /// What is below an entry of it.
     Below { seq: u64, id: ObjRef, items: Vec<OutlineItem> },
@@ -81,6 +89,9 @@ enum Button {
     MdSplit,
     MdEdit,
     Save,
+    Annotate,
+    Spread,
+    SplitPdf,
     Find,
     Fit,
     ZoomOut,
@@ -152,6 +163,12 @@ enum Drag {
     MdBar(f32, bool),
     /// Dragging one or more page thumbnails to reorder or drop into another window.
     Thumb { pages: Vec<usize>, start: (f32, f32), moved: bool, drop_slot: usize },
+    /// Dragging an annotation (highlight, ink, arrow, shape, move, resize) on a PDF page.
+    Annot,
+    /// Drawing a signature stroke inside the Sign PDF modal pad.
+    SignPad,
+    /// Dragging the split-document divider in PDF Split view.
+    SplitDivider,
 }
 
 /// A place in the text: a page and how many of its characters come before.
@@ -173,9 +190,15 @@ struct Find {
 
 struct Book {
     path: PathBuf,
-    doc: Arc<Document>,
+    doc: Option<Arc<Document>>,
     pool: Pool,
     view: View,
+    /// Optional secondary independent View for Split-Document PDF reading.
+    split_view: Option<View>,
+    /// Whether the right split pane is the active focus for keyboard/header controls.
+    split_active: bool,
+    /// Horizontal split ratio (`0.22..=0.78`, default `0.5`).
+    split_ratio: f32,
     /// Virtual page list supporting instant reorder, rotate, duplicate, delete & merge.
     pages: Vec<PageEntry>,
     plan_arc: Arc<RwLock<Vec<PageEntry>>>,
@@ -187,6 +210,7 @@ struct Book {
     redo: Vec<Vec<PageEntry>>,
     dirty: bool,
     outline: Vec<OutlineItem>,
+    djvu_outline: Vec<DjvuOutline>,
     /// Outline entries whose children show.
     open: HashSet<usize>,
     /// Optional Content Groups (PDF layers) and their authored defaults.
@@ -200,6 +224,16 @@ struct Book {
     /// Where the selection began and where it goes to.
     select: Option<(Caret, Caret)>,
     find: Option<Find>,
+    /// Interactive annotations, AcroForms, and signatures state.
+    annot: AnnotState,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct XrefHover {
+    target_page: usize,
+    focus_y_milli: u16,
+    anchor: (f32, f32),
+    since: Instant,
 }
 
 const MD_WIDTH_READING: f32 = 900.0;
@@ -306,6 +340,7 @@ impl MdDoc {
 enum ScrollTarget {
     #[default]
     Main,
+    PdfSplit,
     MdEdit,
     Sidebar,
 }
@@ -335,6 +370,9 @@ struct BarLook {
     maximized: bool,
     md_view: Option<MdView>,
     md_dirty: bool,
+    annot_open: bool,
+    spread: Spread,
+    split_pdf: bool,
 }
 
 #[derive(PartialEq)]
@@ -394,6 +432,8 @@ pub struct App {
     hovered_file: Option<PathBuf>,
     /// Auto-fading bottom-center toast message.
     toast: Option<(String, Instant)>,
+    /// Floating cross-reference hover preview state for internal PDF links.
+    xref_hover: Option<XrefHover>,
     missing: Option<Instant>,
     last_tick: Option<Instant>,
     bar_cache: Option<(BarLook, tiny_skia::Pixmap)>,
@@ -459,6 +499,7 @@ impl App {
             side_tip: None,
             hovered_file: None,
             toast: None,
+            xref_hover: None,
             missing: None,
             last_tick: None,
             bar_cache: None,
@@ -488,6 +529,19 @@ impl App {
                     _ => format!("Can’t read file: {e}"),
                 });
                 tell(Event::OpenedMd { seq, path, result });
+            });
+            if spawned.is_err() {
+                self.opening = None;
+            }
+            return;
+        }
+        if djvu::is_djvu_file(&path) {
+            let spawned = std::thread::Builder::new().name("open-djvu".into()).spawn(move || {
+                let result = DjvuDoc::open(&path).map(|d| {
+                    let outline = d.outline();
+                    (d, outline)
+                });
+                tell(Event::OpenedDjvu { seq, path, result });
             });
             if spawned.is_err() {
                 self.opening = None;
@@ -623,6 +677,30 @@ impl App {
             }
             Event::SplitChosen { kind, range, dest } => self.execute_split(kind, &range, dest),
             Event::Toast(msg) => self.show_toast(msg),
+            Event::SigFileChosen(path) => {
+                if let Some(img) = annot_ui::import_signature_file(&path, self.fonts) {
+                    if let Some(b) = &mut self.book {
+                        if let Some(pad) = &mut b.annot.sign_pad {
+                            pad.imported = Some(img);
+                            pad.strokes.clear();
+                            pad.selected_saved = None;
+                        }
+                    }
+                    self.show_toast(format!("Imported {}", name(&path)));
+                } else {
+                    self.show_toast("Unsupported image (use PNG or SVG)");
+                }
+            }
+            Event::OpenedDjvu { seq, path, result } => {
+                if seq != self.seq {
+                    return;
+                }
+                self.opening = None;
+                match result {
+                    Ok((djvu, outline)) => self.show_djvu(path, djvu, outline),
+                    Err(text) => self.mode = Mode::Message { title: format!("Can’t open {}", name(&path)), text },
+                }
+            }
             Event::Pasted(text) => {
                 if self.mode == Mode::Find {
                     let clean: String = text.chars().filter(|c| !c.is_control()).collect();
@@ -714,7 +792,7 @@ impl App {
         self.md = None;
         let tell = self.tell.clone();
         let pages: Vec<PageEntry> = (0..doc.pages.count())
-            .map(|page| PageEntry { doc: doc.clone(), doc_id: 0, page, rotate_delta: 0 })
+            .map(|page| PageEntry::pdf(doc.clone(), 0, page, 0))
             .collect();
         let plan_arc = Arc::new(RwLock::new(pages.clone()));
         let sizer = make_plan_sizer(plan_arc.clone());
@@ -727,11 +805,15 @@ impl App {
         let default_layers = layers.iter().map(|l| l.visible).collect();
         let has_layers = layers.iter().any(|l| l.id.is_some());
         let pool = Pool::new(doc.clone(), Box::new(move || tell(Event::Wake)));
+        self.xref_hover = None;
         self.book = Some(Book {
             path,
-            doc,
+            doc: Some(doc),
             pool,
             view,
+            split_view: None,
+            split_active: false,
+            split_ratio: 0.5,
             pages,
             plan_arc,
             next_doc_id: 1,
@@ -741,6 +823,7 @@ impl App {
             redo: Vec::new(),
             dirty: false,
             outline: Vec::new(),
+            djvu_outline: Vec::new(),
             open: HashSet::new(),
             layers,
             default_layers,
@@ -750,10 +833,72 @@ impl App {
             parts: HashMap::new(),
             select: None,
             find: None,
+            annot: AnnotState::default(),
         });
         self.side_scroll = 0.0;
         self.last_thumb_page = None;
         self.side_tab = if has_layers { SideTab::Layers } else { SideTab::Pages };
+        self.layout();
+        if let (Some(s), Some(b)) = (seen, &mut self.book) {
+            if s.fit == Fit::Free {
+                b.view.scale = s.scale * self.k as f64;
+                b.view.zoom(1.0, 0.0, 0.0);
+            }
+            b.view.go(Spot { page: s.page, y: s.y });
+        }
+        self.remember();
+    }
+
+    fn show_djvu(&mut self, path: PathBuf, djvu: Arc<DjvuDoc>, djvu_outline: Vec<DjvuOutline>) {
+        self.remember();
+        self.halt();
+        self.md = None;
+        self.xref_hover = None;
+        let tell = self.tell.clone();
+        let pages: Vec<PageEntry> = (0..djvu.page_count())
+            .map(|page| PageEntry::djvu(djvu.clone(), 0, page, 0))
+            .collect();
+        let plan_arc = Arc::new(RwLock::new(pages.clone()));
+        let sizer = make_plan_sizer(plan_arc.clone());
+        let mut view = View::new(pages.len(), sizer);
+        let seen = self.recent.get(&path).cloned();
+        if let Some(s) = &seen {
+            view.fit = s.fit;
+        }
+        let has_outline = !djvu_outline.is_empty();
+        let pool = Pool::new_djvu(djvu.clone(), Box::new(move || tell(Event::Wake)));
+        self.book = Some(Book {
+            path,
+            doc: None,
+            pool,
+            view,
+            split_view: None,
+            split_active: false,
+            split_ratio: 0.5,
+            pages,
+            plan_arc,
+            next_doc_id: 1,
+            selected: HashSet::new(),
+            sel_anchor: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            dirty: false,
+            outline: Vec::new(),
+            djvu_outline,
+            open: HashSet::new(),
+            layers: Vec::new(),
+            default_layers: Vec::new(),
+            links: HashMap::new(),
+            back: Vec::new(),
+            ahead: Vec::new(),
+            parts: HashMap::new(),
+            select: None,
+            find: None,
+            annot: AnnotState::default(),
+        });
+        self.side_scroll = 0.0;
+        self.last_thumb_page = None;
+        self.side_tab = if has_outline { SideTab::Outline } else { SideTab::Pages };
         self.layout();
         if let (Some(s), Some(b)) = (seen, &mut self.book) {
             if s.fit == Fit::Free {
@@ -978,7 +1123,7 @@ impl App {
                     let doc_id = b.next_doc_id;
                     b.next_doc_id += 1;
                     for p in 0..doc.pages.count() {
-                        added.push(PageEntry { doc: doc.clone(), doc_id, page: p, rotate_delta: 0 });
+                        added.push(PageEntry::pdf(doc.clone(), doc_id, p, 0));
                     }
                 }
                 Ok(_) => failed = Some(format!("{} has no pages", name(path))),
@@ -1008,9 +1153,9 @@ impl App {
         let sel = self.selected_pages_sorted();
         let Some(b) = &self.book else { return Vec::new() };
         sel.into_iter()
-            .map(|p| {
+            .filter_map(|p| {
                 let e = &b.pages[p];
-                PageSpec::rotated(e.doc.clone(), e.page, e.rotate_delta)
+                Some(PageSpec::rotated(e.doc.clone()?, e.page, e.rotate_delta))
             })
             .collect()
     }
@@ -1091,11 +1236,31 @@ impl App {
     }
 
     fn write_pdf_to(&mut self, path: PathBuf) {
+        if let Some(b) = &mut self.book {
+            b.annot.commit_note_edit();
+            b.annot.commit_form_edit();
+        }
         let Some(b) = &self.book else { return };
+        if b.doc.is_none() {
+            self.show_toast("DjVu documents are read-only");
+            return;
+        }
         let specs: Vec<PageSpec> = b
             .pages
             .iter()
-            .map(|e| PageSpec::rotated(e.doc.clone(), e.page, e.rotate_delta))
+            .enumerate()
+            .filter_map(|(vpage, e)| {
+                let mut spec = PageSpec::rotated(e.doc.clone()?, e.page, e.rotate_delta);
+                if let Some(anns) = b.annot.per_page.get(&vpage) {
+                    spec.annotations = anns.clone();
+                }
+                for (&(fp, aidx), val) in &b.annot.form_values {
+                    if fp == vpage {
+                        spec.form_updates.push(FormUpdate { annot_index: aidx, value: val.clone() });
+                    }
+                }
+                Some(spec)
+            })
             .collect();
         let bytes = match build_pdf(&specs) {
             Ok(bytes) => bytes,
@@ -1116,17 +1281,24 @@ impl App {
                 if let Ok(doc) = Document::open(&path) {
                     let cur = self.book.as_ref().map_or(0, |b| b.view.current());
                     let pages: Vec<PageEntry> = (0..doc.pages.count())
-                        .map(|p| PageEntry { doc: doc.clone(), doc_id: 0, page: p, rotate_delta: 0 })
+                        .map(|p| PageEntry::pdf(doc.clone(), 0, p, 0))
                         .collect();
                     if let Some(b) = &mut self.book {
                         b.path = path.clone();
-                        b.doc = doc;
+                        b.doc = Some(doc);
                         b.pages = pages.clone();
                         *b.plan_arc.write() = pages.clone();
                         b.pool.set_plan(pages);
                         b.next_doc_id = 1;
                         b.undo.clear();
                         b.redo.clear();
+                        b.annot.per_page.clear();
+                        b.annot.form_values.clear();
+                        b.annot.form_fields.clear();
+                        b.annot.existing_notes.clear();
+                        b.annot.selected = None;
+                        b.annot.undo.clear();
+                        b.annot.redo.clear();
                         b.dirty = false;
                         b.view.go_page(cur.min(b.pages.len().saturating_sub(1)));
                     }
@@ -1198,7 +1370,7 @@ impl App {
                 self.mode = Mode::Split { kind, range, error: Some(e.to_string()) };
                 return;
             }
-        } else if kind == SplitKind::Chapters && split_by_outline(&b.doc).is_empty() {
+        } else if kind == SplitKind::Chapters && b.doc.as_ref().is_none_or(|d| split_by_outline(d).is_empty()) {
             self.mode = Mode::Split { kind, range, error: Some("This PDF has no outline chapters.".into()) };
             return;
         }
@@ -1250,7 +1422,7 @@ impl App {
     fn execute_split(&mut self, kind: SplitKind, range: &str, dest: PathBuf) {
         let Some(b) = &self.book else { return };
         let pages = b.pages.clone();
-        let doc = b.doc.clone();
+        let Some(doc) = b.doc.clone() else { return };
         let stem = b.path.file_stem().and_then(|s| s.to_str()).unwrap_or("document").to_string();
         let range = range.to_string();
         let tell = self.tell.clone();
@@ -1260,7 +1432,7 @@ impl App {
                     Ok(indices) => {
                         let specs: Vec<PageSpec> = indices
                             .iter()
-                            .map(|&i| PageSpec::rotated(pages[i].doc.clone(), pages[i].page, pages[i].rotate_delta))
+                            .filter_map(|&i| Some(PageSpec::rotated(pages[i].doc.clone()?, pages[i].page, pages[i].rotate_delta)))
                             .collect();
                         match build_pdf(&specs).and_then(|bytes| std::fs::write(&dest, &bytes).map_err(Error::from)) {
                             Ok(()) => format!("Exported {} pages → {}", specs.len(), name(&dest)),
@@ -1274,8 +1446,9 @@ impl App {
                     let mut ok = 0usize;
                     let mut err = None;
                     for (i, e) in pages.iter().enumerate() {
+                        let Some(ed) = e.doc.clone() else { continue };
                         let out_p = dest.join(format!("{stem}_p{:0width$}.pdf", i + 1));
-                        match build_pdf(&[PageSpec::rotated(e.doc.clone(), e.page, e.rotate_delta)])
+                        match build_pdf(&[PageSpec::rotated(ed, e.page, e.rotate_delta)])
                             .and_then(|bytes| std::fs::write(&out_p, &bytes).map_err(Error::from))
                         {
                             Ok(()) => ok += 1,
@@ -1359,8 +1532,9 @@ impl App {
             c.args([
                 "--file-selection",
                 "--title=Open Document",
-                "--file-filter=PDF & Markdown | *.pdf *.PDF *.Pdf *.md *.MD *.markdown *.mdown *.mkd",
+                "--file-filter=PDF, DjVu & Markdown | *.pdf *.PDF *.Pdf *.djvu *.DJVU *.djv *.md *.MD *.markdown *.mdown *.mkd",
                 "--file-filter=PDF documents | *.pdf *.PDF *.Pdf",
+                "--file-filter=DjVu documents | *.djvu *.DJVU *.djv",
                 "--file-filter=Markdown documents | *.md *.MD *.markdown *.mdown *.mkd",
                 "--file-filter=All files | *",
             ]);
@@ -1388,7 +1562,7 @@ impl App {
     }
 
     fn has_outline(&self) -> bool {
-        self.book.as_ref().is_some_and(|b| !b.outline.is_empty())
+        self.book.as_ref().is_some_and(|b| !b.outline.is_empty() || !b.djvu_outline.is_empty())
             || self.md.as_ref().is_some_and(|m| m.blocks.iter().any(|blk| matches!(blk, Block::Heading { .. })))
     }
 
@@ -1541,10 +1715,88 @@ impl App {
         [x, y, (self.w as i32 - x).max(1), (self.h as i32 - y).max(1)]
     }
 
-    fn layout(&mut self) {
+    /// Primary and optional secondary (Split-Document) PDF/DjVu viewport rectangles in physical pixels.
+    fn book_panes(&self) -> ([i32; 4], Option<[i32; 4]>) {
         let a = self.area();
+        let Some(b) = &self.book else { return (a, None) };
+        if b.split_view.is_none() || a[2] < 240 {
+            return (a, None);
+        }
+        let div = (2.0 * self.k).round().max(2.0) as i32;
+        let lw = ((a[2] as f32 * b.split_ratio.clamp(0.22, 0.78)).round() as i32).clamp(100, (a[2] - 100 - div).max(100));
+        let rw = (a[2] - lw - div).max(1);
+        ([a[0], a[1], lw, a[3]], Some([a[0] + lw + div, a[1], rw, a[3]]))
+    }
+
+    fn pointer_in_split(&self) -> bool {
+        let Some((x, y)) = self.pointer else { return false };
+        let (_, right) = self.book_panes();
+        let Some(r) = right else { return false };
+        let (px, py) = ((x * self.k) as i32, (y * self.k) as i32);
+        px >= r[0] && py >= r[1] && px < r[0] + r[2] && py < r[1] + r[3]
+    }
+
+    fn on_split_divider(&self, x: f32, y: f32) -> bool {
+        let (left, Some(right)) = self.book_panes() else { return false };
+        let px = (x * self.k) as i32;
+        let py = (y * self.k) as i32;
+        let mid = (left[0] + left[2] + right[0]) / 2;
+        let grab = (5.0 * self.k).round() as i32;
+        py >= left[1] && (px - mid).abs() <= grab
+    }
+
+    fn toggle_pdf_split(&mut self) {
+        let Some(b) = &mut self.book else { return };
+        if b.split_view.is_some() {
+            b.split_view = None;
+            b.split_active = false;
+            self.layout();
+            self.show_toast("Closed Split View");
+        } else {
+            let sizer = make_plan_sizer(b.plan_arc.clone());
+            let mut sv = View::new(b.pages.len(), sizer);
+            sv.fit = b.view.fit;
+            sv.spread = Spread::Single;
+            let spot = b.view.spot();
+            b.split_view = Some(sv);
+            b.split_active = false;
+            self.layout();
+            if let Some(b) = &mut self.book {
+                if let Some(sv) = &mut b.split_view {
+                    sv.go(spot);
+                }
+            }
+            self.show_toast("Split View — drag divider or scroll either pane independently");
+        }
+        self.bar_cache = None;
+    }
+
+    fn cycle_spread(&mut self) {
+        let label = {
+            let Some(b) = &mut self.book else { return };
+            let next = match b.view.spread {
+                Spread::Single => Spread::TwoUp,
+                Spread::TwoUp => Spread::BookCover,
+                Spread::BookCover => Spread::Single,
+            };
+            b.view.set_spread(next);
+            match next {
+                Spread::Single => "Single Page View",
+                Spread::TwoUp => "Two-Page Spread",
+                Spread::BookCover => "Book Cover Spread",
+            }
+        };
+        self.bar_cache = None;
+        self.show_toast(label);
+    }
+
+    fn layout(&mut self) {
+        let (left, right) = self.book_panes();
         if let Some(b) = &mut self.book {
-            b.view.resize(a[2] as f64, a[3] as f64, self.k as f64);
+            b.view.resize(left[2] as f64, left[3] as f64, self.k as f64);
+            if let (Some(sv), Some(ra)) = (&mut b.split_view, right) {
+                sv.resize(ra[2] as f64, ra[3] as f64, self.k as f64);
+            }
         }
     }
 
@@ -1590,12 +1842,21 @@ impl App {
         right(Button::Close, 36.0, 2.0);
         right(Button::Maximize, 36.0, 2.0);
         right(Button::Minimize, 36.0, 14.0);
-        if self.book.is_some() && w > 470.0 {
-            right(Button::ZoomIn, 32.0, 0.0);
-            right(Button::Percent, 54.0, 0.0);
-            right(Button::ZoomOut, 32.0, 6.0);
-            right(Button::Fit, 36.0, 2.0);
-            right(Button::Find, 36.0, 0.0);
+        if let Some(b) = &self.book {
+            if w > 470.0 {
+                right(Button::ZoomIn, 32.0, 0.0);
+                right(Button::Percent, 54.0, 0.0);
+                right(Button::ZoomOut, 32.0, 6.0);
+                right(Button::Fit, 36.0, 2.0);
+                if w > 640.0 {
+                    right(Button::Spread, 34.0, 2.0);
+                    right(Button::SplitPdf, 34.0, 2.0);
+                    if b.doc.is_some() {
+                        right(Button::Annotate, 34.0, 4.0);
+                    }
+                }
+                right(Button::Find, 36.0, 0.0);
+            }
         } else if self.md.is_some() && w > 550.0 {
             right(Button::ZoomIn, 32.0, 0.0);
             right(Button::Percent, 54.0, 0.0);
@@ -1638,7 +1899,9 @@ impl App {
         }
         match self.active_side_tab() {
             SideTab::Pages => self.book.as_ref().map_or(0, |b| b.view.count),
-            SideTab::Outline => self.rows().len(),
+            SideTab::Outline => self.book.as_ref().map_or(0, |b| {
+                if !b.djvu_outline.is_empty() { b.djvu_outline.len() } else { self.rows().len() }
+            }),
             SideTab::Layers => self.book.as_ref().map_or(0, |b| b.layers.len()),
         }
     }
@@ -1767,8 +2030,10 @@ impl App {
             self.motion.fling.block(hit);
             return;
         }
-        if self.motion.target != ScrollTarget::Main {
-            self.motion = Motion { target: ScrollTarget::Main, ..Default::default() };
+        let in_split = self.pointer_in_split();
+        let target = if in_split { ScrollTarget::PdfSplit } else { ScrollTarget::Main };
+        if self.motion.target != target {
+            self.motion = Motion { target, ..Default::default() };
         } else if touchpad {
             self.motion.fling.hold();
         } else {
@@ -1777,7 +2042,8 @@ impl App {
         if !touchpad {
             self.motion.glide -= py;
             if let Some(b) = &mut self.book {
-                b.view.scroll(-px, 0.0);
+                let v = if in_split { b.split_view.as_mut().unwrap_or(&mut b.view) } else { &mut b.view };
+                v.scroll(-px, 0.0);
             }
             return;
         }
@@ -1788,9 +2054,10 @@ impl App {
         }
         self.motion.glide = 0.0;
         if let Some(b) = &mut self.book {
-            let (px, py) = (px * reach(b.view.w / k), py * reach(b.view.h / k));
+            let v = if in_split { b.split_view.as_mut().unwrap_or(&mut b.view) } else { &mut b.view };
+            let (px, py) = (px * reach(v.w / k), py * reach(v.h / k));
             self.motion.fling.drag(now, [-px, -py]);
-            b.view.scroll(-px, -py);
+            v.scroll(-px, -py);
         }
     }
 
@@ -1819,21 +2086,26 @@ impl App {
     }
 
     fn zoom(&mut self, by: f64) {
-        let a = self.area();
+        let in_split = self.pointer_in_split();
+        let (left, right) = self.book_panes();
+        let a = if in_split { right.unwrap_or(left) } else { left };
         let at = self.pointer.map(|(x, y)| ((x * self.k) as f64 - a[0] as f64, (y * self.k) as f64 - a[1] as f64));
         let at = at.filter(|p| p.0 >= 0.0 && p.1 >= 0.0).unwrap_or((a[2] as f64 / 2.0, a[3] as f64 / 2.0));
-        self.zoom_at(by, at);
+        self.zoom_at_pane(by, at, in_split);
     }
 
     fn zoom_middle(&mut self, by: f64) {
-        let a = self.area();
-        self.zoom_at(by, (a[2] as f64 / 2.0, a[3] as f64 / 2.0));
+        let in_split = self.book.as_ref().is_some_and(|b| b.split_view.is_some() && b.split_active);
+        let (left, right) = self.book_panes();
+        let a = if in_split { right.unwrap_or(left) } else { left };
+        self.zoom_at_pane(by, (a[2] as f64 / 2.0, a[3] as f64 / 2.0), in_split);
     }
 
-    fn zoom_at(&mut self, by: f64, at: (f64, f64)) {
+    fn zoom_at_pane(&mut self, by: f64, at: (f64, f64), in_split: bool) {
         self.halt();
         if let Some(b) = &mut self.book {
-            b.view.zoom(by, at.0, at.1);
+            let v = if in_split { b.split_view.as_mut().unwrap_or(&mut b.view) } else { &mut b.view };
+            v.zoom(by, at.0, at.1);
             self.zoomed = Some(Instant::now());
         } else if let Some(md) = &mut self.md {
             md.zoom = (md.zoom * by as f32).clamp(0.6, 2.5);
@@ -2018,12 +2290,16 @@ impl App {
 
     /// Place in the text nearest to a point, and its distance in points.
     fn caret(&self, x: f32, y: f32) -> Option<(Caret, usize, f32)> {
-        let a = self.area();
+        let (left, right) = self.book_panes();
         let b = self.book.as_ref()?;
-        let (page, u, v) = b.view.nearest((x * self.k) as f64 - a[0] as f64, (y * self.k) as f64 - a[1] as f64)?;
+        let (a, v) = match right {
+            Some(ra) if (x * self.k) as i32 >= ra[0] => (ra, b.split_view.as_ref().unwrap_or(&b.view)),
+            _ => (left, &b.view),
+        };
+        let (page, u, vv) = v.nearest((x * self.k) as f64 - a[0] as f64, (y * self.k) as f64 - a[1] as f64)?;
         let t = b.pool.text(page)?;
-        let (w, h) = b.view.page_size(page);
-        let (px, py) = ((u * w as f64 / b.view.scale) as f32, (v * h as f64 / b.view.scale) as f32);
+        let (w, h) = v.page_size(page);
+        let (px, py) = ((u * w as f64 / v.scale) as f32, (vv * h as f64 / v.scale) as f32);
         let (i, far) = t.nearest(px, py)?;
         let after = t.past_middle(i, px, py);
         Some(((page, i + after as usize), i, far))
@@ -2031,9 +2307,13 @@ impl App {
 
     /// Whether the text of the page at a point has been read; asks for it if not.
     fn text_ready(&self, x: f32, y: f32) -> bool {
-        let a = self.area();
+        let (left, right) = self.book_panes();
         let Some(b) = &self.book else { return true };
-        let at = b.view.nearest((x * self.k) as f64 - a[0] as f64, (y * self.k) as f64 - a[1] as f64);
+        let (a, v) = match right {
+            Some(ra) if (x * self.k) as i32 >= ra[0] => (ra, b.split_view.as_ref().unwrap_or(&b.view)),
+            _ => (left, &b.view),
+        };
+        let at = v.nearest((x * self.k) as f64 - a[0] as f64, (y * self.k) as f64 - a[1] as f64);
         at.is_none_or(|(page, ..)| b.pool.text(page).is_some())
     }
 
@@ -2175,7 +2455,8 @@ impl App {
                 let vpage = b.pages.iter().position(|e| e.doc_id == 0 && e.page == index).unwrap_or(index.min(b.pages.len().saturating_sub(1)));
                 let y = y.and_then(|y| {
                     let e = b.pages.get(vpage)?;
-                    let mut p = e.doc.pages.page(&e.doc, e.page).ok()?;
+                    let doc = e.doc.as_ref()?;
+                    let mut p = doc.pages.page(doc, e.page).ok()?;
                     p.rotate = (p.rotate + e.rotate_delta).rem_euclid(360);
                     let at = page_matrix(&p, 1.0).0.apply(x.unwrap_or(p.crop_box.x0), y).1 / p.size().1;
                     (0.0..=1.0).contains(&at).then_some(at)
@@ -2193,26 +2474,96 @@ impl App {
     }
 
     fn link_at(&mut self, x: f32, y: f32) -> Option<Link> {
-        let a = self.area();
-        let (px, py) = ((x * self.k) as i32 - a[0], (y * self.k) as i32 - a[1]);
+        let (left, right) = self.book_panes();
         let b = self.book.as_mut()?;
+        let (a, scale, visible) = match right {
+            Some(ra) if (x * self.k) as i32 >= ra[0] => {
+                let sv = b.split_view.as_ref().unwrap_or(&b.view);
+                (ra, sv.scale, sv.visible())
+            }
+            _ => (left, b.view.scale, b.view.visible()),
+        };
+        let (px, py) = ((x * self.k) as i32 - a[0], (y * self.k) as i32 - a[1]);
         if px < 0 || py < 0 {
             return None;
         }
-        let at = b.view.visible().into_iter().find(|p| px >= p.x && py >= p.y && px < p.x + p.w && py < p.y + p.h)?;
+        let at = visible.into_iter().find(|p| px >= p.x && py >= p.y && px < p.x + p.w && py < p.y + p.h)?;
         let entry = b.pages.get(at.page)?.clone();
-        let mut page = entry.doc.pages.page(&entry.doc, entry.page).ok()?;
+        let doc = entry.doc.as_ref()?;
+        let mut page = doc.pages.page(doc, entry.page).ok()?;
         page.rotate = (page.rotate + entry.rotate_delta).rem_euclid(360);
         if b.links.len() > 64 {
             b.links.clear();
         }
-        let links = b.links.entry(at.page).or_insert_with(|| nav::links(&entry.doc, &page));
-        let m = page_matrix(&page, b.view.scale).0;
+        let links = b.links.entry(at.page).or_insert_with(|| nav::links(doc, &page));
+        let m = page_matrix(&page, scale).0;
         let (u, v) = ((px - at.x) as f64, (py - at.y) as f64);
         links.iter().rev().find(|l| {
             let r = m.transform_rect(&l.rect);
             u >= r.x0 && u <= r.x1 && v >= r.y0 && v <= r.y1
         }).cloned()
+    }
+
+    /// Update floating cross-reference hover preview state for internal PDF links.
+    fn update_xref_hover(&mut self, x: f32, y: f32) {
+        let valid_area = self.book.is_some()
+            && self.drag == Drag::None
+            && !self.modal()
+            && x >= self.side()
+            && !(self.header_shown() && y < HEADER)
+            && self.book.as_ref().is_none_or(|b| b.annot.sign_pad.is_none() && b.annot.tool == AnnotTool::Select);
+        let found = if valid_area {
+            self.link_at(x, y).and_then(|l| {
+                let b = self.book.as_ref()?;
+                let doc = b.doc.as_ref()?;
+                let Target::Page { index, x: tx, y: ty } = l.target(doc)? else { return None };
+                let vpage = b
+                    .pages
+                    .iter()
+                    .position(|e| e.doc_id == 0 && e.page == index)
+                    .unwrap_or(index.min(b.pages.len().saturating_sub(1)));
+                let focus_y = ty
+                    .and_then(|yy| {
+                        let e = b.pages.get(vpage)?;
+                        let d = e.doc.as_ref()?;
+                        let mut p = d.pages.page(d, e.page).ok()?;
+                        p.rotate = (p.rotate + e.rotate_delta).rem_euclid(360);
+                        let at = page_matrix(&p, 1.0).0.apply(tx.unwrap_or(p.crop_box.x0), yy).1 / p.size().1;
+                        (0.0..=1.0).contains(&at).then_some(at)
+                    })
+                    .unwrap_or(0.0);
+                let milli = (focus_y.clamp(0.0, 1.0) * 1000.0).round() as u16;
+                Some((vpage, milli))
+            })
+        } else {
+            None
+        };
+        match found {
+            Some((target_page, focus_y_milli)) => {
+                let same = self
+                    .xref_hover
+                    .is_some_and(|h| h.target_page == target_page && h.focus_y_milli == focus_y_milli);
+                if same {
+                    if let Some(h) = &mut self.xref_hover {
+                        h.anchor = (x, y);
+                    }
+                } else {
+                    self.xref_hover = Some(XrefHover {
+                        target_page,
+                        focus_y_milli,
+                        anchor: (x, y),
+                        since: Instant::now(),
+                    });
+                }
+            }
+            None => {
+                if self.xref_hover.take().is_some() {
+                    if let Some(b) = &self.book {
+                        b.pool.want_preview(None);
+                    }
+                }
+            }
+        }
     }
 
     fn edge_at(&self, x: f32, y: f32) -> Option<ResizeDirection> {
@@ -2251,6 +2602,18 @@ impl App {
         if let Some(d) = self.edge_at(x, y) {
             return d.into();
         }
+        if self.on_split_divider(x, y) || matches!(self.drag, Drag::SplitDivider) {
+            return CursorIcon::EwResize;
+        }
+        if self.book.as_ref().is_some_and(|b| b.annot.sign_pad.is_some()) {
+            let (w, h) = self.logical();
+            let saved_len = self.book.as_ref().map_or(0, |b| b.annot.saved_sigs.len());
+            return match annot_ui::sign_pad_hit(w, h, x, y, saved_len) {
+                Some(SignPadHit::Canvas) => CursorIcon::Crosshair,
+                Some(_) => CursorIcon::Pointer,
+                None => CursorIcon::Default,
+            };
+        }
         if self.button_at(x, y) == Some(Button::PageField) {
             return CursorIcon::Text;
         }
@@ -2259,6 +2622,15 @@ impl App {
                 return CursorIcon::Grab;
             }
             return CursorIcon::Default;
+        }
+        if self.book.as_ref().is_some_and(|b| b.annot.open) {
+            let (w, h) = self.logical();
+            if annot_ui::toolbar_hit(w, h, x, y).is_some() {
+                return CursorIcon::Pointer;
+            }
+        }
+        if self.book.as_ref().is_some_and(|b| b.annot.placing_sig.is_some() || b.annot.tool != AnnotTool::Select) {
+            return CursorIcon::Crosshair;
         }
         if let Some(a) = self.find_areas().filter(|a| a[0].has(x, y)) {
             return if x < a[1].x { CursorIcon::Text } else { CursorIcon::Default };
@@ -2313,6 +2685,10 @@ impl App {
             self.reveal = false;
             self.rest = None;
             self.side_tip = None;
+            self.xref_hover = None;
+            if let Some(b) = &self.book {
+                b.pool.want_preview(None);
+            }
             return;
         };
         self.reveal = self.fullscreen && y < if self.reveal { HEADER + 12.0 } else { 3.0 };
@@ -2334,18 +2710,54 @@ impl App {
             }
             return;
         }
+        if matches!(self.drag, Drag::SplitDivider) {
+            let a = self.area();
+            if a[2] > 240 {
+                let frac = ((x * self.k - a[0] as f32) / a[2] as f32).clamp(0.22, 0.78);
+                if let Some(b) = &mut self.book {
+                    b.split_ratio = frac;
+                }
+                self.layout();
+            }
+            return;
+        }
+        if matches!(self.drag, Drag::SignPad) {
+            let (w, h) = self.logical();
+            let (_, canvas, _) = annot_ui::sign_pad_layout(w, h);
+            if let Some(b) = &mut self.book {
+                if let Some(pad) = &mut b.annot.sign_pad {
+                    if pad.drawing {
+                        let nx = ((x - canvas.x) / canvas.w.max(1.0)).clamp(0.0, 1.0) as f64;
+                        let ny = ((y - canvas.y) / canvas.h.max(1.0)).clamp(0.0, 1.0) as f64;
+                        if let Some(st) = pad.strokes.last_mut() {
+                            if st.last().is_none_or(|&(lx, ly)| (lx - nx).hypot(ly - ny) > 0.004) {
+                                st.push((nx, ny));
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if matches!(self.drag, Drag::Annot) {
+            self.annot_drag_to(x, y);
+            return;
+        }
         match &mut self.drag {
             Drag::None => {
                 if x > self.logical().0 - BAR_GRAB {
                     self.show_bar();
                 }
+                self.update_xref_hover(x, y);
             }
             Drag::Pan { x: lx, y: ly, from, moved } => {
                 if *moved || (x - from.0).hypot(y - from.1) > 4.0 {
                     let (dx, dy) = ((x - *lx) * self.k, (y - *ly) * self.k);
                     (*lx, *ly, *moved) = (x, y, true);
+                    let in_split = self.book.as_ref().is_some_and(|b| b.split_view.is_some() && b.split_active);
                     if let Some(b) = &mut self.book {
-                        b.view.scroll(-dx as f64, -dy as f64);
+                        let v = if in_split { b.split_view.as_mut().unwrap_or(&mut b.view) } else { &mut b.view };
+                        v.scroll(-dx as f64, -dy as f64);
                     }
                 }
             }
@@ -2411,7 +2823,7 @@ impl App {
                 }
                 self.show_bar();
             }
-            Drag::Thumb { .. } => {}
+            Drag::Thumb { .. } | Drag::Annot | Drag::SignPad | Drag::SplitDivider => {}
         }
     }
 
@@ -2438,7 +2850,7 @@ impl App {
                             let specs: Vec<PageSpec> = pages
                                 .iter()
                                 .filter_map(|&p| b.pages.get(p))
-                                .map(|e| PageSpec::rotated(e.doc.clone(), e.page, e.rotate_delta))
+                                .filter_map(|e| Some(PageSpec::rotated(e.doc.clone()?, e.page, e.rotate_delta)))
                                 .collect();
                             if !specs.is_empty() {
                                 let n = specs.len();
@@ -2465,6 +2877,21 @@ impl App {
                 }
                 return;
             }
+            if matches!(drag, Drag::SplitDivider) {
+                return;
+            }
+            if matches!(drag, Drag::SignPad) {
+                if let Some(b) = &mut self.book {
+                    if let Some(pad) = &mut b.annot.sign_pad {
+                        pad.drawing = false;
+                    }
+                }
+                return;
+            }
+            if matches!(drag, Drag::Annot) {
+                self.annot_finish_drag();
+                return;
+            }
             let Some((x, y)) = self.pointer else { return };
             if drag == Drag::Select {
                 self.copy(true);
@@ -2484,7 +2911,15 @@ impl App {
                 }
             }
             if matches!(drag, Drag::Pan { moved: false, .. }) || drag == Drag::Select && self.selected().is_none() {
-                if let Some(t) = self.link_at(x, y).filter(|_| !middle).and_then(|l| l.target(&self.book.as_ref()?.doc)) {
+                if let Some(t) = self
+                    .link_at(x, y)
+                    .filter(|_| !middle)
+                    .and_then(|l| l.target(self.book.as_ref()?.doc.as_ref()?))
+                {
+                    self.xref_hover = None;
+                    if let Some(b) = &self.book {
+                        b.pool.want_preview(None);
+                    }
                     self.follow(t);
                 }
             }
@@ -2494,6 +2929,15 @@ impl App {
         self.halt();
         self.rest = None;
         self.side_tip = None;
+        self.xref_hover = None;
+        if let Some(b) = &self.book {
+            b.pool.want_preview(None);
+        }
+        // Signature Pad modal intercepts clicks before everything else
+        if self.book.as_ref().is_some_and(|b| b.annot.sign_pad.is_some()) {
+            self.sign_pad_press(x, y);
+            return;
+        }
         if let Some(d) = self.edge_at(x, y).filter(|_| !middle) {
             return self.asks.push(Ask::Resize(d));
         }
@@ -2710,27 +3154,38 @@ impl App {
                 }
                 return;
             }
-            // PDF Outline click
-            if let Some(i) = self.row_at(x, y).map(|r| self.rows()[r]) {
-                let Some(b) = &mut self.book else { return };
-                let item = &b.outline[i];
-                let parent = item.parent;
-                let target = item.target(&b.doc);
-                let fold = 10.0 + indent(item.level) + 18.0;
-                if parent && (x < fold || target.is_none()) {
-                    if !b.open.remove(&i) {
-                        b.open.insert(i);
-                        // Read when it is opened for the first time.
-                        if let (Some(id), false) = (item.id, b.outline.get(i + 1).is_some_and(|n| n.level > item.level)) {
-                            let (seq, tell, doc, item) = (self.seq, self.tell.clone(), b.doc.clone(), item.clone());
-                            let _ = std::thread::Builder::new().name("outline".into()).stack_size(64 << 20).spawn(move || {
-                                let items = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nav::below(&doc, &item)));
-                                tell(Event::Below { seq, id, items: items.unwrap_or_default() });
-                            });
+            // PDF / DjVu Outline click
+            if let Some(r) = self.row_at(x, y) {
+                if let Some(target_page) = self
+                    .book
+                    .as_ref()
+                    .and_then(|b| (!b.djvu_outline.is_empty()).then(|| b.djvu_outline.get(r).and_then(|o| o.page)))
+                    .flatten()
+                {
+                    self.jump(|v| v.go_page(target_page));
+                    return;
+                }
+                if let Some(&i) = self.rows().get(r) {
+                    let Some(b) = &mut self.book else { return };
+                    let Some(doc) = b.doc.clone() else { return };
+                    let item = &b.outline[i];
+                    let parent = item.parent;
+                    let target = item.target(&doc);
+                    let fold = 10.0 + indent(item.level) + 18.0;
+                    if parent && (x < fold || target.is_none()) {
+                        if !b.open.remove(&i) {
+                            b.open.insert(i);
+                            if let (Some(id), false) = (item.id, b.outline.get(i + 1).is_some_and(|n| n.level > item.level)) {
+                                let (seq, tell, item) = (self.seq, self.tell.clone(), item.clone());
+                                let _ = std::thread::Builder::new().name("outline".into()).stack_size(64 << 20).spawn(move || {
+                                    let items = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nav::below(&doc, &item)));
+                                    tell(Event::Below { seq, id, items: items.unwrap_or_default() });
+                                });
+                            }
                         }
+                    } else if let Some(t) = target {
+                        self.follow(t);
                     }
-                } else if let Some(t) = target {
-                    self.follow(t);
                 }
             }
             return;
@@ -2827,6 +3282,36 @@ impl App {
             }
             return;
         }
+        if !middle {
+            // Split-Document divider drag
+            if self.on_split_divider(x, y) {
+                self.drag = Drag::SplitDivider;
+                return;
+            }
+            // Track active split pane when clicking inside either pane
+            let in_split = self.pointer_in_split();
+            if let Some(b) = &mut self.book {
+                if b.split_view.is_some() {
+                    b.split_active = in_split;
+                }
+            }
+            // Floating Annotation toolbar clicks
+            if self.book.as_ref().is_some_and(|b| b.annot.open) {
+                let (w, h) = self.logical();
+                if let Some(hit) = annot_ui::toolbar_hit(w, h, x, y) {
+                    self.annot_toolbar_click(hit);
+                    return;
+                }
+            }
+            // Active AcroForm Choice dropdown menu click
+            if self.try_click_choice_dropdown(x, y) {
+                return;
+            }
+            // Interactive PDF Annotations, Signatures, Notes & AcroForm widgets
+            if self.try_annot_or_form_press(x, y) {
+                return;
+            }
+        }
         if x > self.logical().0 - BAR_GRAB {
             if let Some(t) = self.thumb() {
                 let on = y >= t.y && y < t.y + t.h;
@@ -2908,6 +3393,22 @@ impl App {
                     self.save_markdown(false);
                 }
             }
+            Button::Annotate => {
+                if let Some(b) = &mut self.book {
+                    if b.doc.is_some() {
+                        b.annot.open = !b.annot.open;
+                        if !b.annot.open {
+                            b.annot.tool = AnnotTool::Select;
+                            b.annot.placing_sig = None;
+                            b.annot.commit_note_edit();
+                            b.annot.commit_form_edit();
+                        }
+                        self.bar_cache = None;
+                    }
+                }
+            }
+            Button::Spread => self.cycle_spread(),
+            Button::SplitPdf => self.toggle_pdf_split(),
             Button::Find => {
                 let has = self.book.as_ref().is_some_and(|b| b.find.is_some())
                     || self.md.as_ref().is_some_and(|m| m.find.is_some());
@@ -3045,7 +3546,12 @@ impl App {
                     return self.mode = Mode::Read;
                 }
             }
-            Mode::Read => {}
+            Mode::Read => {
+                // Inline keyboard capture for Signature Pad modal, Sticky Note/FreeText editor, or AcroForm text field
+                if self.handle_annot_or_form_key(key, text) {
+                    return;
+                }
+            }
         }
         let ch = if let Key::Character(c) = key { c.to_lowercase() } else { String::new() };
         if self.ctrl {
@@ -3056,7 +3562,25 @@ impl App {
                 "f" => return self.open_find(),
                 "s" if self.md.is_some() => return self.save_markdown(self.shift),
                 "s" if self.book.is_some() => return self.save_pdf(self.shift),
+                "a" if self.shift && self.book.as_ref().is_some_and(|b| b.doc.is_some()) => {
+                    return self.click(Button::Annotate);
+                }
+                "2" if self.shift && self.book.is_some() => return self.cycle_spread(),
+                "\\" if self.book.is_some() => return self.toggle_pdf_split(),
                 "z" if self.book.is_some() => {
+                    let annot_undid = if let Some(b) = &mut self.book {
+                        if self.shift { b.annot.redo() } else { b.annot.undo() }
+                    } else {
+                        false
+                    };
+                    if annot_undid {
+                        if let Some(b) = &mut self.book {
+                            b.dirty = b.annot.has_changes() || !b.undo.is_empty();
+                        }
+                        self.bar_cache = None;
+                        self.show_toast(if self.shift { "Redone" } else { "Undone" });
+                        return;
+                    }
                     if self.shift {
                         self.org_redo();
                     } else {
@@ -3064,7 +3588,17 @@ impl App {
                     }
                     return;
                 }
-                "y" if self.book.is_some() => return self.org_redo(),
+                "y" if self.book.is_some() => {
+                    if self.book.as_mut().is_some_and(|b| b.annot.redo()) {
+                        if let Some(b) = &mut self.book {
+                            b.dirty = b.annot.has_changes() || !b.undo.is_empty();
+                        }
+                        self.bar_cache = None;
+                        self.show_toast("Redone");
+                        return;
+                    }
+                    return self.org_redo();
+                }
                 "v" if self.book.is_some() => return self.asks.push(Ask::Paste),
                 "d" if self.book.is_some() && self.sidebar && self.active_side_tab() == SideTab::Pages => return self.org_duplicate(),
                 "e" if self.md.is_some() => {
@@ -3476,6 +4010,13 @@ impl App {
         let hit = match self.motion.target {
             ScrollTarget::Sidebar => self.side_scroll_by(dy + step),
             ScrollTarget::MdEdit => self.md_scroll_pane(true, dy + step),
+            ScrollTarget::PdfSplit => {
+                if let Some(b) = &mut self.book {
+                    b.split_view.as_mut().unwrap_or(&mut b.view).scroll(dx, dy + step)
+                } else {
+                    [true, true]
+                }
+            }
             ScrollTarget::Main => {
                 if let Some(b) = &mut self.book {
                     b.view.scroll(dx, dy + step)
@@ -3510,82 +4051,102 @@ impl App {
             self.zoomed = None;
         }
         let Some(b) = &mut self.book else { return };
-        let v = &b.view;
-        let seen = v.visible();
         let mut wants = Vec::new();
         let mut parts = HashMap::new();
-        let middle = (v.h / 2.0) as i32;
-        let mut order = seen.clone();
-        order.sort_by_key(|p| (p.y.max(middle) - (p.y + p.h).min(middle)).max(0));
-        for p in &order {
-            let (vw, vh) = (v.w as i32, v.h as i32);
-            let grow = |mx: i32, my: i32| {
-                let (x0, y0) = ((-p.x - mx).max(0), (-p.y - my).max(0));
-                let (x1, y1) = ((-p.x + vw + mx).min(p.w), (-p.y + vh + my).min(p.h));
-                [x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)]
-            };
-            let (near, all) = (grow(vw / 16, vh / 8), p.w as i64 * p.h as i64);
-            // What was asked for is kept as long as it will do; also check any cached crop covering `near`.
-            let old = b
-                .parts
-                .get(&p.page)
-                .filter(|o| o.scale == v.scale)
-                .map(|o| o.part)
-                .filter(|o| o[0] <= near[0] && o[1] <= near[1] && o[0] + o[2] >= near[0] + near[2] && o[1] + o[3] >= near[1] + near[3])
-                .or_else(|| b.pool.covering(p.page, v.scale, near).map(|k| k.part));
-            let [x, y, w, h] = grow(0, 0);
-            let tile = |i: i32, j: i32, [tw, th]: [i32; 2]| [i * tw, j * th, tw.min(p.w - i * tw), th.min(p.h - j * th)];
-            let key = |part| Part { page: p.page, scale: v.scale, part };
-            match b.pool.tiled(p.page, all, SAMPLE[0] as i64 * SAMPLE[1] as i64) {
-                _ if old.is_some_and(|o| b.pool.has(&key(o))) => {}
-                Some(false) => {}
-                Some(true) => {
-                    // They stay as they are while the page moves.
-                    let mut tiles = Vec::new();
-                    for j in y / TILE[1]..=(y + h - 1) / TILE[1] {
-                        for i in x / TILE[0]..=(x + w - 1) / TILE[0] {
-                            let off = ((i * 2 + 1) * TILE[0] / 2 - x - w / 2, (j * 2 + 1) * TILE[1] / 2 - y - h / 2);
-                            tiles.push((off.0.abs() + off.1.abs(), tile(i, j, TILE)));
+        let collect_view = |v: &View, b_pool: &Pool, old_parts: &HashMap<usize, Part>, wants: &mut Vec<(Part, (i32, i32))>, parts: &mut HashMap<usize, Part>| {
+            let seen = v.visible();
+            let middle = (v.h / 2.0) as i32;
+            let mut order = seen.clone();
+            order.sort_by_key(|p| (p.y.max(middle) - (p.y + p.h).min(middle)).max(0));
+            for p in &order {
+                let (vw, vh) = (v.w as i32, v.h as i32);
+                let grow = |mx: i32, my: i32| {
+                    let (x0, y0) = ((-p.x - mx).max(0), (-p.y - my).max(0));
+                    let (x1, y1) = ((-p.x + vw + mx).min(p.w), (-p.y + vh + my).min(p.h));
+                    [x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)]
+                };
+                let (near, all) = (grow(vw / 16, vh / 8), p.w as i64 * p.h as i64);
+                let old = old_parts
+                    .get(&p.page)
+                    .filter(|o| o.scale == v.scale)
+                    .map(|o| o.part)
+                    .filter(|o| o[0] <= near[0] && o[1] <= near[1] && o[0] + o[2] >= near[0] + near[2] && o[1] + o[3] >= near[1] + near[3])
+                    .or_else(|| b_pool.covering(p.page, v.scale, near).map(|k| k.part));
+                let [x, y, w, h] = grow(0, 0);
+                let tile = |i: i32, j: i32, [tw, th]: [i32; 2]| [i * tw, j * th, tw.min(p.w - i * tw), th.min(p.h - j * th)];
+                let key = |part| Part { page: p.page, scale: v.scale, part };
+                match b_pool.tiled(p.page, all, SAMPLE[0] as i64 * SAMPLE[1] as i64) {
+                    _ if old.is_some_and(|o| b_pool.has(&key(o))) => {}
+                    Some(false) => {}
+                    Some(true) => {
+                        let mut tiles = Vec::new();
+                        for j in y / TILE[1]..=(y + h - 1) / TILE[1] {
+                            for i in x / TILE[0]..=(x + w - 1) / TILE[0] {
+                                let off = ((i * 2 + 1) * TILE[0] / 2 - x - w / 2, (j * 2 + 1) * TILE[1] / 2 - y - h / 2);
+                                tiles.push((off.0.abs() + off.1.abs(), tile(i, j, TILE)));
+                            }
                         }
+                        tiles.sort_by_key(|t| t.0);
+                        wants.extend(tiles.into_iter().map(|(_, part)| (key(part), (p.w, p.h))));
+                        continue;
                     }
-                    tiles.sort_by_key(|t| t.0);
-                    wants.extend(tiles.into_iter().map(|(_, part)| (key(part), (p.w, p.h))));
-                    continue;
+                    None => {
+                        wants.push((key(tile((x + w / 2) / SAMPLE[0], (y + h / 2) / SAMPLE[1], SAMPLE)), (p.w, p.h)));
+                        continue;
+                    }
                 }
-                None => {
-                    // By itself, or its time says nothing.
-                    wants.push((key(tile((x + w / 2) / SAMPLE[0], (y + h / 2) / SAMPLE[1], SAMPLE)), (p.w, p.h)));
-                    continue;
-                }
+                let part = old.unwrap_or_else(|| match all <= WHOLE && !b_pool.slow(p.page, all) {
+                    true => [0, 0, p.w, p.h],
+                    false => grow(vw / 8, vh / 3),
+                });
+                let key = key(part);
+                parts.insert(p.page, key);
+                wants.push((key, (p.w, p.h)));
             }
-            let part = old.unwrap_or_else(|| match all <= WHOLE && !b.pool.slow(p.page, all) {
-                true => [0, 0, p.w, p.h],
-                false => grow(vw / 8, vh / 3),
-            });
-            let key = key(part);
-            parts.insert(p.page, key);
-            wants.push((key, (p.w, p.h)));
+            seen
+        };
+        let seen = collect_view(&b.view, &b.pool, &b.parts, &mut wants, &mut parts);
+        if let Some(sv) = &b.split_view {
+            let _ = collect_view(sv, &b.pool, &b.parts, &mut wants, &mut parts);
         }
         let in_sight = wants.len();
         if let (Some(first), Some(last)) = (seen.first(), seen.last()) {
-            // The next one the way it moves, where it will stop, and the other.
             let left = self.motion.glide + self.motion.fling.left()[1];
             let (mut next, mut other) = (last.page + 1, first.page.wrapping_sub(1));
             if left < 0.0 {
                 (next, other) = (other, next);
             }
-            let stop = Some(v.page_after(left)).filter(|p| ![next, other].contains(p) && !(first.page..=last.page).contains(p));
+            let stop = Some(b.view.page_after(left)).filter(|p| ![next, other].contains(p) && !(first.page..=last.page).contains(p));
             for page in [Some(next), stop, Some(other)].into_iter().flatten() {
-                if page < v.count {
-                    let (w, h) = v.page_size(page);
+                if page < b.view.count {
+                    let (w, h) = b.view.page_size(page);
                     if w as i64 * h as i64 <= WHOLE {
-                        wants.push((Part { page, scale: v.scale, part: [0, 0, w, h] }, (w, h)));
+                        wants.push((Part { page, scale: b.view.scale, part: [0, 0, w, h] }, (w, h)));
                     }
                 }
             }
         }
         b.parts = parts;
         b.pool.want(wants, in_sight);
+
+        // Request floating cross-reference hover preview after short debounce (instant in --snapshot eager mode).
+        if let Some(xh) = self.xref_hover {
+            let delay = if self.eager { Duration::ZERO } else { Duration::from_millis(200) };
+            let until = xh.since + delay;
+            if now >= until {
+                let req = PreviewReq {
+                    page: xh.target_page,
+                    focus_y_milli: xh.focus_y_milli,
+                    width: (440.0 * self.k).round().clamp(160.0, 960.0) as u32,
+                    height: (248.0 * self.k).round().clamp(100.0, 560.0) as u32,
+                };
+                b.pool.want_preview(Some(req));
+            } else {
+                self.wait(until);
+            }
+        } else {
+            b.pool.want_preview(None);
+        }
 
         // Request sidebar page thumbnails ONLY when the sidebar is open on the Pages tab.
         let want_pages = self.sidebar && self.active_side_tab() == SideTab::Pages;
@@ -3642,11 +4203,13 @@ impl App {
         let thumbs_ok = !self.sidebar
             || self.active_side_tab() != SideTab::Pages
             || self.book.as_ref().is_none_or(|b| b.pool.thumbs_idle());
+        let prev_ok = self.xref_hover.is_none() || self.book.as_ref().is_none_or(|b| b.pool.preview_idle());
         let md_ok = self.md.as_ref().is_none_or(|m| m.images.is_idle());
         self.opening.is_none()
             && self.motion.glide == 0.0
             && self.book.as_ref().is_none_or(|b| b.pool.idle())
             && thumbs_ok
+            && prev_ok
             && md_ok
     }
 
@@ -3780,40 +4343,144 @@ impl App {
     }
 
     fn draw_pages(&mut self, f: &mut Frame, now: Instant) {
-        let a = self.area();
-        let Some(b) = &self.book else { return };
+        let (left_a, right_a) = self.book_panes();
+        let k = self.k;
+        let pointer = self.pointer;
+        let fonts = self.fonts;
+        let Some(b) = &mut self.book else { return };
         let mut missing = None;
         let mut broken = None;
-        for p in b.view.visible() {
-            let at = Placed { x: p.x + a[0], y: p.y + a[1], ..p };
-            let (x0, y0) = (at.x.max(a[0]), at.y.max(a[1]));
-            let (x1, y1) = ((at.x + at.w).min(a[0] + a[2]), (at.y + at.h).min(a[1] + a[3]));
-            if x0 >= x1 || y0 >= y1 {
-                continue;
-            }
-            let on = [x0, y0, x1 - x0, y1 - y0];
-            let shot = b.pool.best(p.page, b.view.scale, [x0 - at.x, y0 - at.y, on[2], on[3]]);
-            match shot {
-                Some(s) if s.px.is_empty() => {
-                    f.fill(on, 0xffffff);
-                    broken = Some(on);
-                }
-                Some(s) => {
-                    picture(f, &s, &at, on, b.view.scale);
-                    // Tiles that are there.
-                    for t in b.pool.exact(p.page, b.view.scale) {
-                        if !Arc::ptr_eq(&t, &s) {
-                            copy(f, &t, &at, on);
+
+        // Collect visible pages across primary pane and optional split pane
+        let mut panes: Vec<([i32; 4], f64, Vec<Placed>, bool)> = vec![(left_a, b.view.scale, b.view.visible(), !b.split_active)];
+        if let (Some(ra), Some(sv)) = (right_a, &b.split_view) {
+            panes.push((ra, sv.scale, sv.visible(), b.split_active));
+        }
+
+        // Lazily inspect AcroForm widgets & existing sticky notes on visible PDF pages
+        for (_, _, vis, _) in &panes {
+            for p in vis {
+                if !b.annot.form_fields.contains_key(&p.page) {
+                    if let Some(entry) = b.pages.get(p.page) {
+                        if let Some(doc) = &entry.doc {
+                            if let Ok(page_obj) = doc.pages.page(doc, entry.page) {
+                                b.annot.form_fields.insert(p.page, form_fields(doc, &page_obj));
+                                b.annot.existing_notes.insert(p.page, existing_notes(doc, &page_obj));
+                            } else {
+                                b.annot.form_fields.insert(p.page, Vec::new());
+                                b.annot.existing_notes.insert(p.page, Vec::new());
+                            }
                         }
                     }
                 }
-                None => {
-                    f.fill(on, 0xffffff);
-                    missing = missing.or(Some(on));
-                }
             }
         }
-        let k = self.k;
+
+        for (a, scale, vis, is_focused) in &panes {
+            for p in vis {
+                let at = Placed { x: p.x + a[0], y: p.y + a[1], ..*p };
+                let (x0, y0) = (at.x.max(a[0]), at.y.max(a[1]));
+                let (x1, y1) = ((at.x + at.w).min(a[0] + a[2]), (at.y + at.h).min(a[1] + a[3]));
+                if x0 >= x1 || y0 >= y1 {
+                    continue;
+                }
+                let on = [x0, y0, x1 - x0, y1 - y0];
+                let shot = b.pool.best(p.page, *scale, [x0 - at.x, y0 - at.y, on[2], on[3]]);
+                match shot {
+                    Some(s) if s.px.is_empty() => {
+                        f.fill(on, 0xffffff);
+                        broken = Some(on);
+                    }
+                    Some(s) => {
+                        picture(f, &s, &at, on, *scale);
+                        for t in b.pool.exact(p.page, *scale) {
+                            if !Arc::ptr_eq(&t, &s) {
+                                copy(f, &t, &at, on);
+                            }
+                        }
+                    }
+                    None => {
+                        f.fill(on, 0xffffff);
+                        missing = missing.or(Some(on));
+                    }
+                }
+
+                // Paint live annotations & interactive AcroForm overlays clipped to the visible page rect
+                let has_anns = b.annot.per_page.get(&p.page).is_some_and(|v| !v.is_empty());
+                let has_draft = b.annot.draft.as_ref().is_some_and(|d| match d {
+                    AnnotDraft::TextMarkup { page, .. }
+                    | AnnotDraft::Ink { page, .. }
+                    | AnnotDraft::Shape { page, .. }
+                    | AnnotDraft::MoveAnnot { page, .. }
+                    | AnnotDraft::ResizeRect { page, .. } => *page == p.page,
+                });
+                let has_forms = b.annot.form_fields.get(&p.page).is_some_and(|v| !v.is_empty());
+                if has_anns || has_draft || has_forms {
+                    if let Some(entry) = b.pages.get(p.page) {
+                        if let Some(doc) = &entry.doc {
+                            if let Ok(page_obj) = doc.pages.page(doc, entry.page) {
+                                let rot = (page_obj.rotate + entry.rotate_delta).rem_euclid(360);
+                                let clip_area = Area::new(
+                                    on[0] as f32 / k,
+                                    on[1] as f32 / k,
+                                    on[2] as f32 / k,
+                                    on[3] as f32 / k,
+                                );
+                                let mut painter = Painter::new(clip_area, k, fonts);
+                                if has_forms {
+                                    let fields = &b.annot.form_fields[&p.page];
+                                    annot_ui::draw_page_forms(
+                                        &mut painter,
+                                        p.page,
+                                        p,
+                                        page_obj.crop_box,
+                                        rot,
+                                        *a,
+                                        k,
+                                        fields,
+                                        &b.annot.form_values,
+                                        b.annot.active_form.as_ref(),
+                                        pointer,
+                                    );
+                                }
+                                if has_anns || has_draft {
+                                    let anns = b.annot.per_page.get(&p.page).map_or(&[][..], Vec::as_slice);
+                                    let sel_idx = b.annot.selected.filter(|(sp, _)| *sp == p.page).map(|(_, i)| i);
+                                    let page_draft = if has_draft { b.annot.draft.as_ref() } else { None };
+                                    annot_ui::draw_page_annotations(
+                                        &mut painter,
+                                        p,
+                                        page_obj.crop_box,
+                                        rot,
+                                        *a,
+                                        k,
+                                        (*scale as f32) / k,
+                                        anns,
+                                        sel_idx,
+                                        page_draft,
+                                        b.annot.tool,
+                                        b.annot.color(),
+                                        b.annot.stroke_width,
+                                    );
+                                }
+                                f.over(&painter.pix, on[0], on[1]);
+                            }
+                        }
+                    }
+                }
+            }
+            // Subtle top active-pane bar when Split-Document View is open
+            if panes.len() > 1 && *is_focused {
+                f.fill([a[0], a[1], a[2], (2.0 * k).round().max(2.0) as i32], pack(ACCENT));
+            }
+        }
+        // Crisp vertical divider between split PDF panes
+        if let Some(ra) = right_a {
+            let div_x = left_a[0] + left_a[2];
+            let div_w = (ra[0] - div_x).max(2);
+            f.fill([div_x, left_a[1], div_w, left_a[3]], pack(EDGE));
+        }
+
         let mut note = |text: &str, on: [i32; 4]| {
             let r = on.map(|v| v as f32 / k);
             let w = self.fonts.width(text, 14.0) + 32.0;
@@ -3840,31 +4507,37 @@ impl App {
 
     /// What is selected and what has been found.
     fn draw_marks(&self, f: &mut Frame) {
-        let a = self.area();
+        let (left_a, right_a) = self.book_panes();
         let Some(b) = &self.book else { return };
         let select = self.selected();
-        for p in b.view.visible() {
-            let k = b.view.scale as f32;
-            let mut mark = |r: &[f32; 4], c: Rgb, grow: f32| {
-                let (x0, y0) = ((r[0] * k - grow).floor() as i32 + p.x + a[0], (r[1] * k - grow).floor() as i32 + p.y + a[1]);
-                let (x1, y1) = ((r[2] * k + grow).ceil() as i32 + p.x + a[0], (r[3] * k + grow).ceil() as i32 + p.y + a[1]);
-                let (x0, y0) = (x0.max(a[0]), y0.max(a[1]));
-                f.mark([x0, y0, x1.min(a[0] + a[2]) - x0, y1.min(a[1] + a[3]) - y0], c);
-            };
-            if let Some(find) = &b.find {
-                for (i, h) in find.hits.get(&p.page).into_iter().flatten().enumerate() {
-                    let on = find.at == Some((p.page, i));
-                    for r in h {
-                        mark(r, if on { [0xff, 0xa8, 0x4d] } else { [0xff, 0xe8, 0x80] }, self.k);
+        let mut views: Vec<([i32; 4], &View)> = vec![(left_a, &b.view)];
+        if let (Some(ra), Some(sv)) = (right_a, &b.split_view) {
+            views.push((ra, sv));
+        }
+        for (a, v) in views {
+            for p in v.visible() {
+                let k = v.scale as f32;
+                let mut mark = |r: &[f32; 4], c: Rgb, grow: f32| {
+                    let (x0, y0) = ((r[0] * k - grow).floor() as i32 + p.x + a[0], (r[1] * k - grow).floor() as i32 + p.y + a[1]);
+                    let (x1, y1) = ((r[2] * k + grow).ceil() as i32 + p.x + a[0], (r[3] * k + grow).ceil() as i32 + p.y + a[1]);
+                    let (x0, y0) = (x0.max(a[0]), y0.max(a[1]));
+                    f.mark([x0, y0, x1.min(a[0] + a[2]) - x0, y1.min(a[1] + a[3]) - y0], c);
+                };
+                if let Some(find) = &b.find {
+                    for (i, h) in find.hits.get(&p.page).into_iter().flatten().enumerate() {
+                        let on = find.at == Some((p.page, i));
+                        for r in h {
+                            mark(r, if on { [0xff, 0xa8, 0x4d] } else { [0xff, 0xe8, 0x80] }, self.k);
+                        }
                     }
                 }
-            }
-            if let Some((from, to)) = select.filter(|s| (s.0 .0..=s.1 .0).contains(&p.page)) {
-                let Some(t) = b.pool.text(p.page) else { continue };
-                let from = if from.0 == p.page { from.1 } else { 0 };
-                let to = if to.0 == p.page { to.1.min(t.chars.len()) } else { t.chars.len() };
-                for r in t.boxes(from..to.max(from)) {
-                    mark(&r, [0xa9, 0xcd, 0xff], 0.0);
+                if let Some((from, to)) = select.filter(|s| (s.0 .0..=s.1 .0).contains(&p.page)) {
+                    let Some(t) = b.pool.text(p.page) else { continue };
+                    let from = if from.0 == p.page { from.1 } else { 0 };
+                    let to = if to.0 == p.page { to.1.min(t.chars.len()) } else { t.chars.len() };
+                    for r in t.boxes(from..to.max(from)) {
+                        mark(&r, [0xa9, 0xcd, 0xff], 0.0);
+                    }
                 }
             }
         }
@@ -3987,6 +4660,9 @@ impl App {
             maximized: self.maximized,
             md_view,
             md_dirty,
+            annot_open: self.book.as_ref().is_some_and(|b| b.annot.open),
+            spread: self.book.as_ref().map_or(Spread::Single, |b| b.view.spread),
+            split_pdf: self.book.as_ref().is_some_and(|b| b.split_view.is_some()),
         };
         if self.bar_cache.as_ref().is_none_or(|c| c.0 != look) {
             let all = Area::new(0.0, 0.0, look.w, HEADER);
@@ -4011,7 +4687,10 @@ impl App {
                     to = to.min(a.x);
                 }
                 let lit = hover == Some(b);
-                let on = b == Button::Outline && look.sidebar;
+                let on = (b == Button::Outline && look.sidebar)
+                    || (b == Button::Annotate && look.annot_open)
+                    || (b == Button::Spread && look.spread != Spread::Single)
+                    || (b == Button::SplitPdf && look.split_pdf);
                 if b == Button::PageField {
                     p.rect(a, 7.0, if typing { ACCENT } else { RAISED }, 1.0);
                     if typing {
@@ -4058,6 +4737,9 @@ impl App {
                     Button::Outline => if look.layers_only { Icon::Layers } else { Icon::Outline },
                     Button::Open => Icon::Folder,
                     Button::Save => Icon::Save,
+                    Button::Annotate => Icon::Annotate,
+                    Button::Spread => Icon::Spread,
+                    Button::SplitPdf => Icon::SplitPane,
                     Button::Fit => Icon::Fit,
                     Button::Find => Icon::Find,
                     Button::ZoomOut => Icon::Minus,
@@ -4121,6 +4803,12 @@ impl App {
             Button::MdSplit => "Split preview  Ctrl+\\",
             Button::MdEdit => "Edit Markdown  Ctrl+E",
             Button::Save => "Save  Ctrl+S",
+            Button::Annotate => "Annotate, Forms & Sign  Ctrl+Shift+A",
+            Button::Spread if self.book.as_ref().is_some_and(|b| b.view.spread == Spread::TwoUp) => "Book Cover Spread  Ctrl+Shift+2",
+            Button::Spread if self.book.as_ref().is_some_and(|b| b.view.spread == Spread::BookCover) => "Single Page  Ctrl+Shift+2",
+            Button::Spread => "Two-Page Spread  Ctrl+Shift+2",
+            Button::SplitPdf if self.book.as_ref().is_some_and(|b| b.split_view.is_some()) => "Close Split View  Ctrl+\\",
+            Button::SplitPdf => "Split Document View  Ctrl+\\",
             Button::Find => "Find  Ctrl+F",
             Button::PageField => "Go to page  Ctrl+G",
             Button::Fit if self.md.as_ref().is_some_and(|m| m.max_col_w.is_none()) => "Reading width  Ctrl+2",
@@ -4159,7 +4847,13 @@ impl App {
         let (open_hash, item_count) = if let Some(b) = &self.book {
             (
                 b.open.iter().fold(b.open.len(), |a, i| a.wrapping_add(i.wrapping_mul(2654435761))),
-                if tab == SideTab::Layers { b.layers.len() } else { b.outline.len() },
+                if tab == SideTab::Layers {
+                    b.layers.len()
+                } else if !b.djvu_outline.is_empty() {
+                    b.djvu_outline.len()
+                } else {
+                    b.outline.len()
+                },
             )
         } else if let Some(md) = &self.md {
             (md.blocks_ver as usize, md.blocks.iter().filter(|b| matches!(b, Block::Heading { .. })).count())
@@ -4288,21 +4982,36 @@ impl App {
                     p.text_styled(if is_active { Style::Bold } else { Style::Regular }, &t, x, y + ROW / 2.0 + 4.5, 13.0, col);
                 }
             } else if let Some(b) = &self.book {
-                for (r, &i) in self.rows().iter().enumerate().skip(first) {
-                    let y = list_top + r as f32 * ROW - self.side_scroll;
-                    if y > h {
-                        break;
+                if !b.djvu_outline.is_empty() {
+                    for (r, item) in b.djvu_outline.iter().enumerate().skip(first) {
+                        let y = list_top + r as f32 * ROW - self.side_scroll;
+                        if y > h {
+                            break;
+                        }
+                        if look.hover == Some(r) {
+                            p.rect(Area::new(6.0, y, w - 12.0, ROW), 6.0, RAISED, 1.0);
+                        }
+                        let x = 14.0 + indent(item.level);
+                        let t = self.fonts.elide(&item.title, 13.0, (w - x - 18.0).max(20.0));
+                        p.text(&t, x, y + ROW / 2.0 + 4.5, 13.0, if item.level == 0 { TEXT } else { [0xc9, 0xc8, 0xc6] });
                     }
-                    let item = &b.outline[i];
-                    if look.hover == Some(r) {
-                        p.rect(Area::new(6.0, y, w - 12.0, ROW), 6.0, RAISED, 1.0);
+                } else {
+                    for (r, &i) in self.rows().iter().enumerate().skip(first) {
+                        let y = list_top + r as f32 * ROW - self.side_scroll;
+                        if y > h {
+                            break;
+                        }
+                        let item = &b.outline[i];
+                        if look.hover == Some(r) {
+                            p.rect(Area::new(6.0, y, w - 12.0, ROW), 6.0, RAISED, 1.0);
+                        }
+                        let x = 10.0 + indent(item.level);
+                        if item.parent {
+                            p.icon(if b.open.contains(&i) { Icon::Down } else { Icon::Right }, Area::new(x, y, 18.0, ROW), DIM);
+                        }
+                        let t = self.fonts.elide(&item.title, 13.0, w - x - 34.0);
+                        p.text(&t, x + 20.0, y + ROW / 2.0 + 4.5, 13.0, if item.level == 0 { TEXT } else { [0xc9, 0xc8, 0xc6] });
                     }
-                    let x = 10.0 + indent(item.level);
-                    if item.parent {
-                        p.icon(if b.open.contains(&i) { Icon::Down } else { Icon::Right }, Area::new(x, y, 18.0, ROW), DIM);
-                    }
-                    let t = self.fonts.elide(&item.title, 13.0, w - x - 34.0);
-                    p.text(&t, x + 20.0, y + ROW / 2.0 + 4.5, 13.0, if item.level == 0 { TEXT } else { [0xc9, 0xc8, 0xc6] });
                 }
             }
             p.rect(Area::new(w - 1.0, top, 1.0, h - top), 0.0, EDGE, 1.0);
@@ -4485,7 +5194,7 @@ impl App {
             Mode::Split { kind, range, error } => {
                 let (card, tabs, cancel_btn, export_btn) = self.split_modal_areas();
                 let count = self.book.as_ref().map_or(0, |b| b.pages.len());
-                let ch_count = self.book.as_ref().map_or(0, |b| split_by_outline(&b.doc).len());
+                let ch_count = self.book.as_ref().and_then(|b| b.doc.as_ref()).map_or(0, |d| split_by_outline(d).len());
                 self.card(f, card, |p, a| {
                     p.text("Extract & Split PDF", a.x + 24.0, a.y + 36.0, 15.0, TEXT);
                     for (k, ta) in tabs {
@@ -4567,7 +5276,7 @@ impl App {
                 if let Some((x, y)) = self.pointer.filter(|_| self.drag == Drag::None) {
                     if x >= self.side() && !(self.header_shown() && y < HEADER) {
                         let uri = if self.book.is_some() {
-                            self.link_at(x, y).and_then(|l| match l.target(&self.book.as_ref()?.doc)? {
+                            self.link_at(x, y).and_then(|l| match l.target(self.book.as_ref()?.doc.as_ref()?)? {
                                 Target::Uri(u) => Some(u),
                                 _ => None,
                             })
@@ -4613,13 +5322,18 @@ impl App {
                 self.card(f, Area::new(gx, gy, cw, 28.0), |p, a| p.label(&label, a, 12.5, ACCENT));
             }
         }
+        // Floating Cross-Reference Hover Preview card for internal PDF links
+        self.draw_xref_preview(f, now);
+        // Interactive Annotation overlays: Note popups, Choice dropdown, Floating Toolbar & Signature Pad modal
+        self.draw_annot_overlays(f);
         // Calm bottom-center auto-fading toast
         if let Some((msg, until)) = self.toast.clone() {
             if now < until {
                 self.wait(until);
                 let cw = (self.fonts.width(&msg, 12.8) + 28.0).min((w - 32.0).max(120.0));
                 let tx = self.side() + ((w - self.side()) - cw) * 0.5;
-                self.card(f, Area::new(tx.max(8.0), h - 46.0, cw, 32.0), |p, a| p.label(&msg, a, 12.8, TEXT));
+                let lift = if self.book.as_ref().is_some_and(|b| b.annot.open) { 72.0 } else { 46.0 };
+                self.card(f, Area::new(tx.max(8.0), h - lift, cw, 32.0), |p, a| p.label(&msg, a, 12.8, TEXT));
             } else {
                 self.toast = None;
             }
@@ -4649,13 +5363,18 @@ impl App {
             if over(a) {
                 p.rect(*a, 8.0, BAR, 1.0);
             }
-            let badge_w = if is_markdown(&s.path) { 30.0 } else { 0.0 };
+            let is_djvu = djvu::is_djvu_file(&s.path);
+            let badge_w = if is_markdown(&s.path) { 30.0 } else if is_djvu { 40.0 } else { 0.0 };
             let t = self.fonts.elide(&name(&s.path), 14.0, a.w - 24.0 - badge_w);
             p.text(&t, a.x + 12.0, a.y + 19.0, 14.0, TEXT);
             if is_markdown(&s.path) {
                 let pill = Area::new(a.x + a.w - 38.0, a.y + 8.0, 26.0, 16.0);
                 p.rect(pill, 4.0, RAISED, 1.0);
                 p.label("MD", pill, 10.0, ACCENT);
+            } else if is_djvu {
+                let pill = Area::new(a.x + a.w - 48.0, a.y + 8.0, 36.0, 16.0);
+                p.rect(pill, 4.0, RAISED, 1.0);
+                p.label("DJVU", pill, 9.8, ACCENT);
             }
             let dir = s.path.parent().map_or(String::new(), |d| d.display().to_string());
             let dir = match std::env::var("HOME") {
@@ -4667,18 +5386,1052 @@ impl App {
         }
         f.over(&p.pix, 0, (HEADER * self.k).round() as i32);
     }
+
+    // ----------------------------------- Annotations, Forms, Signing & Xref Preview
+
+    /// Map a logical window point `(x, y)` onto a visible PDF page in either primary or split pane.
+    fn pdf_hit_page(&self, x: f32, y: f32) -> Option<(usize, Placed, corpeti_core::geom::Rect, i32, [i32; 4], (f64, f64))> {
+        let (left_a, right_a) = self.book_panes();
+        let b = self.book.as_ref()?;
+        let (pane, vis) = match right_a {
+            Some(ra) if (x * self.k) as i32 >= ra[0] => (ra, b.split_view.as_ref().unwrap_or(&b.view).visible()),
+            _ => (left_a, b.view.visible()),
+        };
+        let (px, py) = ((x * self.k) as i32 - pane[0], (y * self.k) as i32 - pane[1]);
+        if px < 0 || py < 0 || px >= pane[2] || py >= pane[3] {
+            return None;
+        }
+        let placed = vis.into_iter().find(|p| px >= p.x && py >= p.y && px < p.x + p.w && py < p.y + p.h)?;
+        let entry = b.pages.get(placed.page)?;
+        let doc = entry.doc.as_ref()?;
+        let page_obj = doc.pages.page(doc, entry.page).ok()?;
+        let rot = (page_obj.rotate + entry.rotate_delta).rem_euclid(360);
+        let pt = annot_ui::screen_to_page_pt(&placed, page_obj.crop_box, rot, pane, self.k, x, y);
+        Some((placed.page, placed, page_obj.crop_box, rot, pane, pt))
+    }
+
+    fn pdf_page_screen_info(&self, target_page: usize) -> Option<(Placed, corpeti_core::geom::Rect, i32, [i32; 4])> {
+        let (left_a, right_a) = self.book_panes();
+        let b = self.book.as_ref()?;
+        let mut candidates: Vec<([i32; 4], Vec<Placed>)> = vec![(left_a, b.view.visible())];
+        if let (Some(ra), Some(sv)) = (right_a, &b.split_view) {
+            candidates.push((ra, sv.visible()));
+        }
+        for (pane, vis) in candidates {
+            if let Some(placed) = vis.into_iter().find(|p| p.page == target_page) {
+                let entry = b.pages.get(placed.page)?;
+                let doc = entry.doc.as_ref()?;
+                let page_obj = doc.pages.page(doc, entry.page).ok()?;
+                let rot = (page_obj.rotate + entry.rotate_delta).rem_euclid(360);
+                return Some((placed, page_obj.crop_box, rot, pane));
+            }
+        }
+        None
+    }
+
+    fn annot_toolbar_click(&mut self, hit: ToolbarHit) {
+        let mut open_sign = false;
+        let mut toast: Option<String> = None;
+        if let Some(b) = &mut self.book {
+            b.annot.commit_note_edit();
+            b.annot.commit_form_edit();
+            match hit {
+                ToolbarHit::Tool(t) => {
+                    b.annot.tool = t;
+                    b.annot.placing_sig = None;
+                    if t == AnnotTool::Sign {
+                        b.annot.ensure_sigs_loaded();
+                        b.annot.sign_pad = Some(SignPadState::default());
+                        open_sign = true;
+                    } else {
+                        toast = Some(t.tip().to_string());
+                    }
+                }
+                ToolbarHit::Color(ci) => {
+                    b.annot.color_idx = ci;
+                }
+                ToolbarHit::Delete => {
+                    if b.annot.delete_selected() {
+                        b.dirty = b.annot.has_changes() || !b.undo.is_empty();
+                        toast = Some("Deleted annotation".into());
+                    }
+                }
+                ToolbarHit::Undo => {
+                    if b.annot.undo() {
+                        b.dirty = b.annot.has_changes() || !b.undo.is_empty();
+                        toast = Some("Undone".into());
+                    }
+                }
+                ToolbarHit::Close => {
+                    b.annot.open = false;
+                    b.annot.tool = AnnotTool::Select;
+                    b.annot.placing_sig = None;
+                    b.annot.selected = None;
+                }
+            }
+        }
+        self.bar_cache = None;
+        if let Some(m) = toast {
+            self.show_toast(m);
+        }
+        let _ = open_sign;
+    }
+
+    fn choose_signature_file(&self) {
+        let tell = self.tell.clone();
+        std::thread::spawn(move || {
+            let mut c = std::process::Command::new("zenity");
+            c.args([
+                "--file-selection",
+                "--title=Import Signature Image",
+                "--file-filter=Signature images (PNG, SVG) | *.png *.PNG *.svg *.SVG",
+                "--file-filter=All files | *",
+            ]);
+            let Ok(o) = c.stderr(std::process::Stdio::null()).output() else { return };
+            let path = o.stdout.strip_suffix(b"\n").unwrap_or(&o.stdout);
+            if o.status.success() && !path.is_empty() {
+                tell(Event::SigFileChosen(PathBuf::from(String::from_utf8_lossy(path).into_owned())));
+            }
+        });
+    }
+
+    fn sign_pad_press(&mut self, x: f32, y: f32) {
+        let (w, h) = self.logical();
+        let (card, canvas, _) = annot_ui::sign_pad_layout(w, h);
+        let saved_len = self.book.as_ref().map_or(0, |b| b.annot.saved_sigs.len());
+        if !card.has(x, y) {
+            if let Some(b) = &mut self.book {
+                b.annot.sign_pad = None;
+                b.annot.tool = AnnotTool::Select;
+            }
+            return;
+        }
+        let Some(hit) = annot_ui::sign_pad_hit(w, h, x, y, saved_len) else { return };
+        match hit {
+            SignPadHit::Canvas => {
+                if let Some(b) = &mut self.book {
+                    if let Some(pad) = &mut b.annot.sign_pad {
+                        let nx = ((x - canvas.x) / canvas.w.max(1.0)).clamp(0.0, 1.0) as f64;
+                        let ny = ((y - canvas.y) / canvas.h.max(1.0)).clamp(0.0, 1.0) as f64;
+                        pad.imported = None;
+                        pad.selected_saved = None;
+                        pad.strokes.push(vec![(nx, ny)]);
+                        pad.drawing = true;
+                        self.drag = Drag::SignPad;
+                    }
+                }
+            }
+            SignPadHit::Color(ci) => {
+                if let Some(b) = &mut self.book {
+                    if let Some(pad) = &mut b.annot.sign_pad {
+                        pad.color_idx = ci;
+                    }
+                }
+            }
+            SignPadHit::Clear => {
+                if let Some(b) = &mut self.book {
+                    if let Some(pad) = &mut b.annot.sign_pad {
+                        pad.strokes.clear();
+                        pad.imported = None;
+                        pad.selected_saved = None;
+                    }
+                }
+            }
+            SignPadHit::Import => self.choose_signature_file(),
+            SignPadHit::FlattenToggle => {
+                if let Some(b) = &mut self.book {
+                    if let Some(pad) = &mut b.annot.sign_pad {
+                        pad.flatten = !pad.flatten;
+                    }
+                }
+            }
+            SignPadHit::SavedSlot(i) => {
+                if let Some(b) = &mut self.book {
+                    let picked = b.annot.saved_sigs.get(i).cloned();
+                    if let (Some(sig), Some(pad)) = (picked, &mut b.annot.sign_pad) {
+                        pad.selected_saved = Some(i);
+                        pad.strokes = sig.strokes;
+                        pad.imported = sig.image_rgba.and_then(|(iw, ih, rgba)| {
+                            Some((iw, ih, rgba, sig.pixmap?))
+                        });
+                    }
+                }
+            }
+            SignPadHit::DeleteSaved(i) => {
+                if let Some(b) = &mut self.book {
+                    if i < b.annot.saved_sigs.len() {
+                        let removed = b.annot.saved_sigs.remove(i);
+                        annot_ui::delete_saved_signature(&removed);
+                        if let Some(pad) = &mut b.annot.sign_pad {
+                            if pad.selected_saved == Some(i) {
+                                pad.selected_saved = None;
+                            }
+                        }
+                    }
+                }
+            }
+            SignPadHit::Cancel => {
+                if let Some(b) = &mut self.book {
+                    b.annot.sign_pad = None;
+                    b.annot.tool = AnnotTool::Select;
+                }
+            }
+            SignPadHit::SaveAndPlace => {
+                let mut placed_msg = false;
+                if let Some(b) = &mut self.book {
+                    if let Some(pad) = b.annot.sign_pad.take() {
+                        let flatten = pad.flatten;
+                        let sig = if let Some(si) = pad.selected_saved.and_then(|i| b.annot.saved_sigs.get(i).cloned()) {
+                            Some(si)
+                        } else if !pad.strokes.is_empty() || pad.imported.is_some() {
+                            let ts = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_millis());
+                            let color = ANNOT_COLORS[pad.color_idx.min(ANNOT_COLORS.len() - 1)].0;
+                            let (image_rgba, pixmap) = match pad.imported {
+                                Some((iw, ih, rgba, pix)) => (Some((iw, ih, rgba)), Some(pix)),
+                                None => (None, None),
+                            };
+                            let s = SavedSignature {
+                                id: format!("sig_{ts}"),
+                                strokes: pad.strokes,
+                                image_rgba,
+                                pixmap,
+                                color,
+                            };
+                            annot_ui::save_signature_to_disk(&s);
+                            b.annot.saved_sigs.insert(0, s.clone());
+                            Some(s)
+                        } else {
+                            None
+                        };
+                        if let Some(sig) = sig {
+                            b.annot.placing_sig = Some((sig, flatten));
+                            placed_msg = true;
+                        } else {
+                            b.annot.tool = AnnotTool::Select;
+                        }
+                    }
+                }
+                if placed_msg {
+                    self.show_toast("Click anywhere on the PDF to place your signature");
+                }
+            }
+        }
+    }
+
+    fn try_click_choice_dropdown(&mut self, x: f32, y: f32) -> bool {
+        let Some(ActiveFormEdit::Choice { page, annot_index, options, .. }) =
+            self.book.as_ref().and_then(|b| b.annot.active_form.clone())
+        else {
+            return false;
+        };
+        let field_rect = self
+            .book
+            .as_ref()
+            .and_then(|b| b.annot.form_fields.get(&page))
+            .and_then(|fs| fs.iter().find(|f| f.annot_index == annot_index))
+            .map(|f| f.rect);
+        let Some((rect, (placed, crop, rot, pane))) = field_rect.zip(self.pdf_page_screen_info(page)) else {
+            if let Some(b) = &mut self.book {
+                b.annot.active_form = None;
+            }
+            return false;
+        };
+        let fa = annot_ui::page_rect_to_area(&placed, crop, rot, pane, self.k, rect);
+        let (w, h) = self.logical();
+        let menu = annot_ui::choice_dropdown_rect(fa, options.len(), w, h);
+        if menu.has(x, y) {
+            let idx = (((y - (menu.y + 4.0)) / 26.0).floor() as usize).min(options.len().saturating_sub(1));
+            if let Some(chosen) = options.get(idx).cloned() {
+                if let Some(b) = &mut self.book {
+                    b.annot.push_undo();
+                    b.annot.form_values.insert((page, annot_index), FormValue::Choice(chosen));
+                    b.annot.active_form = None;
+                    b.dirty = true;
+                }
+                self.bar_cache = None;
+            }
+            return true;
+        }
+        if let Some(b) = &mut self.book {
+            b.annot.active_form = None;
+        }
+        false
+    }
+
+    fn try_annot_or_form_press(&mut self, x: f32, y: f32) -> bool {
+        if self.book.as_ref().is_none_or(|b| b.doc.is_none()) {
+            return false;
+        }
+        // Commit any open inline note/form edit first
+        if let Some(b) = &mut self.book {
+            b.annot.commit_note_edit();
+            b.annot.commit_form_edit();
+            b.annot.viewing_note = None;
+        }
+        let Some((page, placed, crop, rot, pane, pt)) = self.pdf_hit_page(x, y) else {
+            if let Some(b) = &mut self.book {
+                b.annot.selected = None;
+            }
+            return false;
+        };
+
+        // 1) Placing a signature on click
+        if let Some((sig, flatten)) = self.book.as_mut().and_then(|b| b.annot.placing_sig.take()) {
+            let (sw, sh) = (168.0, 56.0);
+            let rect = corpeti_core::geom::Rect::new(pt.0 - sw * 0.5, pt.1 - sh * 0.5, pt.0 + sw * 0.5, pt.1 + sh * 0.5);
+            if let Some(b) = &mut self.book {
+                b.annot.push_undo();
+                let list = b.annot.per_page.entry(page).or_default();
+                let idx = list.len();
+                list.push(Annotation::Signature {
+                    rect,
+                    strokes: sig.strokes,
+                    image_rgba: sig.image_rgba,
+                    color: sig.color,
+                    stroke_width: 2.0,
+                    flatten,
+                });
+                b.annot.selected = Some((page, idx));
+                b.annot.tool = AnnotTool::Select;
+                b.dirty = true;
+            }
+            self.bar_cache = None;
+            self.show_toast(if flatten {
+                "Placed signature (flattens on save) — drag to move or resize corner"
+            } else {
+                "Placed signature — drag to move or resize corner"
+            });
+            return true;
+        }
+
+        let tool = self.book.as_ref().map_or(AnnotTool::Select, |b| b.annot.tool);
+        match tool {
+            AnnotTool::Highlight | AnnotTool::Underline | AnnotTool::StrikeOut => {
+                if let Some(b) = &mut self.book {
+                    b.annot.draft = Some(AnnotDraft::TextMarkup { page, start: pt, end: pt });
+                    b.annot.selected = None;
+                }
+                self.drag = Drag::Annot;
+                return true;
+            }
+            AnnotTool::Note => {
+                if let Some(b) = &mut self.book {
+                    let color = b.annot.color();
+                    b.annot.push_undo();
+                    let list = b.annot.per_page.entry(page).or_default();
+                    let idx = list.len();
+                    list.push(Annotation::StickyNote { x: pt.0, y: pt.1, color, text: String::new() });
+                    b.annot.selected = Some((page, idx));
+                    b.annot.note_edit = Some(ActiveNoteEdit { page, index: idx, text: String::new(), is_freetext: false });
+                    b.annot.tool = AnnotTool::Select;
+                    b.dirty = true;
+                }
+                self.bar_cache = None;
+                return true;
+            }
+            AnnotTool::FreeText => {
+                if let Some(b) = &mut self.book {
+                    let color = b.annot.color();
+                    b.annot.push_undo();
+                    let rect = corpeti_core::geom::Rect::new(pt.0, pt.1 - 36.0, pt.0 + 210.0, pt.1 + 4.0);
+                    let list = b.annot.per_page.entry(page).or_default();
+                    let idx = list.len();
+                    list.push(Annotation::FreeText { rect, text: String::new(), font_size: 13.0, color });
+                    b.annot.selected = Some((page, idx));
+                    b.annot.note_edit = Some(ActiveNoteEdit { page, index: idx, text: String::new(), is_freetext: true });
+                    b.annot.tool = AnnotTool::Select;
+                    b.dirty = true;
+                }
+                self.bar_cache = None;
+                return true;
+            }
+            AnnotTool::Ink => {
+                if let Some(b) = &mut self.book {
+                    b.annot.draft = Some(AnnotDraft::Ink { page, pts: vec![pt] });
+                    b.annot.selected = None;
+                }
+                self.drag = Drag::Annot;
+                return true;
+            }
+            AnnotTool::Arrow | AnnotTool::Rect | AnnotTool::Circle => {
+                if let Some(b) = &mut self.book {
+                    b.annot.draft = Some(AnnotDraft::Shape { page, from: pt, to: pt });
+                    b.annot.selected = None;
+                }
+                self.drag = Drag::Annot;
+                return true;
+            }
+            AnnotTool::Sign => {
+                if let Some(b) = &mut self.book {
+                    b.annot.ensure_sigs_loaded();
+                    b.annot.sign_pad = Some(SignPadState::default());
+                }
+                return true;
+            }
+            AnnotTool::Select => {}
+        }
+
+        // 2) Select mode: check resize handle on currently selected resizable annotation
+        if let Some((sp, sidx)) = self.book.as_ref().and_then(|b| b.annot.selected) {
+            if sp == page {
+                let resize_hit = self.book.as_ref().and_then(|b| b.annot.per_page.get(&sp)?.get(sidx)).and_then(|ann| {
+                    if !matches!(
+                        ann,
+                        Annotation::Signature { .. }
+                            | Annotation::RectShape { .. }
+                            | Annotation::CircleShape { .. }
+                            | Annotation::FreeText { .. }
+                    ) {
+                        return None;
+                    }
+                    let bounds = ann.bounds();
+                    let a = annot_ui::page_rect_to_area(&placed, crop, rot, pane, self.k, bounds);
+                    let handle = Area::new(a.x + a.w - 6.0, a.y + a.h - 6.0, 14.0, 14.0);
+                    handle.has(x, y).then_some((bounds.x0, bounds.y1))
+                });
+                if let Some(anchor) = resize_hit {
+                    if let Some(b) = &mut self.book {
+                        b.annot.push_undo();
+                        b.annot.draft = Some(AnnotDraft::ResizeRect { page, index: sidx, anchor });
+                    }
+                    self.drag = Drag::Annot;
+                    return true;
+                }
+            }
+        }
+
+        // 3) Hit-test user-added annotations on this page (topmost first)
+        let hit_ann = self.book.as_ref().and_then(|b| {
+            let list = b.annot.per_page.get(&page)?;
+            list.iter().enumerate().rev().find_map(|(i, ann)| {
+                let a = annot_ui::page_rect_to_area(&placed, crop, rot, pane, self.k, ann.bounds());
+                let pad = Area::new(a.x - 4.0, a.y - 4.0, a.w + 8.0, a.h + 8.0);
+                pad.has(x, y).then_some(i)
+            })
+        });
+        if let Some(idx) = hit_ann {
+            if let Some(b) = &mut self.book {
+                let already = b.annot.selected == Some((page, idx));
+                b.annot.selected = Some((page, idx));
+                if already {
+                    if let Some(ann) = b.annot.per_page.get(&page).and_then(|l| l.get(idx)) {
+                        match ann {
+                            Annotation::StickyNote { text, .. } => {
+                                b.annot.note_edit = Some(ActiveNoteEdit {
+                                    page,
+                                    index: idx,
+                                    text: text.clone(),
+                                    is_freetext: false,
+                                });
+                                return true;
+                            }
+                            Annotation::FreeText { text, .. } => {
+                                b.annot.note_edit = Some(ActiveNoteEdit {
+                                    page,
+                                    index: idx,
+                                    text: text.clone(),
+                                    is_freetext: true,
+                                });
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                b.annot.push_undo();
+                b.annot.draft = Some(AnnotDraft::MoveAnnot { page, index: idx, last: pt });
+            }
+            self.drag = Drag::Annot;
+            return true;
+        }
+
+        // 4) Hit-test interactive AcroForm widgets on this page
+        let hit_form = self.book.as_ref().and_then(|b| {
+            let fields = b.annot.form_fields.get(&page)?;
+            fields.iter().rev().find(|f| {
+                !f.read_only && annot_ui::page_rect_to_area(&placed, crop, rot, pane, self.k, f.rect).has(x, y)
+            }).cloned()
+        });
+        if let Some(field) = hit_form {
+            let mut dirty = false;
+            if let Some(b) = &mut self.book {
+                b.annot.selected = None;
+                match &field.kind {
+                    FormKind::Text { value, multiline, .. } => {
+                        let cur = match b.annot.form_values.get(&(page, field.annot_index)) {
+                            Some(FormValue::Text(t)) => t.clone(),
+                            _ => value.clone(),
+                        };
+                        b.annot.active_form = Some(ActiveFormEdit::Text {
+                            page,
+                            annot_index: field.annot_index,
+                            text: cur,
+                            multiline: *multiline,
+                        });
+                    }
+                    FormKind::CheckBox { checked, on_state } => {
+                        let cur = match b.annot.form_values.get(&(page, field.annot_index)) {
+                            Some(FormValue::CheckBox { checked: c, .. }) => *c,
+                            _ => *checked,
+                        };
+                        b.annot.push_undo();
+                        b.annot.form_values.insert(
+                            (page, field.annot_index),
+                            FormValue::CheckBox { checked: !cur, on_state: on_state.clone() },
+                        );
+                        dirty = true;
+                    }
+                    FormKind::Radio { group, state_name, .. } => {
+                        b.annot.push_undo();
+                        let siblings: Vec<(usize, String)> = b
+                            .annot
+                            .form_fields
+                            .get(&page)
+                            .map(|fs| {
+                                fs.iter()
+                                    .filter_map(|other| match &other.kind {
+                                        FormKind::Radio { group: g, state_name: sn, .. } if g == group => {
+                                            Some((other.annot_index, sn.clone()))
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        for (aidx, sn) in siblings {
+                            b.annot.form_values.insert(
+                                (page, aidx),
+                                FormValue::Radio { selected: aidx == field.annot_index, state_name: sn },
+                            );
+                        }
+                        b.annot.form_values.insert(
+                            (page, field.annot_index),
+                            FormValue::Radio { selected: true, state_name: state_name.clone() },
+                        );
+                        dirty = true;
+                    }
+                    FormKind::Choice { options, value, .. } => {
+                        let cur = match b.annot.form_values.get(&(page, field.annot_index)) {
+                            Some(FormValue::Choice(s)) => s.clone(),
+                            _ => value.clone(),
+                        };
+                        if options.is_empty() {
+                            b.annot.active_form = Some(ActiveFormEdit::Text {
+                                page,
+                                annot_index: field.annot_index,
+                                text: cur,
+                                multiline: false,
+                            });
+                        } else {
+                            b.annot.active_form = Some(ActiveFormEdit::Choice {
+                                page,
+                                annot_index: field.annot_index,
+                                options: options.clone(),
+                                selected: cur,
+                            });
+                        }
+                    }
+                }
+                if dirty {
+                    b.dirty = true;
+                }
+            }
+            if dirty {
+                self.bar_cache = None;
+            }
+            return true;
+        }
+
+        // 5) Hit-test existing PDF sticky notes so clicking them shows their contents popup
+        let hit_existing_note = self.book.as_ref().and_then(|b| {
+            let notes = b.annot.existing_notes.get(&page)?;
+            notes.iter().rev().find(|n| {
+                annot_ui::page_rect_to_area(&placed, crop, rot, pane, self.k, n.rect).has(x, y)
+            }).cloned()
+        });
+        if let Some(note) = hit_existing_note {
+            if let Some(b) = &mut self.book {
+                b.annot.viewing_note = Some((page, note));
+            }
+            return true;
+        }
+
+        if let Some(b) = &mut self.book {
+            b.annot.selected = None;
+        }
+        false
+    }
+
+    fn annot_drag_to(&mut self, x: f32, y: f32) {
+        let Some((page, _, _, _, _, pt)) = self.pdf_hit_page(x, y) else { return };
+        let Some(b) = &mut self.book else { return };
+        let Some(draft) = &mut b.annot.draft else { return };
+        match draft {
+            AnnotDraft::TextMarkup { page: dp, end, .. } if *dp == page => *end = pt,
+            AnnotDraft::Ink { page: dp, pts } if *dp == page => {
+                if pts.last().is_none_or(|&(lx, ly)| (lx - pt.0).hypot(ly - pt.1) > 1.2) {
+                    pts.push(pt);
+                }
+            }
+            AnnotDraft::Shape { page: dp, to, .. } if *dp == page => *to = pt,
+            AnnotDraft::MoveAnnot { page: dp, index, last } if *dp == page => {
+                let (dx, dy) = (pt.0 - last.0, pt.1 - last.1);
+                *last = pt;
+                if let Some(ann) = b.annot.per_page.get_mut(&page).and_then(|l| l.get_mut(*index)) {
+                    ann.translate(dx, dy);
+                    b.dirty = true;
+                }
+            }
+            AnnotDraft::ResizeRect { page: dp, index, anchor } if *dp == page => {
+                let (ax, ay) = *anchor;
+                let new_r = corpeti_core::geom::Rect::new(
+                    ax.min(pt.0),
+                    ay.min(pt.1),
+                    ax.max(pt.0).max(ax.min(pt.0) + 18.0),
+                    ay.max(pt.1).max(ay.min(pt.1) + 14.0),
+                );
+                if let Some(ann) = b.annot.per_page.get_mut(&page).and_then(|l| l.get_mut(*index)) {
+                    match ann {
+                        Annotation::Signature { rect, .. }
+                        | Annotation::RectShape { rect, .. }
+                        | Annotation::CircleShape { rect, .. }
+                        | Annotation::FreeText { rect, .. } => {
+                            *rect = new_r;
+                            b.dirty = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn annot_finish_drag(&mut self) {
+        let mut changed = false;
+        if let Some(b) = &mut self.book {
+            let Some(draft) = b.annot.draft.take() else { return };
+            let color = b.annot.color();
+            let width = b.annot.stroke_width;
+            let tool = b.annot.tool;
+            match draft {
+                AnnotDraft::TextMarkup { page, start, end } => {
+                    let r = corpeti_core::geom::Rect::new(
+                        start.0.min(end.0),
+                        start.1.min(end.1),
+                        start.0.max(end.0),
+                        start.1.max(end.1),
+                    );
+                    if r.width() > 3.0 || r.height() > 3.0 {
+                        // Snap to real PDF PageText glyph quads inside the drag region when available
+                        let mut quads = Vec::new();
+                        if let (Some(ptxt), Some(entry)) = (b.pool.text(page), b.pages.get(page)) {
+                            if let Some(doc) = &entry.doc {
+                                if let Ok(page_obj) = doc.pages.page(doc, entry.page) {
+                                    let rot = (page_obj.rotate + entry.rotate_delta).rem_euclid(360);
+                                    let crop = page_obj.crop_box;
+                                    let (pw, ph) = if rot.rem_euclid(180) == 90 {
+                                        (crop.height(), crop.width())
+                                    } else {
+                                        (crop.width(), crop.height())
+                                    };
+                                    let to_disp = |ux: f64, uy: f64| -> (f32, f32) {
+                                        let u = (ux - crop.x0) / crop.width().max(1e-3);
+                                        let v = (uy - crop.y0) / crop.height().max(1e-3);
+                                        let (nx, ny) = match rot.rem_euclid(360) {
+                                            90 => (1.0 - v, 1.0 - u),
+                                            180 => (1.0 - u, v),
+                                            270 => (v, u),
+                                            _ => (u, 1.0 - v),
+                                        };
+                                        ((nx * pw) as f32, (ny * ph) as f32)
+                                    };
+                                    let (p0x, p0y) = to_disp(r.x0, r.y0);
+                                    let (p1x, p1y) = to_disp(r.x1, r.y1);
+                                    let (dl, dt, dr, db) = (p0x.min(p1x), p0y.min(p1y), p0x.max(p1x), p0y.max(p1y));
+                                    let mut first = None;
+                                    let mut last = None;
+                                    for (i, ch) in ptxt.chars.iter().enumerate() {
+                                        let [cl, ct, cr, cb] = ch.rect;
+                                        if cr >= dl && cl <= dr && cb >= dt && ct <= db {
+                                            if first.is_none() {
+                                                first = Some(i);
+                                            }
+                                            last = Some(i + 1);
+                                        }
+                                    }
+                                    if let (Some(a), Some(z)) = (first, last) {
+                                        let boxes = ptxt.boxes(a..z);
+                                        quads = annot_ui::text_boxes_to_quads(&boxes, crop, rot);
+                                    }
+                                }
+                            }
+                        }
+                        if quads.is_empty() {
+                            let h = r.height().max(12.0);
+                            let y0 = if r.height() < 12.0 { r.y0 - (h - r.height()) * 0.5 } else { r.y0 };
+                            let y1 = y0 + h;
+                            quads.push([r.x0, y1, r.x1, y1, r.x0, y0, r.x1, y0]);
+                        }
+                        b.annot.push_undo();
+                        let ann = match tool {
+                            AnnotTool::Underline => Annotation::Underline { quads, color, note: String::new() },
+                            AnnotTool::StrikeOut => Annotation::StrikeOut { quads, color, note: String::new() },
+                            _ => Annotation::Highlight { quads, color, opacity: 0.42, note: String::new() },
+                        };
+                        let list = b.annot.per_page.entry(page).or_default();
+                        let idx = list.len();
+                        list.push(ann);
+                        b.annot.selected = Some((page, idx));
+                        b.dirty = true;
+                        changed = true;
+                    }
+                }
+                AnnotDraft::Ink { page, pts } => {
+                    if pts.len() >= 2 {
+                        b.annot.push_undo();
+                        let list = b.annot.per_page.entry(page).or_default();
+                        let idx = list.len();
+                        list.push(Annotation::Ink { strokes: vec![pts], color, width, opacity: 1.0 });
+                        b.annot.selected = Some((page, idx));
+                        b.dirty = true;
+                        changed = true;
+                    }
+                }
+                AnnotDraft::Shape { page, from, to } => {
+                    if (to.0 - from.0).hypot(to.1 - from.1) > 4.0 {
+                        let r = corpeti_core::geom::Rect::new(
+                            from.0.min(to.0),
+                            from.1.min(to.1),
+                            from.0.max(to.0),
+                            from.1.max(to.1),
+                        );
+                        b.annot.push_undo();
+                        let ann = match tool {
+                            AnnotTool::Arrow => Annotation::Arrow { from, to, color, width },
+                            AnnotTool::Circle => Annotation::CircleShape { rect: r, color, width, fill: None },
+                            _ => Annotation::RectShape { rect: r, color, width, fill: None },
+                        };
+                        let list = b.annot.per_page.entry(page).or_default();
+                        let idx = list.len();
+                        list.push(ann);
+                        b.annot.selected = Some((page, idx));
+                        b.dirty = true;
+                        changed = true;
+                    }
+                }
+                AnnotDraft::MoveAnnot { .. } | AnnotDraft::ResizeRect { .. } => {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.bar_cache = None;
+        }
+    }
+
+    fn handle_annot_or_form_key(&mut self, key: &Key, text: Option<&str>) -> bool {
+        let Some(b) = &mut self.book else { return false };
+        let named = match key {
+            Key::Named(n) => Some(*n),
+            _ => None,
+        };
+        let typed = text.filter(|_| !self.ctrl && !self.alt).unwrap_or("");
+
+        // 1) Signature Pad modal open
+        if b.annot.sign_pad.is_some() {
+            if named == Some(NamedKey::Escape) {
+                b.annot.sign_pad = None;
+                b.annot.tool = AnnotTool::Select;
+            }
+            return true;
+        }
+
+        // 2) Active Sticky Note or FreeText editor
+        if let Some(ed) = &mut b.annot.note_edit {
+            match named {
+                Some(NamedKey::Escape) => {
+                    b.annot.commit_note_edit();
+                }
+                Some(NamedKey::Enter) if !self.shift => {
+                    b.annot.commit_note_edit();
+                }
+                Some(NamedKey::Enter) => {
+                    ed.text.push('\n');
+                }
+                Some(NamedKey::Backspace) => {
+                    let _ = ed.text.pop();
+                }
+                _ if !typed.is_empty() && !typed.chars().any(|c| c.is_control()) => {
+                    ed.text.push_str(typed);
+                }
+                _ => return false,
+            }
+            // Live mirror text into the annotation so FreeText shows live on the page!
+            if let Some(ed) = &b.annot.note_edit {
+                if let Some(ann) = b.annot.per_page.get_mut(&ed.page).and_then(|l| l.get_mut(ed.index)) {
+                    match ann {
+                        Annotation::StickyNote { text: t, .. } | Annotation::FreeText { text: t, .. } => {
+                            *t = ed.text.clone();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            b.dirty = true;
+            return true;
+        }
+
+        // 3) Active AcroForm text editor or Choice dropdown
+        if let Some(af) = &mut b.annot.active_form {
+            match af {
+                ActiveFormEdit::Text { text: val, multiline, .. } => match named {
+                    Some(NamedKey::Escape) => {
+                        b.annot.active_form = None;
+                    }
+                    Some(NamedKey::Enter) if !*multiline || !self.shift => {
+                        b.annot.commit_form_edit();
+                        b.dirty = true;
+                        self.bar_cache = None;
+                    }
+                    Some(NamedKey::Enter) => {
+                        val.push('\n');
+                    }
+                    Some(NamedKey::Backspace) => {
+                        let _ = val.pop();
+                    }
+                    _ if !typed.is_empty() && !typed.chars().any(|c| c.is_control()) => {
+                        val.push_str(typed);
+                    }
+                    _ => return false,
+                },
+                ActiveFormEdit::Choice { .. } => {
+                    if named == Some(NamedKey::Escape) {
+                        b.annot.active_form = None;
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // 4) Annotation shortcuts when Annotation toolbar is open (or an annotation is selected)
+        if b.annot.viewing_note.is_some() && named == Some(NamedKey::Escape) {
+            b.annot.viewing_note = None;
+            return true;
+        }
+        if b.annot.selected.is_some() && matches!(named, Some(NamedKey::Delete | NamedKey::Backspace)) {
+            if b.annot.delete_selected() {
+                b.dirty = b.annot.has_changes() || !b.undo.is_empty();
+                self.bar_cache = None;
+                self.show_toast("Deleted annotation");
+                return true;
+            }
+        }
+        if b.annot.open && !self.ctrl && !self.alt {
+            if named == Some(NamedKey::Escape) {
+                if b.annot.placing_sig.is_some() || b.annot.tool != AnnotTool::Select {
+                    b.annot.placing_sig = None;
+                    b.annot.tool = AnnotTool::Select;
+                } else {
+                    b.annot.open = false;
+                    b.annot.selected = None;
+                    self.bar_cache = None;
+                }
+                return true;
+            }
+            if let Key::Character(c) = key {
+                let picked = match c.to_lowercase().as_str() {
+                    "h" => Some(AnnotTool::Highlight),
+                    "u" => Some(AnnotTool::Underline),
+                    "s" => Some(AnnotTool::StrikeOut),
+                    "n" => Some(AnnotTool::Note),
+                    "t" => Some(AnnotTool::FreeText),
+                    "p" => Some(AnnotTool::Ink),
+                    "a" => Some(AnnotTool::Arrow),
+                    "r" => Some(AnnotTool::Rect),
+                    "o" => Some(AnnotTool::Circle),
+                    "g" => Some(AnnotTool::Sign),
+                    _ => None,
+                };
+                if let Some(t) = picked {
+                    b.annot.tool = t;
+                    b.annot.placing_sig = None;
+                    if t == AnnotTool::Sign {
+                        b.annot.ensure_sigs_loaded();
+                        b.annot.sign_pad = Some(SignPadState::default());
+                    }
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn draw_xref_preview(&mut self, f: &mut Frame, now: Instant) {
+        let Some(xh) = self.xref_hover else { return };
+        let delay = if self.eager { Duration::ZERO } else { Duration::from_millis(200) };
+        if now < xh.since + delay {
+            return;
+        }
+        let req = PreviewReq {
+            page: xh.target_page,
+            focus_y_milli: xh.focus_y_milli,
+            width: (440.0 * self.k).round().clamp(160.0, 960.0) as u32,
+            height: (248.0 * self.k).round().clamp(100.0, 560.0) as u32,
+        };
+        let shot = self.book.as_ref().and_then(|b| b.pool.preview(req));
+        let (w, h) = self.logical();
+        let hdr_h = 26.0f32;
+        let card_w = shot.as_ref().map_or(440.0, |s| (s.w as f32 / self.k).clamp(240.0, 460.0)) + 2.0;
+        let body_h = shot.as_ref().map_or(248.0, |s| (s.h as f32 / self.k).clamp(110.0, 260.0));
+        let card_h = hdr_h + body_h + 2.0;
+
+        // Place neatly above or below the hovered link without clipping off the window
+        let x = (xh.anchor.0 - card_w * 0.35).clamp(self.side() + 10.0, (w - card_w - 10.0).max(10.0));
+        let above = xh.anchor.1 - card_h - 18.0;
+        let below = xh.anchor.1 + 20.0;
+        let y = if below + card_h <= h - 14.0 {
+            below
+        } else if above >= self.header() + 8.0 {
+            above
+        } else {
+            (h - card_h - 14.0).max(self.header() + 8.0)
+        };
+        let card = Area::new(x, y, card_w, card_h);
+
+        let mut p = Painter::new(card, self.k, self.fonts);
+        p.rect(card, 9.0, EDGE, 0.98);
+        p.rect(Area::new(card.x + 1.0, card.y + 1.0, card.w - 2.0, hdr_h), 8.0, BAR, 1.0);
+        p.text_styled(
+            Style::Bold,
+            &format!("Page {}", xh.target_page + 1),
+            card.x + 10.0,
+            card.y + 17.5,
+            11.8,
+            ACCENT,
+        );
+        p.text("•  Click to jump", card.x + 68.0, card.y + 17.5, 11.2, DIM);
+        p.rect(Area::new(card.x + 1.0, card.y + hdr_h, card.w - 2.0, 1.0), 0.0, RAISED, 0.95);
+        if shot.is_none() {
+            let body = Area::new(card.x + 1.0, card.y + 1.0 + hdr_h, card.w - 2.0, body_h);
+            p.rect(body, 0.0, [0xf6, 0xf6, 0xf4], 1.0);
+            p.label("Loading preview…", body, 12.0, [0x66, 0x67, 0x6c]);
+        }
+        p.stroke_rect(card, 9.0, 1.2, ACCENT, 0.72);
+        f.over(&p.pix, (card.x * self.k).round() as i32, (card.y * self.k).round() as i32);
+
+        if let Some(s) = shot {
+            let dst_x = ((card.x + 1.0) * self.k).round() as i32;
+            let dst_y = ((card.y + 1.0 + hdr_h) * self.k).round() as i32;
+            let dst_w = s.w as i32;
+            let dst_h = s.h as i32;
+            if let Some([x0, y0, x1, y1]) = f.clip([dst_x, dst_y, dst_w, dst_h]) {
+                for py in y0..y1 {
+                    let sy = (py as i32 - dst_y) as usize;
+                    let src_row = sy * s.w as usize;
+                    let dst_row = py * f.w;
+                    let sx0 = (x0 as i32 - dst_x) as usize;
+                    let n = x1 - x0;
+                    f.px[dst_row + x0..dst_row + x1].copy_from_slice(&s.px[src_row + sx0..src_row + sx0 + n]);
+                }
+            }
+            // Subtle amber indicator bar on the left edge showing the exact anchor y-line
+            let mark_y = dst_y + (s.marker_y * dst_h as f32).round() as i32;
+            let bar_h = (18.0 * self.k).round() as i32;
+            f.fill([dst_x, (mark_y - bar_h / 2).max(dst_y), (3.0 * self.k).round().max(3.0) as i32, bar_h.min(dst_h)], pack(ACCENT));
+        }
+    }
+
+    fn draw_annot_overlays(&mut self, f: &mut Frame) {
+        let (w, h) = self.logical();
+        let k = self.k;
+        let pointer = self.pointer;
+
+        // 1) Active Sticky Note popup editor
+        let note_edit = self.book.as_ref().and_then(|b| b.annot.note_edit.clone());
+        if let Some(ed) = note_edit.filter(|e| !e.is_freetext) {
+            if let Some((placed, crop, rot, pane)) = self.pdf_page_screen_info(ed.page) {
+                let anchor = self
+                    .book
+                    .as_ref()
+                    .and_then(|b| b.annot.per_page.get(&ed.page)?.get(ed.index))
+                    .map(|ann| {
+                        let r = ann.bounds();
+                        annot_ui::page_pt_to_screen(&placed, crop, rot, pane, k, r.x1, r.y1)
+                    })
+                    .unwrap_or((w * 0.5, h * 0.4));
+                let full = Area::new(0.0, 0.0, w, h);
+                let mut p = Painter::new(full, k, self.fonts);
+                annot_ui::draw_note_popup(&mut p, anchor, w, h, "Sticky Note", &ed.text, true);
+                f.over(&p.pix, 0, 0);
+            }
+        }
+
+        // 2) Existing PDF Sticky Note read-only popup
+        let viewing = self.book.as_ref().and_then(|b| b.annot.viewing_note.clone());
+        if let Some((page, note)) = viewing {
+            if let Some((placed, crop, rot, pane)) = self.pdf_page_screen_info(page) {
+                let anchor = annot_ui::page_pt_to_screen(&placed, crop, rot, pane, k, note.rect.x1, note.rect.y1);
+                let title = if note.author.is_empty() { "Note".to_string() } else { format!("Note — {}", note.author) };
+                let full = Area::new(0.0, 0.0, w, h);
+                let mut p = Painter::new(full, k, self.fonts);
+                annot_ui::draw_note_popup(&mut p, anchor, w, h, &title, &note.text, false);
+                f.over(&p.pix, 0, 0);
+            }
+        }
+
+        // 3) Active AcroForm Choice dropdown menu
+        let active_choice = self.book.as_ref().and_then(|b| match &b.annot.active_form {
+            Some(ActiveFormEdit::Choice { page, annot_index, options, selected }) => {
+                Some((*page, *annot_index, options.clone(), selected.clone()))
+            }
+            _ => None,
+        });
+        if let Some((page, aidx, options, selected)) = active_choice {
+            let frect = self
+                .book
+                .as_ref()
+                .and_then(|b| b.annot.form_fields.get(&page)?.iter().find(|f| f.annot_index == aidx).map(|f| f.rect));
+            if let (Some(rect), Some((placed, crop, rot, pane))) = (frect, self.pdf_page_screen_info(page)) {
+                let fa = annot_ui::page_rect_to_area(&placed, crop, rot, pane, k, rect);
+                let full = Area::new(0.0, 0.0, w, h);
+                let mut p = Painter::new(full, k, self.fonts);
+                annot_ui::draw_choice_dropdown(&mut p, fa, &options, &selected, pointer, w, h);
+                f.over(&p.pix, 0, 0);
+            }
+        }
+
+        // 4) Floating Annotation Toolbar (bottom-center pill)
+        if let Some(b) = &self.book {
+            if b.annot.open && b.annot.sign_pad.is_none() {
+                let hover = pointer.and_then(|(mx, my)| annot_ui::toolbar_hit(w, h, mx, my));
+                let full = Area::new(0.0, 0.0, w, h);
+                let mut p = Painter::new(full, k, self.fonts);
+                annot_ui::draw_toolbar(&mut p, w, h, &b.annot, hover);
+                f.over(&p.pix, 0, 0);
+            }
+        }
+
+        // 5) Signature Pad modal
+        if let Some(b) = &self.book {
+            if let Some(pad) = &b.annot.sign_pad {
+                let full = Area::new(0.0, 0.0, w, h);
+                let mut p = Painter::new(full, k, self.fonts);
+                annot_ui::draw_sign_pad(&mut p, w, h, pad, &b.annot.saved_sigs, pointer);
+                f.over(&p.pix, 0, 0);
+            }
+        }
+    }
 }
 
 fn make_plan_sizer(plan: Arc<RwLock<Vec<PageEntry>>>) -> Box<dyn Fn(usize) -> (f64, f64)> {
     Box::new(move |idx| {
         let entry = plan.read().get(idx).cloned();
-        let (w, h) = entry
-            .and_then(|e| {
-                let mut p = e.doc.pages.page(&e.doc, e.page).ok()?;
-                p.rotate = (p.rotate + e.rotate_delta).rem_euclid(360);
-                Some(p.size())
-            })
-            .unwrap_or((612.0, 792.0));
+        let (w, h) = entry.map_or((612.0, 792.0), |e| e.size_pt());
         let ok = |v: f64| if v.is_finite() { v.clamp(1.0, 1e6) } else { 612.0 };
         (ok(w), ok(h))
     })

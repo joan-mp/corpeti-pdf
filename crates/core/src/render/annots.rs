@@ -220,7 +220,7 @@ impl Annot<'_> {
                     b"Ink" => self.get("InkList")?.as_array()?.iter().filter_map(|l| self.nums_of(&self.doc.resolve(l))).collect(),
                     _ => vec![self.nums("Vertices")?],
                 };
-                for l in lists {
+                for l in &lists {
                     for (i, p) in l.as_chunks::<2>().0.iter().enumerate() {
                         let _ = writeln!(s, "{} {} {}", p[0], p[1], if i == 0 { "m" } else { "l" });
                     }
@@ -230,7 +230,47 @@ impl Annot<'_> {
                         _ => "S\n",
                     };
                 }
+                if sub == b"Line" {
+                    if let (Some(le), Some(pts)) = (
+                        self.get("LE").and_then(|o| o.as_array().map(|a| a.to_vec())),
+                        lists.first().filter(|p| p.len() >= 4),
+                    ) {
+                        let draw_head = |s: &mut String, tip: (f64, f64), tail: (f64, f64), closed: bool| {
+                            let (dx, dy) = (tip.0 - tail.0, tip.1 - tail.1);
+                            let len = dx.hypot(dy);
+                            if len > 1e-3 {
+                                let (ux, uy) = (dx / len, dy / len);
+                                let hl = (w * 5.0).clamp(7.0, len * 0.45);
+                                let hw = hl * 0.5;
+                                let (bx, by) = (tip.0 - ux * hl, tip.1 - uy * hl);
+                                let (px, py) = (-uy * hw, ux * hw);
+                                if closed {
+                                    let _ = writeln!(s, "{} {} m {} {} l {} {} l h f", tip.0, tip.1, bx + px, by + py, bx - px, by - py);
+                                } else {
+                                    let _ = writeln!(s, "{} {} m {} {} l {} {} l S", bx + px, by + py, tip.0, tip.1, bx - px, by - py);
+                                }
+                            }
+                        };
+                        if let Some(fill_c) = self.color(c.clone(), false) {
+                            s += &fill_c;
+                        }
+                        if let Some(end0) = le.first().and_then(|o| self.doc.resolve(o).as_name().map(|n| n.to_vec())) {
+                            if matches!(end0.as_slice(), b"ClosedArrow" | b"OpenArrow") {
+                                draw_head(&mut s, (pts[0], pts[1]), (pts[2], pts[3]), end0.as_slice() == b"ClosedArrow");
+                            }
+                        }
+                        if let Some(end1) = le.get(1).and_then(|o| self.doc.resolve(o).as_name().map(|n| n.to_vec())) {
+                            if matches!(end1.as_slice(), b"ClosedArrow" | b"OpenArrow") {
+                                draw_head(&mut s, (pts[2], pts[3]), (pts[0], pts[1]), end1.as_slice() == b"ClosedArrow");
+                            }
+                        }
+                    }
+                }
                 s.insert_str(0, &fill.unwrap_or_default());
+            }
+            b"Text" => {
+                let fill = self.color(c.or(Some(vec![0.96, 0.78, 0.28])), false)?;
+                let _ = writeln!(s, "{fill} 0.25 0.22 0.18 RG 1 w {} {} {} {} re B", r.x0 + 1.0, r.y0 + 1.0, (r.width() - 2.0).max(4.0), (r.height() - 2.0).max(4.0));
             }
             b"Link" => {
                 // No border unless the file asks for one.
