@@ -38,6 +38,16 @@ struct Cost {
     by_pixels: Option<bool>,
 }
 
+/// Rendered low-res page thumbnail (`0x00RRGGBB`), cached in LRU order.
+pub struct Thumb {
+    pub page: usize,
+    pub w: u32,
+    pub h: u32,
+    pub max_w: u32,
+    pub max_h: u32,
+    pub px: Vec<u32>,
+}
+
 #[derive(Default)]
 struct State {
     wants: Vec<(Key, (i32, i32))>,
@@ -49,6 +59,10 @@ struct State {
     costs: HashMap<usize, Cost>,
     texts: HashMap<usize, Arc<PageText>>,
     text_wants: Vec<usize>,
+    /// Thumbnail requests: `(page, max_w, max_h)` in priority order.
+    thumb_wants: Vec<(usize, u32, u32)>,
+    thumb_running: Option<(usize, Cancel)>,
+    thumbs: Vec<Arc<Thumb>>,
     closed: bool,
 }
 
@@ -85,6 +99,8 @@ const WORKERS: usize = 3;
 const SEARCHERS: usize = 4;
 /// Pages whose text is kept.
 const TEXTS: usize = 64;
+/// Maximum cached sidebar thumbnails (LRU).
+const THUMBS: usize = 256;
 /// Pages kept after they go out of sight.
 const SPARE: usize = 64 << 20;
 /// After that long with nothing to draw, memory is given back.
@@ -107,6 +123,8 @@ impl Pool {
         }
         let t = s.clone();
         let _ = std::thread::Builder::new().name("text".into()).stack_size(64 << 20).spawn(move || t.read());
+        let th = s.clone();
+        let _ = std::thread::Builder::new().name("thumb".into()).stack_size(64 << 20).spawn(move || th.render_thumbs());
         Pool(s)
     }
 
@@ -254,6 +272,42 @@ impl Pool {
         s.shots.iter().filter(|t| t.key.page == page && t.key.scale == scale && !t.px.is_empty()).cloned().collect()
     }
 
+    /// Set which page thumbnails are visible in the sidebar (empty stops thumbnail work).
+    pub fn want_thumbs(&self, pages: Vec<usize>, max_w: u32, max_h: u32) {
+        let wants: Vec<(usize, u32, u32)> = pages.into_iter().map(|p| (p, max_w, max_h)).collect();
+        let mut s = self.0.state.lock();
+        if s.thumb_wants == wants {
+            return;
+        }
+        if let Some((pg, cancel)) = &s.thumb_running {
+            if !wants.iter().any(|w| w.0 == *pg) {
+                cancel.set();
+            }
+        }
+        s.thumb_wants = wants;
+        drop(s);
+        self.0.work.notify_all();
+    }
+
+    /// Fetch a rendered thumbnail for `page` if cached.
+    pub fn thumb(&self, page: usize, max_w: u32, max_h: u32) -> Option<Arc<Thumb>> {
+        let s = self.0.state.lock();
+        s.thumbs
+            .iter()
+            .rev()
+            .find(|t| t.page == page && t.max_w == max_w && t.max_h == max_h)
+            .cloned()
+    }
+
+    /// Whether all requested thumbnails are finished.
+    pub fn thumbs_idle(&self) -> bool {
+        let s = self.0.state.lock();
+        s.thumb_running.is_none()
+            && s.thumb_wants
+                .iter()
+                .all(|&(p, mw, mh)| s.thumbs.iter().any(|t| t.page == p && t.max_w == mw && t.max_h == mh))
+    }
+
     /// Whether everything wanted is there.
     pub fn idle(&self) -> bool {
         let s = self.0.state.lock();
@@ -266,7 +320,11 @@ impl Pool {
         for r in &s.running {
             r.cancel.set();
         }
+        if let Some((_, c)) = &s.thumb_running {
+            c.set();
+        }
         s.shots.clear();
+        s.thumbs.clear();
         s.texts.clear();
         self.0.renderer.set_layers(overrides);
         drop(s);
@@ -279,6 +337,9 @@ impl Drop for Pool {
         let mut s = self.0.state.lock();
         s.closed = true;
         s.running.iter().for_each(|r| r.cancel.set());
+        if let Some((_, c)) = &s.thumb_running {
+            c.set();
+        }
         drop(s);
         self.0.work.notify_all();
     }
@@ -466,6 +527,58 @@ impl Shared {
         let m = page_matrix(&page, key.scale).0.then(&Matrix::translate(-x as f64, -y as f64));
         let img = self.renderer.render_with(&page, m, w as u32, h as u32, cancel)?;
         Some(img.pixmap.data().as_chunks::<4>().0.iter().map(|p| u32::from_be_bytes(*p) >> 8).collect())
+    }
+
+    /// Dedicated low-footprint worker that renders only visible sidebar thumbnails.
+    fn render_thumbs(&self) {
+        loop {
+            let mut s = self.state.lock();
+            let job = loop {
+                if s.closed {
+                    return;
+                }
+                let next = s.thumb_wants.iter().copied().find(|&(p, mw, mh)| {
+                    !s.thumbs.iter().any(|t| t.page == p && t.max_w == mw && t.max_h == mh)
+                });
+                if let Some(req) = next {
+                    let cancel = Cancel::default();
+                    s.thumb_running = Some((req.0, cancel.clone()));
+                    break (req, cancel);
+                }
+                self.work.wait(&mut s);
+            };
+            drop(s);
+            let ((page_idx, max_w, max_h), cancel) = job;
+            let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let doc = &self.renderer.doc;
+                let page = doc.pages.page(doc, page_idx).ok()?;
+                let (pw, ph) = page.size();
+                if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
+                    return None;
+                }
+                let scale = (max_w as f64 / pw).min(max_h as f64 / ph).clamp(1e-4, 4.0);
+                let (m, w, h) = page_matrix(&page, scale);
+                let (w, h) = (w.clamp(1, max_w.max(1)), h.clamp(1, max_h.max(1)));
+                let img = self.renderer.render_with(&page, m, w, h, &cancel)?;
+                let px: Vec<u32> = img.pixmap.data().as_chunks::<4>().0.iter().map(|p| u32::from_be_bytes(*p) >> 8).collect();
+                Some((w, h, px))
+            }))
+            .ok()
+            .flatten();
+
+            let mut s = self.state.lock();
+            s.thumb_running = None;
+            if !cancel.is_set() {
+                let (w, h, px) = rendered.unwrap_or((1, 1, Vec::new()));
+                s.thumbs.retain(|t| !(t.page == page_idx && t.max_w == max_w && t.max_h == max_h));
+                s.thumbs.push(Arc::new(Thumb { page: page_idx, w, h, max_w, max_h, px }));
+                if s.thumbs.len() > THUMBS {
+                    s.thumbs.remove(0);
+                }
+                drop(s);
+                (self.wake)();
+            }
+        }
     }
 }
 

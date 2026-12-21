@@ -5,7 +5,7 @@ use crate::fling::{reach, Fling};
 use crate::markdown::{self, Block, FindHit, MdLayout};
 use crate::paint::*;
 use crate::pinch::Pinch;
-use crate::pool::{Boxes, Key as Part, Pool, Shot};
+use crate::pool::{Boxes, Key as Part, Pool, Shot, Thumb};
 use crate::recent::{Recent, Seen};
 use crate::view::{Fit, Placed, Spot, View};
 use corpeti_core::nav::{self, Link, OutlineItem, Target};
@@ -83,6 +83,7 @@ enum Button {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SideTab {
+    Pages,
     Outline,
     Layers,
 }
@@ -260,7 +261,7 @@ struct SideLook {
     items: usize,
     seq: u64,
     tab: SideTab,
-    both_tabs: bool,
+    tab_count: usize,
     layers_hash: u64,
 }
 
@@ -281,6 +282,7 @@ pub struct App {
     sidebar: bool,
     side_tab: SideTab,
     side_scroll: f32,
+    last_thumb_page: Option<usize>,
     pub fullscreen: bool,
     pub maximized: bool,
     /// The header of a fullscreen window, while the pointer is at the top.
@@ -317,6 +319,7 @@ const SIDEBAR: f32 = 288.0;
 const SIDE_TABS: f32 = 34.0;
 const LAYER_HDR: f32 = 28.0;
 const ROW: f32 = 30.0;
+const THUMB_ROW: f32 = 192.0;
 const EDGE_GRAB: f32 = 6.0;
 const BAR_GRAB: f32 = 14.0;
 /// Pages up to this many pixels are drawn whole.
@@ -344,6 +347,7 @@ impl App {
             sidebar: false,
             side_tab: SideTab::Outline,
             side_scroll: 0.0,
+            last_thumb_page: None,
             fullscreen: false,
             maximized: false,
             reveal: false,
@@ -550,9 +554,7 @@ impl App {
                 if let Some(b) = &mut self.book {
                     b.open = items.iter().enumerate().filter(|(_, i)| i.open).map(|(n, _)| n).collect();
                     b.outline = items;
-                    if b.outline.is_empty() && b.layers.iter().any(|l| l.id.is_some()) {
-                        self.side_tab = SideTab::Layers;
-                    }
+                    self.side_cache = None;
                 }
             }
             Event::Below { id, items, .. } => {
@@ -624,7 +626,8 @@ impl App {
             find: None,
         });
         self.side_scroll = 0.0;
-        self.side_tab = if has_layers { SideTab::Layers } else { SideTab::Outline };
+        self.last_thumb_page = None;
+        self.side_tab = if has_layers { SideTab::Layers } else { SideTab::Pages };
         self.layout();
         if let (Some(s), Some(b)) = (seen, &mut self.book) {
             if s.fit == Fit::Free {
@@ -716,27 +719,60 @@ impl App {
         self.book.as_ref().is_some_and(|b| b.layers.iter().any(|l| l.id.is_some()))
     }
 
+    fn side_tabs(&self) -> Vec<(SideTab, &'static str)> {
+        if self.book.is_some() {
+            let mut tabs = vec![(SideTab::Pages, "Pages")];
+            if self.has_outline() {
+                tabs.push((SideTab::Outline, "Contents"));
+            }
+            if self.has_layers() {
+                tabs.push((SideTab::Layers, "Layers"));
+            }
+            tabs
+        } else if self.has_outline() {
+            vec![(SideTab::Outline, "Contents")]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn has_side_content(&self) -> bool {
-        self.has_outline() || self.has_layers()
+        self.book.is_some() || self.has_outline()
     }
 
     fn active_side_tab(&self) -> SideTab {
-        match (self.has_outline(), self.has_layers()) {
-            (true, true) => self.side_tab,
-            (false, true) => SideTab::Layers,
-            _ => SideTab::Outline,
+        let tabs = self.side_tabs();
+        if tabs.iter().any(|(t, _)| *t == self.side_tab) {
+            self.side_tab
+        } else {
+            tabs.first().map_or(SideTab::Outline, |&(t, _)| t)
         }
     }
 
     fn side_content_top(&self) -> f32 {
         let mut y = self.header();
-        if self.has_outline() && self.has_layers() {
+        if self.side_tabs().len() > 1 {
             y += SIDE_TABS;
         }
         if self.active_side_tab() == SideTab::Layers {
             y += LAYER_HDR;
         }
         y + 6.0
+    }
+
+    fn side_row_height(&self) -> f32 {
+        if self.active_side_tab() == SideTab::Pages { THUMB_ROW } else { ROW }
+    }
+
+    fn scroll_thumbs_to_current(&mut self) {
+        if self.active_side_tab() != SideTab::Pages {
+            return;
+        }
+        let Some(b) = &self.book else { return };
+        let view_h = (self.logical().1 - self.side_content_top()).max(THUMB_ROW);
+        let most = (b.view.count as f32 * THUMB_ROW + 12.0 - view_h).max(0.0);
+        let target = b.view.current() as f32 * THUMB_ROW - (view_h - THUMB_ROW) * 0.5;
+        self.side_scroll = target.clamp(0.0, most);
     }
 
     fn side(&self) -> f32 {
@@ -879,6 +915,7 @@ impl App {
             return self.md.as_ref().map_or(0, |m| m.blocks.iter().filter(|b| matches!(b, Block::Heading { .. })).count());
         }
         match self.active_side_tab() {
+            SideTab::Pages => self.book.as_ref().map_or(0, |b| b.view.count),
             SideTab::Outline => self.rows().len(),
             SideTab::Layers => self.book.as_ref().map_or(0, |b| b.layers.len()),
         }
@@ -886,7 +923,8 @@ impl App {
 
     fn row_at(&self, x: f32, y: f32) -> Option<usize> {
         let top = self.side_content_top();
-        (x < self.side() && y >= top).then(|| ((y - top + self.side_scroll) / ROW) as usize).filter(|&r| r < self.side_row_count())
+        let rh = self.side_row_height();
+        (x < self.side() && y >= top).then(|| ((y - top + self.side_scroll) / rh) as usize).filter(|&r| r < self.side_row_count())
     }
 
     /// Start screen action buttons (`Open File`, `New Markdown`) and recent files list.
@@ -948,7 +986,8 @@ impl App {
         let (px, py) = if touchpad { (dx, dy) } else { (dx * 64.0 * k, dy * 64.0 * k) };
         if let Some((x, y)) = self.pointer {
             if x < self.side() && y > self.header() {
-                let most = (self.side_row_count() as f32 * ROW + 12.0 - (self.logical().1 - self.side_content_top())).max(0.0);
+                let rh = self.side_row_height();
+                let most = (self.side_row_count() as f32 * rh + 12.0 - (self.logical().1 - self.side_content_top())).max(0.0);
                 let times = if touchpad { reach((self.logical().1 - self.header()) as f64) } else { 1.0 };
                 self.side_scroll = (self.side_scroll - (py * times) as f32 / self.k).clamp(0.0, most);
                 return;
@@ -1614,19 +1653,33 @@ impl App {
         }
         if x < self.side() {
             let side_w = self.side();
-            // Sidebar tab strip click when both Outline and Layers exist
-            if self.has_outline() && self.has_layers() && y >= self.header() && y < self.header() + SIDE_TABS {
-                let next = if x < side_w * 0.5 { SideTab::Outline } else { SideTab::Layers };
+            let tabs = self.side_tabs();
+            // Sidebar tab strip click when 2+ tabs exist (Pages / Contents / Layers)
+            if tabs.len() > 1 && y >= self.header() && y < self.header() + SIDE_TABS {
+                let idx = (((x - 6.0) / (side_w - 12.0).max(1.0)) * tabs.len() as f32)
+                    .floor()
+                    .clamp(0.0, (tabs.len() - 1) as f32) as usize;
+                let next = tabs[idx].0;
                 if next != self.side_tab {
                     self.side_tab = next;
                     self.side_scroll = 0.0;
                     self.side_cache = None;
+                    if next == SideTab::Pages {
+                        self.scroll_thumbs_to_current();
+                    }
+                }
+                return;
+            }
+            // Page thumbnail click -> jump to page
+            if self.active_side_tab() == SideTab::Pages {
+                if let Some(page) = self.row_at(x, y) {
+                    self.jump(|v| v.go_page(page));
                 }
                 return;
             }
             // Layers sub-header ("All" / "Reset") click
             if self.active_side_tab() == SideTab::Layers {
-                let hdr_y = self.header() + if self.has_outline() { SIDE_TABS } else { 0.0 };
+                let hdr_y = self.header() + if tabs.len() > 1 { SIDE_TABS } else { 0.0 };
                 if y >= hdr_y && y < hdr_y + LAYER_HDR {
                     let reset_a = Area::new(side_w - 50.0, hdr_y + 3.0, 42.0, LAYER_HDR - 6.0);
                     let all_a = Area::new(side_w - 86.0, hdr_y + 3.0, 32.0, LAYER_HDR - 6.0);
@@ -1839,6 +1892,9 @@ impl App {
         match b {
             Button::Outline => {
                 self.sidebar = !self.sidebar;
+                if self.sidebar && self.active_side_tab() == SideTab::Pages {
+                    self.scroll_thumbs_to_current();
+                }
                 self.layout();
             }
             Button::Open => self.choose(),
@@ -2449,11 +2505,63 @@ impl App {
         }
         b.parts = parts;
         b.pool.want(wants, in_sight);
+
+        // Request sidebar page thumbnails ONLY when the sidebar is open on the Pages tab.
+        let want_pages = self.sidebar && self.active_side_tab() == SideTab::Pages;
+        if want_pages {
+            if let Some(cur) = self.book.as_ref().map(|b| b.view.current()) {
+                let in_side = self.pointer.is_some_and(|(x, _)| x < self.side());
+                if self.last_thumb_page != Some(cur) {
+                    self.last_thumb_page = Some(cur);
+                    if !in_side {
+                        let view_h = (self.logical().1 - self.side_content_top()).max(THUMB_ROW);
+                        let count = self.book.as_ref().map_or(0, |b| b.view.count);
+                        let most = (count as f32 * THUMB_ROW + 12.0 - view_h).max(0.0);
+                        let slot_top = cur as f32 * THUMB_ROW;
+                        let slot_bot = slot_top + THUMB_ROW;
+                        if slot_top < self.side_scroll {
+                            self.side_scroll = slot_top.clamp(0.0, most);
+                        } else if slot_bot > self.side_scroll + view_h {
+                            self.side_scroll = (slot_bot - view_h).clamp(0.0, most);
+                        }
+                    }
+                }
+            }
+        }
+        let side_w = self.side();
+        let list_top = self.side_content_top();
+        let log_h = self.logical().1;
+        let k = self.k;
+        let side_scroll = self.side_scroll;
+        if let Some(b) = &self.book {
+            if want_pages && side_w > 0.0 && b.view.count > 0 {
+                let (_, _, mw_px, mh_px) = thumb_box(side_w, k);
+                let view_h = (log_h - list_top).max(THUMB_ROW);
+                let first = (side_scroll / THUMB_ROW).floor().max(0.0) as usize;
+                let last = (((side_scroll + view_h) / THUMB_ROW).ceil() as usize).min(b.view.count.saturating_sub(1));
+                let mut pages = Vec::with_capacity((last.saturating_sub(first) + 8).min(b.view.count));
+                for p in first..=last {
+                    pages.push(p);
+                }
+                for p in (last + 1)..=(last + 3).min(b.view.count.saturating_sub(1)) {
+                    pages.push(p);
+                }
+                for p in first.saturating_sub(2)..first {
+                    pages.push(p);
+                }
+                b.pool.want_thumbs(pages, mw_px, mh_px);
+            } else {
+                b.pool.want_thumbs(Vec::new(), 0, 0);
+            }
+        }
     }
 
     /// Whether the pages on screen are there at their best.
     pub fn settled(&self) -> bool {
-        self.opening.is_none() && self.motion.glide == 0.0 && self.book.as_ref().is_none_or(|b| b.pool.idle())
+        let thumbs_ok = !self.sidebar
+            || self.active_side_tab() != SideTab::Pages
+            || self.book.as_ref().is_none_or(|b| b.pool.thumbs_idle());
+        self.opening.is_none() && self.motion.glide == 0.0 && self.book.as_ref().is_none_or(|b| b.pool.idle()) && thumbs_ok
     }
 
     /// Draw the window. Returns whether to go on right away.
@@ -2881,8 +2989,10 @@ impl App {
             return self.wait(until);
         }
         let text = match b {
-            Button::Outline if !self.has_outline() && self.has_layers() => "Layers  F9",
-            Button::Outline if self.has_layers() => "Contents & Layers  F9",
+            Button::Outline if self.book.is_some() && self.has_outline() && self.has_layers() => "Pages, Contents & Layers  F9",
+            Button::Outline if self.book.is_some() && self.has_layers() => "Pages & Layers  F9",
+            Button::Outline if self.book.is_some() && self.has_outline() => "Pages & Contents  F9",
+            Button::Outline if self.book.is_some() => "Pages  F9",
             Button::Outline => "Contents  F9",
             Button::Open => "Open  Ctrl+O",
             Button::MdRead => "Read view  Ctrl+E",
@@ -2909,7 +3019,11 @@ impl App {
         let w = self.side();
         let (top, h) = (self.header(), self.logical().1);
         let tab = self.active_side_tab();
-        let both_tabs = self.has_outline() && self.has_layers();
+        let tabs = self.side_tabs();
+        if tab == SideTab::Pages {
+            self.draw_side_pages(f, w, top, h, &tabs);
+            return;
+        }
         let layers_hash = self.book.as_ref().map_or(0u64, |b| {
             b.layers.iter().enumerate().fold(b.layers.len() as u64, |acc, (i, l)| {
                 acc.wrapping_mul(1315423911).wrapping_add((l.visible as u64) << (i % 56))
@@ -2934,7 +3048,7 @@ impl App {
             items: item_count,
             seq: self.seq ^ (w as u64) << 32,
             tab,
-            both_tabs,
+            tab_count: tabs.len(),
             layers_hash,
         };
         if self.side_cache.as_ref().is_none_or(|c| c.0 != look) {
@@ -2943,19 +3057,10 @@ impl App {
             p.rect(all, 0.0, BAR, 1.0);
 
             let mut cur_y = top;
-            // Clean 2-tab strip when PDF has both Contents and Layers
-            if both_tabs {
-                let t1 = Area::new(6.0, cur_y + 4.0, (w - 14.0) * 0.5, SIDE_TABS - 8.0);
-                let t2 = Area::new(t1.x + t1.w + 2.0, cur_y + 4.0, (w - 14.0) * 0.5, SIDE_TABS - 8.0);
-                for (st, area, lbl) in [(SideTab::Outline, t1, "Contents"), (SideTab::Layers, t2, "Layers")] {
-                    let active = tab == st;
-                    if active {
-                        p.rect(area, 6.0, RAISED, 1.0);
-                    }
-                    p.label(lbl, area, 12.2, if active { ACCENT } else { DIM });
-                }
+            // Clean adaptive multi-tab strip (Pages | Contents | Layers)
+            if tabs.len() > 1 {
+                draw_side_tab_strip(&mut p, w, cur_y, tab, &tabs);
                 cur_y += SIDE_TABS;
-                p.rect(Area::new(0.0, cur_y - 1.0, w - 1.0, 1.0), 0.0, EDGE, 0.9);
             }
 
             // Layers panel sub-header ("Layers" + "All" / "Reset")
@@ -3062,6 +3167,98 @@ impl App {
             self.side_cache = Some((look, pix));
         }
         f.over(&self.side_cache.as_ref().unwrap().1, 0, (top * self.k).round() as i32);
+    }
+
+    fn draw_side_pages(&mut self, f: &mut Frame, w: f32, top: f32, h: f32, tabs: &[(SideTab, &'static str)]) {
+        let Some(b) = &self.book else { return };
+        let k = self.k;
+        let cur_page = b.view.current();
+        let hover = self.pointer.and_then(|(x, y)| self.row_at(x, y));
+        let (max_w, max_h, mw_px, mh_px) = thumb_box(w, k);
+
+        let all = Area::new(0.0, top, w, h - top);
+        let mut p = Painter::new(all, k, self.fonts);
+        p.rect(all, 0.0, BAR, 1.0);
+
+        let mut cur_y = top;
+        if tabs.len() > 1 {
+            draw_side_tab_strip(&mut p, w, cur_y, SideTab::Pages, tabs);
+            cur_y += SIDE_TABS;
+        }
+        let list_top = cur_y + 6.0;
+        let first = (self.side_scroll / THUMB_ROW).floor().max(0.0) as usize;
+        let mut blits: Vec<(Arc<Thumb>, [i32; 4])> = Vec::new();
+
+        for page in first..b.view.count {
+            let slot_y = list_top + page as f32 * THUMB_ROW - self.side_scroll;
+            if slot_y > h {
+                break;
+            }
+            if slot_y + THUMB_ROW < cur_y {
+                continue;
+            }
+            let active = page == cur_page;
+            if hover == Some(page) {
+                p.rect(Area::new(10.0, slot_y + 3.0, w - 20.0, THUMB_ROW - 6.0), 8.0, RAISED, 0.85);
+            }
+            let thumb = b.pool.thumb(page, mw_px, mh_px);
+            let (pw, ph) = match &thumb {
+                Some(t) if !t.px.is_empty() => (t.w as f32 / k, t.h as f32 / k),
+                _ => {
+                    let (sw, sh) = b.view.page_size(page);
+                    let ratio = (max_w / sw.max(1) as f32).min(max_h / sh.max(1) as f32);
+                    ((sw as f32 * ratio).clamp(24.0, max_w), (sh as f32 * ratio).clamp(24.0, max_h))
+                }
+            };
+            let card_x = ((w - pw) * 0.5).round();
+            let card_y = (slot_y + 10.0 + (max_h - ph) * 0.5).round();
+            if active {
+                p.rect(Area::new(card_x - 3.0, card_y - 3.0, pw + 6.0, ph + 6.0), 3.5, ACCENT, 1.0);
+            } else {
+                p.rect(Area::new(card_x - 1.0, card_y - 1.0, pw + 2.0, ph + 2.0), 1.5, EDGE, 0.9);
+            }
+            p.rect(Area::new(card_x, card_y, pw, ph), 0.0, [0xf8, 0xf8, 0xf6], 1.0);
+            if let Some(t) = thumb.filter(|t| !t.px.is_empty()) {
+                let dst = [
+                    (card_x * k).round() as i32,
+                    (card_y * k).round() as i32,
+                    (pw * k).round().max(1.0) as i32,
+                    (ph * k).round().max(1.0) as i32,
+                ];
+                blits.push((t, dst));
+            }
+            let lbl = (page + 1).to_string();
+            let lw = self.fonts.width(&lbl, 11.8);
+            p.text(&lbl, (w - lw) * 0.5, slot_y + 10.0 + max_h + 19.0, 11.8, if active { ACCENT } else { DIM });
+        }
+
+        // Re-paint top tab strip over any scrolled card peeking up into it
+        if tabs.len() > 1 {
+            p.rect(Area::new(0.0, top, w, SIDE_TABS), 0.0, BAR, 1.0);
+            draw_side_tab_strip(&mut p, w, top, SideTab::Pages, tabs);
+        }
+
+        // Subtle scrollbar indicator when the page list overflows vertically
+        let view_h = (h - list_top).max(1.0);
+        let total_h = b.view.count as f32 * THUMB_ROW + 12.0;
+        if total_h > view_h + 1.0 {
+            let track = (view_h - 8.0).max(1.0);
+            let th = (track * view_h / total_h).clamp(24.0f32.min(track), track);
+            let frac = (self.side_scroll / (total_h - view_h).max(1.0)).clamp(0.0, 1.0);
+            p.rect(Area::new(w - 6.0, list_top + 4.0 + (track - th) * frac, 3.5, th), 2.0, DIM, 0.45);
+        }
+
+        p.rect(Area::new(w - 1.0, top, 1.0, h - top), 0.0, EDGE, 1.0);
+        f.over(&p.pix, 0, (top * k).round() as i32);
+
+        // Blit rendered thumbnail bitmaps directly onto the framebuffer, clipped below tabs.
+        let clip_top = (cur_y * k).round() as i32;
+        let clip_w = ((w - 1.0) * k).round().max(0.0) as i32;
+        let clip_h = ((h * k).round() as i32 - clip_top).max(0);
+        let clip = [0, clip_top, clip_w, clip_h];
+        for (thumb, dst) in blits {
+            blit_thumb(f, &thumb, dst, clip);
+        }
     }
 
     fn draw_panels(&mut self, f: &mut Frame, now: Instant) {
@@ -3175,6 +3372,66 @@ impl App {
             p.text(&t, a.x + 12.0, a.y + 35.5, 12.0, DIM);
         }
         f.over(&p.pix, 0, (HEADER * self.k).round() as i32);
+    }
+}
+
+/// Logical & physical max bounding box `(max_w, max_h, max_w_px, max_h_px)` for sidebar page thumbnails.
+fn thumb_box(side_w: f32, k: f32) -> (f32, f32, u32, u32) {
+    let max_w = (side_w - 56.0).clamp(96.0, 210.0);
+    let max_h = 152.0;
+    let mw_px = (max_w * k).round().clamp(32.0, 420.0) as u32;
+    let mh_px = (max_h * k).round().clamp(32.0, 320.0) as u32;
+    (max_w, max_h, mw_px, mh_px)
+}
+
+/// Equal-width pill tab strip for the sidebar (`Pages | Contents | Layers`).
+fn draw_side_tab_strip(p: &mut Painter, w: f32, y: f32, active_tab: SideTab, tabs: &[(SideTab, &'static str)]) {
+    let n = tabs.len().max(1) as f32;
+    let gap = 2.0;
+    let tw = ((w - 12.0) - gap * (n - 1.0)) / n;
+    for (i, &(st, lbl)) in tabs.iter().enumerate() {
+        let area = Area::new(6.0 + i as f32 * (tw + gap), y + 4.0, tw, SIDE_TABS - 8.0);
+        let active = active_tab == st;
+        if active {
+            p.rect(area, 6.0, RAISED, 1.0);
+        }
+        p.label(lbl, area, 12.0, if active { ACCENT } else { DIM });
+    }
+    p.rect(Area::new(0.0, y + SIDE_TABS - 1.0, w - 1.0, 1.0), 0.0, EDGE, 0.9);
+}
+
+/// Fast clipped blit of a `0x00RRGGBB` thumbnail bitmap directly into `Frame`.
+fn blit_thumb(f: &mut Frame, t: &Thumb, dst: [i32; 4], clip: [i32; 4]) {
+    let (sw, sh) = (t.w as i32, t.h as i32);
+    if sw <= 0 || sh <= 0 || t.px.len() < (sw as usize * sh as usize) || dst[2] <= 0 || dst[3] <= 0 {
+        return;
+    }
+    let x0 = dst[0].max(clip[0]).max(0);
+    let y0 = dst[1].max(clip[1]).max(0);
+    let x1 = (dst[0] + dst[2]).min(clip[0] + clip[2]).min(f.w as i32);
+    let y1 = (dst[1] + dst[3]).min(clip[1] + clip[3]).min(f.h as i32);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    if sw == dst[2] && sh == dst[3] {
+        let n = (x1 - x0) as usize;
+        let sx = (x0 - dst[0]) as usize;
+        for y in y0..y1 {
+            let sy = (y - dst[1]) as usize;
+            let src_i = sy * sw as usize + sx;
+            let dst_i = y as usize * f.w + x0 as usize;
+            f.px[dst_i..dst_i + n].copy_from_slice(&t.px[src_i..src_i + n]);
+        }
+    } else {
+        for y in y0..y1 {
+            let sy = (((y - dst[1]) as i64 * sh as i64) / dst[3] as i64).clamp(0, sh as i64 - 1) as usize;
+            let srow = &t.px[sy * sw as usize..(sy + 1) * sw as usize];
+            let drow = &mut f.px[y as usize * f.w..];
+            for x in x0..x1 {
+                let sx = (((x - dst[0]) as i64 * sw as i64) / dst[2] as i64).clamp(0, sw as i64 - 1) as usize;
+                drow[x as usize] = srow[sx];
+            }
+        }
     }
 }
 

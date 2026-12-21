@@ -20,6 +20,7 @@ A living checklist for Corpeti PDF & Markdown — designed to keep the UI calm a
 
 - [ ] **Merge PDFs**: combine multiple PDFs into one output file (viewer & `corpeti merge`)
 - [ ] **Split & Extract Pages**: export ranges (e.g., `1-3, 7, 10-12`), burst all pages, or split by outline chapter (`corpeti split`)
+- [x] **Page Thumbnail Sidebar**: hiddable left-bar page thumbnail strip (`F9`) with lazy background rendering, aspect-accurate previews, active-page highlight, and click-to-jump
 - [ ] **Page Organizer (Thumbnail Grid)**: drag to reorder pages, delete pages, duplicate pages, and rotate individual pages (`90°/180°/270°`)
 - [ ] **Crop Margins**: trim excess white borders per page or across the whole document
 - [ ] **Export Pages to Images**: render selected pages to PNG / JPEG / WebP at custom DPI (`corpeti export`)
@@ -58,8 +59,10 @@ A living checklist for Corpeti PDF & Markdown — designed to keep the UI calm a
 
 ## 5. Power Reading & Technical Extras
 
-- [ ] **Smart Dark / Sepia Reading Mode**: invert page background and text ink for night reading while preserving natural photo/image colors
+- [ ] **Floating Cross-Reference Hover Previews**: hovering over internal PDF links (citations, equations, figures, tables, footnotes, or sections) renders a crisp floating preview card of the target page region right beside the cursor without losing your reading position
 - [ ] **Two-Page Spread & Split-Document PDF View**: read two pages side-by-side, or split one PDF to reference figures/tables while reading another section
+- [ ] **DjVu Document Support**: native DjVu reader with fast background page rendering, bookmarks/outline, and text layer selection/search
+- [ ] **Smart Dark / Sepia Reading Mode**: invert page background and text ink for night reading while preserving natural photo/image colors
 - [ ] **Map & Blueprint Measurement Tool**: calibrated distance and area ruler (pairs with PDF Layers for GIS maps and CAD plans)
 - [ ] **Local Offline OCR** *(optional `tesseract` hook)*: add an invisible searchable text layer to scanned image-only PDFs
 

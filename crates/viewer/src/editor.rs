@@ -110,10 +110,6 @@ impl Editor {
         (line, col)
     }
 
-    pub fn caret_line_idx(&self) -> usize {
-        self.text[..self.caret.min(self.text.len())].bytes().filter(|&b| b == b'\n').count()
-    }
-
     pub fn mark_saved(&mut self) {
         self.dirty = false;
         self.saved_at = Some(Instant::now());

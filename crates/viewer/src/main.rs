@@ -316,7 +316,7 @@ fn main() {
     let mut args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     match args.first().map(|s| s.as_str()) {
         Some("--help" | "-h") => {
-            println!("usage: corpeti-pdf [FILE]\n\nSupports PDF (including layers) and Markdown (reading & editing).\nKeys: arrows, Space, Page Up/Down, Home, End; Ctrl +/-/0/1/2 zoom; digits or Ctrl+G go to page;\nCtrl+F find, Enter/Shift+Enter next and previous; Ctrl+C copy, Ctrl+V paste, Ctrl+A select all;\nMarkdown: Ctrl+N new, Ctrl+E read/edit, Ctrl+\\ split preview, Ctrl+S save, Ctrl+B/I/K format;\nF9 contents/layers, F11 full screen, Alt+Left back, Ctrl+O open, Ctrl+Q quit");
+            println!("usage: corpeti-pdf [FILE]\n\nSupports PDF (including layers) and Markdown (reading & editing).\nKeys: arrows, Space, Page Up/Down, Home, End; Ctrl +/-/0/1/2 zoom; digits or Ctrl+G go to page;\nCtrl+F find, Enter/Shift+Enter next and previous; Ctrl+C copy, Ctrl+V paste, Ctrl+A select all;\nMarkdown: Ctrl+N new, Ctrl+E read/edit, Ctrl+\\ split preview, Ctrl+S save, Ctrl+B/I/K format;\nF9 pages/contents/layers, F11 full screen, Alt+Left back, Ctrl+O open, Ctrl+Q quit");
             return;
         }
         Some("--version") => return println!("corpeti-pdf {}", env!("CARGO_PKG_VERSION")),
