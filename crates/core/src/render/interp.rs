@@ -745,7 +745,7 @@ impl<'a> Interp<'a> {
 
     /// Whether content in an optional group is to be drawn.
     pub(super) fn shows(&self, oc: &Object) -> bool {
-        self.cache.layers.get_or_init(|| super::layers::Layers::new(self.doc)).visible(self.doc, oc)
+        self.cache.layers(self.doc).visible(self.doc, oc)
     }
 
     pub(super) fn font_in(&mut self, res: Option<&Arc<Dict>>, name: &[u8]) -> Option<Arc<Font>> {

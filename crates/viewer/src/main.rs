@@ -4,7 +4,9 @@
 //! corpeti-pdf --snapshot OUT.ppm WIDTHxHEIGHT@SCALE [FILE] [ACTION...]
 
 mod app;
+mod editor;
 mod fling;
+mod markdown;
 mod paint;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 mod pinch;
@@ -101,6 +103,11 @@ impl Shell {
                 }
                 Ask::Move => drop(window.drag_window()),
                 Ask::Resize(d) => drop(window.drag_resize_window(d)),
+                Ask::Paste => {
+                    if let Some(text) = self.paste() {
+                        self.app.event(Event::Pasted(text));
+                    }
+                }
             }
         }
         if let Some((text, primary)) = self.app.copied.take() {
@@ -143,8 +150,32 @@ impl Shell {
         }
     }
 
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    fn paste(&mut self) -> Option<String> {
+        self.open_clipboard();
+        if let Some(c) = &self.clipboard {
+            if let Ok(s) = c.load() {
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+        // Fallback for X11 or headless Wayland sessions.
+        for (bin, args) in [("wl-paste", &["--no-newline"][..]), ("xclip", &["-o", "-selection", "clipboard"][..])] {
+            if let Ok(o) = std::process::Command::new(bin).args(args).stderr(std::process::Stdio::null()).output() {
+                if o.status.success() && !o.stdout.is_empty() {
+                    return Some(String::from_utf8_lossy(&o.stdout).into_owned());
+                }
+            }
+        }
+        None
+    }
+
     #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "android"))))]
     fn keep(&mut self, _: String, _: bool) {}
+
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "android"))))]
+    fn paste(&mut self) -> Option<String> { None }
 
     #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "android"))))]
     fn open_clipboard(&mut self) {}
@@ -209,7 +240,7 @@ impl ApplicationHandler<Event> for Shell {
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, e: Event) {
-        let opened = matches!(e, Event::Opened { .. });
+        let opened = matches!(e, Event::Opened { .. } | Event::OpenedMd { .. });
         self.app.event(e);
         if opened {
             self.app.recent.save();
@@ -283,7 +314,7 @@ fn main() {
     let mut args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     match args.first().map(|s| s.as_str()) {
         Some("--help" | "-h") => {
-            println!("usage: corpeti-pdf [FILE]\n\nKeys: arrows, Space, Page Up/Down, Home, End; Ctrl +/-/0/1/2 zoom; digits or Ctrl+G go to page;\nCtrl+F find, Enter/Shift+Enter next and previous; Ctrl+C copy, Ctrl+A select all;\nF9 contents, F11 full screen, Alt+Left back, Ctrl+O open, Ctrl+Q quit");
+            println!("usage: corpeti-pdf [FILE]\n\nSupports PDF (including layers) and Markdown (reading & editing).\nKeys: arrows, Space, Page Up/Down, Home, End; Ctrl +/-/0/1/2 zoom; digits or Ctrl+G go to page;\nCtrl+F find, Enter/Shift+Enter next and previous; Ctrl+C copy, Ctrl+V paste, Ctrl+A select all;\nMarkdown: Ctrl+N new, Ctrl+E read/edit, Ctrl+\\ split preview, Ctrl+S save, Ctrl+B/I/K format;\nF9 contents/layers, F11 full screen, Alt+Left back, Ctrl+O open, Ctrl+Q quit");
             return;
         }
         Some("--version") => return println!("corpeti-pdf {}", env!("CARGO_PKG_VERSION")),
@@ -391,6 +422,21 @@ fn snapshot(args: &[String]) {
                 v.chars().for_each(|c| app.key(&Key::Character(c.to_string().into()), Some(&c.to_string())));
             }
             "f9" => app.key(&Key::Named(NamedKey::F9), None),
+            "md_edit" => {
+                app.ctrl = true;
+                app.key(&Key::Character("e".into()), None);
+                app.ctrl = false;
+            }
+            "md_split" => {
+                app.ctrl = true;
+                app.key(&Key::Character("\\".into()), None);
+                app.ctrl = false;
+            }
+            "md_new" => {
+                app.ctrl = true;
+                app.key(&Key::Character("n".into()), None);
+                app.ctrl = false;
+            }
             "end" => app.key(&Key::Named(NamedKey::End), None),
             "wait" => std::thread::sleep(Duration::from_millis(v.parse().unwrap_or(0))),
             "go" => {

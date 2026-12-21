@@ -14,9 +14,20 @@ pub const TEXT: Rgb = [0xe9, 0xe7, 0xe2];
 pub const DIM: Rgb = [0x9d, 0x9e, 0xa4];
 pub const ACCENT: Rgb = [0xf0, 0xa3, 0x55];
 pub const ALERT: Rgb = [0xf0, 0x7a, 0x6a];
+pub const CODE_BG: Rgb = [0x23, 0x25, 0x2a];
+pub const OK: Rgb = [0x74, 0xc9, 0x8e];
 
-/// Sans fonts, the first that has a character draws it.
-const FACES: [&str; 12] = [
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum Style {
+    #[default]
+    Regular,
+    Bold,
+    Italic,
+    Mono,
+}
+
+/// Fallback font stacks per style; the first face that has a character draws it.
+const FACES_REGULAR: &[&str] = &[
     "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf",
     "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf",
     "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
@@ -31,11 +42,76 @@ const FACES: [&str; 12] = [
     "/usr/share/fonts/google-noto-vf/NotoSansHebrew[wght].ttf",
 ];
 
-#[derive(Default)]
+const FACES_BOLD: &[&str] = &[
+    "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf",
+    "/System/Library/Fonts/Helvetica.ttc",
+    "C:\\Windows\\Fonts\\segoeuib.ttf",
+];
+
+const FACES_ITALIC: &[&str] = &[
+    "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Italic.ttf",
+    "/usr/share/fonts/google-noto-vf/NotoSans-Italic[wght].ttf",
+    "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Italic.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Oblique.ttf",
+    "/System/Library/Fonts/Helvetica.ttc",
+    "C:\\Windows\\Fonts\\segoeuii.ttf",
+];
+
+const FACES_MONO: &[&str] = &[
+    "/usr/share/fonts/adwaita-mono-fonts/AdwaitaMono-Regular.ttf",
+    "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+    "/usr/share/fonts/google-noto-vf/NotoSansMono[wght].ttf",
+    "/System/Library/Fonts/Menlo.ttc",
+    "C:\\Windows\\Fonts\\consola.ttf",
+];
+
+struct FaceStack {
+    paths: &'static [&'static str],
+    faces: Vec<OnceCell<Option<ttf_parser::Face<'static>>>>,
+}
+
+impl FaceStack {
+    fn new(paths: &'static [&'static str]) -> Self {
+        FaceStack { paths, faces: (0..paths.len()).map(|_| OnceCell::new()).collect() }
+    }
+
+    fn face(&self, i: usize) -> Option<&ttf_parser::Face<'static>> {
+        self.faces[i]
+            .get_or_init(|| {
+                let f = std::fs::File::open(self.paths[i]).ok()?;
+                // SAFETY: a font of the system, kept for the life of the program.
+                let map: &'static memmap2::Mmap = Box::leak(Box::new(unsafe { memmap2::Mmap::map(&f) }.ok()?));
+                ttf_parser::Face::parse(map, 0).ok()
+            })
+            .as_ref()
+    }
+}
+
 pub struct Fonts {
-    faces: [OnceCell<Option<ttf_parser::Face<'static>>>; FACES.len()],
+    stacks: [FaceStack; 4],
     /// Outline at one unit per em, y down, and advance.
-    glyphs: RefCell<HashMap<char, (Option<Path>, f32)>>,
+    glyphs: RefCell<HashMap<(Style, char), (Option<Path>, f32)>>,
+}
+
+impl Default for Fonts {
+    fn default() -> Self {
+        Fonts {
+            stacks: [
+                FaceStack::new(FACES_REGULAR),
+                FaceStack::new(FACES_BOLD),
+                FaceStack::new(FACES_ITALIC),
+                FaceStack::new(FACES_MONO),
+            ],
+            glyphs: RefCell::new(HashMap::new()),
+        }
+    }
 }
 
 struct Sink(PathBuilder, f32);
@@ -61,35 +137,54 @@ impl ttf_parser::OutlineBuilder for Sink {
 }
 
 impl Fonts {
-    fn face(&self, i: usize) -> Option<&ttf_parser::Face<'static>> {
-        self.faces[i]
-            .get_or_init(|| {
-                let f = std::fs::File::open(FACES[i]).ok()?;
-                // SAFETY: a font of the system, kept for the life of the program.
-                let map: &'static memmap2::Mmap = Box::leak(Box::new(unsafe { memmap2::Mmap::map(&f) }.ok()?));
-                ttf_parser::Face::parse(map, 0).ok()
-            })
-            .as_ref()
+    fn stack_idx(style: Style) -> usize {
+        match style {
+            Style::Regular => 0,
+            Style::Bold => 1,
+            Style::Italic => 2,
+            Style::Mono => 3,
+        }
     }
 
-    fn with<R>(&self, c: char, f: impl FnOnce(&Option<Path>, f32) -> R) -> R {
+    fn with_style<R>(&self, style: Style, c: char, f: impl FnOnce(&Option<Path>, f32) -> R) -> R {
         let mut g = self.glyphs.borrow_mut();
-        let e = g.entry(c).or_insert_with(|| {
-            for i in 0..FACES.len() {
-                let Some(face) = self.face(i) else { continue };
+        let e = g.entry((style, c)).or_insert_with(|| {
+            let primary = &self.stacks[Self::stack_idx(style)];
+            for i in 0..primary.paths.len() {
+                let Some(face) = primary.face(i) else { continue };
                 let Some(id) = face.glyph_index(c) else { continue };
                 let k = 1.0 / face.units_per_em() as f32;
                 let mut s = Sink(PathBuilder::new(), k);
                 face.outline_glyph(id, &mut s);
                 return (s.0.finish(), face.glyph_hor_advance(id).unwrap_or(0) as f32 * k);
             }
+            // Fallback to Regular stack (covers CJK/Arabic/Hebrew/symbols for all styles).
+            if style != Style::Regular {
+                let reg = &self.stacks[0];
+                for i in 0..reg.paths.len() {
+                    let Some(face) = reg.face(i) else { continue };
+                    let Some(id) = face.glyph_index(c) else { continue };
+                    let k = 1.0 / face.units_per_em() as f32;
+                    let mut s = Sink(PathBuilder::new(), k);
+                    face.outline_glyph(id, &mut s);
+                    return (s.0.finish(), face.glyph_hor_advance(id).unwrap_or(0) as f32 * k);
+                }
+            }
             (None, if c.is_control() { 0.0 } else { 0.5 })
         });
         f(&e.0, e.1)
     }
 
+    pub fn char_width(&self, style: Style, c: char, size: f32) -> f32 {
+        self.with_style(style, c, |_, w| w * size)
+    }
+
+    pub fn width_styled(&self, style: Style, s: &str, size: f32) -> f32 {
+        s.chars().map(|c| self.char_width(style, c, size)).sum()
+    }
+
     pub fn width(&self, s: &str, size: f32) -> f32 {
-        s.chars().map(|c| self.with(c, |_, w| w * size)).sum()
+        self.width_styled(Style::Regular, s, size)
     }
 
     /// `s`, cut with an ellipsis if it is wider than `max`.
@@ -97,7 +192,7 @@ impl Fonts {
         let dots = self.width("…", size);
         let (mut w, mut cut) = (0.0, 0);
         for (i, c) in s.char_indices() {
-            w += self.with(c, |_, w| w * size);
+            w += self.char_width(Style::Regular, c, size);
             if w + dots <= max {
                 cut = i + c.len_utf8();
             }
@@ -129,7 +224,9 @@ impl Area {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Icon {
     Outline,
+    Layers,
     Folder,
+    Save,
     Minus,
     Plus,
     Fit,
@@ -193,11 +290,11 @@ impl<'a> Painter<'a> {
         self.pix.fill_path(&path, &paint(c, alpha), FillRule::Winding, self.to_px(), None);
     }
 
-    /// Draw text with its baseline at `y`; returns where it ends.
-    pub fn text(&mut self, s: &str, mut x: f32, y: f32, size: f32, c: Rgb) -> f32 {
+    /// Draw text with a font style, baseline at `y`; returns where it ends.
+    pub fn text_styled(&mut self, style: Style, s: &str, mut x: f32, y: f32, size: f32, c: Rgb) -> f32 {
         let (p, t, fonts) = (paint(c, 1.0), self.to_px(), self.fonts);
         for ch in s.chars() {
-            x += fonts.with(ch, |path, w| {
+            x += fonts.with_style(style, ch, |path, w| {
                 if let Some(path) = path {
                     self.pix.fill_path(path, &p, FillRule::Winding, Transform::from_scale(size, size).post_translate(x, y).post_concat(t), None);
                 }
@@ -205,6 +302,48 @@ impl<'a> Painter<'a> {
             });
         }
         x
+    }
+
+    /// Draw text with its baseline at `y`; returns where it ends.
+    pub fn text(&mut self, s: &str, x: f32, y: f32, size: f32, c: Rgb) -> f32 {
+        self.text_styled(Style::Regular, s, x, y, size, c)
+    }
+
+    /// Stroke a rounded rectangle outline.
+    pub fn stroke_rect(&mut self, a: Area, radius: f32, width: f32, c: Rgb, alpha: f32) {
+        let Some(r) = Rect::from_xywh(a.x, a.y, a.w, a.h) else { return };
+        let q = radius.min(a.w / 2.0).min(a.h / 2.0);
+        let path = if q <= 0.0 {
+            PathBuilder::from_rect(r)
+        } else {
+            let (l, t, rt, b, c) = (r.left(), r.top(), r.right(), r.bottom(), q * 0.4477);
+            let mut p = PathBuilder::new();
+            p.move_to(l + q, t);
+            p.line_to(rt - q, t);
+            p.cubic_to(rt - c, t, rt, t + c, rt, t + q);
+            p.line_to(rt, b - q);
+            p.cubic_to(rt, b - c, rt - c, b, rt - q, b);
+            p.line_to(l + q, b);
+            p.cubic_to(l + c, b, l, b - c, l, b - q);
+            p.line_to(l, t + q);
+            p.cubic_to(l, t + c, l + c, t, l + q, t);
+            p.close();
+            p.finish().unwrap()
+        };
+        let stroke = Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
+        self.pix.stroke_path(&path, &paint(c, alpha), &stroke, self.to_px(), None);
+    }
+
+    /// Draw a crisp check mark inside `a`.
+    pub fn check(&mut self, a: Area, c: Rgb) {
+        let mut p = PathBuilder::new();
+        p.move_to(a.x + a.w * 0.22, a.y + a.h * 0.52);
+        p.line_to(a.x + a.w * 0.44, a.y + a.h * 0.74);
+        p.line_to(a.x + a.w * 0.80, a.y + a.h * 0.28);
+        if let Some(p) = p.finish() {
+            let stroke = Stroke { width: 1.8, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
+            self.pix.stroke_path(&p, &paint(c, 1.0), &stroke, self.to_px(), None);
+        }
     }
 
     /// Text in the middle of an area.
@@ -230,7 +369,17 @@ impl<'a> Painter<'a> {
                     poly(&[(x - 4.0, y), (x - 3.9, y)], false);
                 }
             }
+            Icon::Layers => {
+                poly(&[(0.0, -6.2), (7.0, -2.2), (0.0, 1.8), (-7.0, -2.2)], true);
+                poly(&[(-6.5, 1.6), (0.0, 5.2), (6.5, 1.6)], false);
+                poly(&[(-6.5, 4.6), (0.0, 8.0), (6.5, 4.6)], false);
+            }
             Icon::Folder => poly(&[(-7.0, 5.5), (-7.0, -5.5), (-2.0, -5.5), (0.0, -3.0), (7.0, -3.0), (7.0, 5.5)], true),
+            Icon::Save => {
+                poly(&[(-6.0, -6.0), (3.5, -6.0), (6.0, -3.5), (6.0, 6.0), (-6.0, 6.0)], true);
+                poly(&[(-3.2, -6.0), (-3.2, -1.8), (2.2, -1.8), (2.2, -6.0)], false);
+                poly(&[(-3.4, 6.0), (-3.4, 1.5), (3.4, 1.5), (3.4, 6.0)], false);
+            }
             Icon::Minus => poly(&[(-5.0, 0.0), (5.0, 0.0)], false),
             Icon::Plus => {
                 poly(&[(-5.0, 0.0), (5.0, 0.0)], false);

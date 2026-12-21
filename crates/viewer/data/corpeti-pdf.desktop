@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
 Name=Corpeti PDF
-GenericName=PDF Reader
-GenericName[es]=Lector de PDF
-Comment=Read PDF documents
-Comment[es]=Leer documentos PDF
+GenericName=PDF & Markdown Reader
+GenericName[es]=Lector de PDF y Markdown
+Comment=Read PDFs and read or edit Markdown documents
+Comment[es]=Leer PDFs y leer o editar documentos Markdown
 Exec=@BIN@/corpeti-pdf %f
 Icon=corpeti-pdf
 Terminal=false

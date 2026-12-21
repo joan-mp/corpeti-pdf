@@ -1,13 +1,15 @@
 //! The reader: everything it shows and how it answers, without the window.
 
+use crate::editor::{Editor, EditorFindHit};
 use crate::fling::{reach, Fling};
+use crate::markdown::{self, Block, FindHit, MdLayout};
 use crate::paint::*;
 use crate::pinch::Pinch;
 use crate::pool::{Boxes, Key as Part, Pool, Shot};
 use crate::recent::{Recent, Seen};
 use crate::view::{Fit, Placed, Spot, View};
 use corpeti_core::nav::{self, Link, OutlineItem, Target};
-use corpeti_core::render::{page_matrix, Cancel};
+use corpeti_core::render::{list_layers, page_matrix, Cancel, LayerItem};
 use corpeti_core::object::ObjRef;
 use corpeti_core::{Document, Error};
 use rayon::prelude::*;
@@ -22,11 +24,16 @@ pub enum Event {
     /// Something was drawn in the background.
     Wake,
     Opened { seq: u64, path: PathBuf, result: Opened },
+    OpenedMd { seq: u64, path: PathBuf, result: Result<String, String> },
     Outline { seq: u64, items: Vec<OutlineItem> },
     /// What is below an entry of it.
     Below { seq: u64, id: ObjRef, items: Vec<OutlineItem> },
     /// A file picked in the dialog.
     Chosen(PathBuf),
+    /// A save destination picked in the dialog.
+    SaveChosen(PathBuf),
+    /// Text pasted from the system clipboard.
+    Pasted(String),
     Pinch(Pinch),
     /// Found in these pages, and how many have been looked through.
     Found { seq: u64, hits: Vec<(usize, Vec<Boxes>)>, done: usize },
@@ -52,6 +59,7 @@ pub enum Ask {
     Fullscreen,
     Move,
     Resize(ResizeDirection),
+    Paste,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -59,6 +67,10 @@ enum Button {
     Outline,
     Open,
     PageField,
+    MdRead,
+    MdSplit,
+    MdEdit,
+    Save,
     Find,
     Fit,
     ZoomOut,
@@ -67,6 +79,19 @@ enum Button {
     Minimize,
     Maximize,
     Close,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SideTab {
+    Outline,
+    Layers,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MdView {
+    Read,
+    Split,
+    Edit,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -89,6 +114,12 @@ enum Drag {
     Bar(f32),
     /// Selecting text.
     Select,
+    /// Selecting text in Markdown Read mode.
+    MdSelect,
+    /// Selecting text in Markdown Edit mode.
+    MdEditSelect,
+    /// Dragging scrollbar in Markdown mode (grab offset, is_editor).
+    MdBar(f32, bool),
 }
 
 /// A place in the text: a page and how many of its characters come before.
@@ -116,6 +147,9 @@ struct Book {
     outline: Vec<OutlineItem>,
     /// Outline entries whose children show.
     open: HashSet<usize>,
+    /// Optional Content Groups (PDF layers) and their authored defaults.
+    layers: Vec<LayerItem>,
+    default_layers: Vec<bool>,
     links: HashMap<usize, Vec<Link>>,
     back: Vec<Spot>,
     ahead: Vec<Spot>,
@@ -124,6 +158,68 @@ struct Book {
     /// Where the selection began and where it goes to.
     select: Option<(Caret, Caret)>,
     find: Option<Find>,
+}
+
+struct MdDoc {
+    path: Option<PathBuf>,
+    editor: Editor,
+    view: MdView,
+    zoom: f32,
+    read_scroll: f32,
+    blocks_ver: u64,
+    blocks: Vec<Block>,
+    layout: Option<MdLayout>,
+    read_select: Option<(usize, usize)>,
+    find: Option<MdFind>,
+}
+
+struct MdFind {
+    text: String,
+    read_hits: Vec<FindHit>,
+    edit_hits: Vec<EditorFindHit>,
+    at: Option<usize>,
+}
+
+impl MdDoc {
+    fn new(path: Option<PathBuf>, text: String, view: MdView) -> Self {
+        let blocks = markdown::parse(&text);
+        let editor = Editor::new(text);
+        let blocks_ver = editor.version();
+        MdDoc {
+            path,
+            editor,
+            view,
+            zoom: 1.0,
+            read_scroll: 0.0,
+            blocks_ver,
+            blocks,
+            layout: None,
+            read_select: None,
+            find: None,
+        }
+    }
+
+    fn sync_blocks(&mut self) {
+        if self.blocks_ver != self.editor.version() {
+            self.blocks = markdown::parse(&self.editor.text);
+            self.blocks_ver = self.editor.version();
+            self.layout = None;
+            self.read_select = None;
+        }
+    }
+
+    fn ensure_layout(&mut self, fonts: &Fonts, pane_w: f32) -> &MdLayout {
+        self.sync_blocks();
+        let need = self.layout.as_ref().is_none_or(|l| (l.width - pane_w).abs() > 0.5 || (l.zoom - self.zoom).abs() > 0.001);
+        if need {
+            self.layout = Some(MdLayout::build(&self.blocks, fonts, pane_w, self.zoom));
+        }
+        self.layout.as_ref().unwrap()
+    }
+
+    fn name(&self) -> String {
+        self.path.as_ref().map_or_else(|| "Untitled.md".into(), |p| name(p))
+    }
 }
 
 #[derive(Default)]
@@ -144,8 +240,11 @@ struct BarLook {
     typing: bool,
     hover: Option<Button>,
     contents: bool,
+    layers_only: bool,
     sidebar: bool,
     maximized: bool,
+    md_view: Option<MdView>,
+    md_dirty: bool,
 }
 
 #[derive(PartialEq)]
@@ -157,11 +256,15 @@ struct SideLook {
     open: usize,
     items: usize,
     seq: u64,
+    tab: SideTab,
+    both_tabs: bool,
+    layers_hash: u64,
 }
 
 pub struct App {
     tell: Tell,
     book: Option<Book>,
+    md: Option<MdDoc>,
     fonts: &'static Fonts,
     /// Window size and scale.
     w: usize,
@@ -173,6 +276,7 @@ pub struct App {
     pub shift: bool,
     mode: Mode,
     sidebar: bool,
+    side_tab: SideTab,
     side_scroll: f32,
     pub fullscreen: bool,
     pub maximized: bool,
@@ -205,7 +309,10 @@ pub struct App {
 }
 
 const HEADER: f32 = 44.0;
+const STATUS_BAR: f32 = 24.0;
 const SIDEBAR: f32 = 288.0;
+const SIDE_TABS: f32 = 34.0;
+const LAYER_HDR: f32 = 28.0;
 const ROW: f32 = 30.0;
 const EDGE_GRAB: f32 = 6.0;
 const BAR_GRAB: f32 = 14.0;
@@ -221,6 +328,7 @@ impl App {
         App {
             tell,
             book: None,
+            md: None,
             fonts: Box::leak(Box::default()),
             w: 1,
             h: 1,
@@ -231,6 +339,7 @@ impl App {
             shift: false,
             mode: Mode::Read,
             sidebar: false,
+            side_tab: SideTab::Outline,
             side_scroll: 0.0,
             fullscreen: false,
             maximized: false,
@@ -265,7 +374,23 @@ impl App {
         self.opening = Some((path.clone(), Instant::now()));
         self.mode = Mode::Read;
         self.dirty = true;
-        let (seq, tell, password) = (self.seq, self.tell.clone(), password.to_string());
+        let (seq, tell) = (self.seq, self.tell.clone());
+        if is_markdown(&path) {
+            let spawned = std::thread::Builder::new().name("open-md".into()).spawn(move || {
+                let result = std::fs::read_to_string(&path).map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => "The file isn’t there any more.".into(),
+                    std::io::ErrorKind::PermissionDenied => "You don’t have permission to read it.".into(),
+                    std::io::ErrorKind::InvalidData => "The file isn’t valid UTF-8 text.".into(),
+                    _ => format!("Can’t read file: {e}"),
+                });
+                tell(Event::OpenedMd { seq, path, result });
+            });
+            if spawned.is_err() {
+                self.opening = None;
+            }
+            return;
+        }
+        let password = password.to_string();
         let spawned = std::thread::Builder::new().name("open".into()).stack_size(64 << 20).spawn(move || {
             let result = std::panic::catch_unwind(|| open(&path, &password)).unwrap_or_else(|_| Opened::Failed(DAMAGED.into()));
             let doc = match &result {
@@ -282,12 +407,131 @@ impl App {
         }
     }
 
+    pub fn new_markdown(&mut self) {
+        self.remember();
+        self.halt();
+        self.seq += 1;
+        self.opening = None;
+        self.book = None;
+        self.mode = Mode::Read;
+        let view = if self.logical().0 >= 720.0 { MdView::Split } else { MdView::Edit };
+        self.md = Some(MdDoc::new(None, String::new(), view));
+        self.side_scroll = 0.0;
+        self.side_tab = SideTab::Outline;
+        self.dirty = true;
+    }
+
+    fn show_md(&mut self, path: PathBuf, text: String) {
+        self.remember();
+        self.halt();
+        self.book = None;
+        let mut doc = MdDoc::new(Some(path.clone()), text, MdView::Read);
+        if let Some(s) = self.recent.get(&path) {
+            doc.zoom = (s.scale as f32).clamp(0.6, 2.5);
+            doc.read_scroll = (s.y as f32).max(0.0);
+        }
+        self.md = Some(doc);
+        self.side_scroll = 0.0;
+        self.side_tab = SideTab::Outline;
+        self.remember();
+        self.dirty = true;
+    }
+
+    pub fn save_markdown(&mut self, save_as: bool) {
+        let Some(md) = &self.md else { return };
+        if !save_as {
+            if let Some(path) = md.path.clone() {
+                self.write_markdown_to(path);
+                return;
+            }
+        }
+        let tell = self.tell.clone();
+        let dir = md
+            .path
+            .clone()
+            .or_else(|| self.recent.list.first().map(|s| s.path.clone()))
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let suggested = md.name();
+        std::thread::spawn(move || {
+            let mut c = std::process::Command::new("zenity");
+            c.args([
+                "--file-selection",
+                "--save",
+                "--confirm-overwrite",
+                "--title=Save Markdown",
+                "--file-filter=Markdown documents | *.md *.markdown *.mdown *.mkd",
+                "--file-filter=All files | *",
+            ]);
+            if let Some(d) = dir {
+                c.arg(format!("--filename={}/{suggested}", d.display()));
+            } else {
+                c.arg(format!("--filename={suggested}"));
+            }
+            let Ok(o) = c.stderr(std::process::Stdio::null()).output() else { return };
+            let path = o.stdout.strip_suffix(b"\n").unwrap_or(&o.stdout);
+            if o.status.success() && !path.is_empty() {
+                tell(Event::SaveChosen(PathBuf::from(String::from_utf8_lossy(path).into_owned())));
+            }
+        });
+    }
+
+    fn write_markdown_to(&mut self, path: PathBuf) {
+        let Some(md) = &mut self.md else { return };
+        let tmp = path.with_extension("corpeti.tmp");
+        let res = std::fs::write(&tmp, md.editor.text.as_bytes())
+            .and_then(|_| std::fs::rename(&tmp, &path))
+            .or_else(|_| {
+                let _ = std::fs::remove_file(&tmp);
+                std::fs::write(&path, md.editor.text.as_bytes())
+            });
+        match res {
+            Ok(()) => {
+                md.path = Some(path);
+                md.editor.mark_saved();
+                self.remember();
+                self.recent.save();
+            }
+            Err(e) => {
+                self.mode = Mode::Message { title: format!("Can’t save {}", name(&path)), text: e.to_string() };
+            }
+        }
+        self.dirty = true;
+    }
+
     pub fn event(&mut self, e: Event) {
         self.dirty = true;
         match e {
             Event::Wake => {}
             Event::Chosen(p) => self.open(&p, ""),
-            Event::Opened { seq, .. } | Event::Outline { seq, .. } | Event::Below { seq, .. } if seq != self.seq => {}
+            Event::SaveChosen(p) => self.write_markdown_to(p),
+            Event::Pasted(text) => {
+                if self.mode == Mode::Find {
+                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    if self.book.is_some() {
+                        let cur = self.book.as_ref().and_then(|b| b.find.as_ref()).map_or(String::new(), |f| f.text.clone());
+                        self.look_for(cur + &clean);
+                    } else if self.md.is_some() {
+                        let cur = self.md.as_ref().and_then(|m| m.find.as_ref()).map_or(String::new(), |f| f.text.clone());
+                        self.md_look_for(cur + &clean);
+                    }
+                } else if self.md_editor_active() {
+                    if let Some(md) = &mut self.md {
+                        md.editor.insert(&text);
+                        self.md_after_edit();
+                    }
+                }
+            }
+            Event::Opened { seq, .. } | Event::OpenedMd { seq, .. } | Event::Outline { seq, .. } | Event::Below { seq, .. } if seq != self.seq => {}
+            Event::OpenedMd { path, result, .. } => {
+                self.opening = None;
+                match result {
+                    Ok(text) => self.show_md(path, text),
+                    Err(text) => {
+                        self.recent.forget(&path);
+                        self.mode = Mode::Message { title: format!("Can’t open {}", name(&path)), text };
+                    }
+                }
+            }
             Event::Opened { path, result, .. } => {
                 self.opening = None;
                 match result {
@@ -303,6 +547,9 @@ impl App {
                 if let Some(b) = &mut self.book {
                     b.open = items.iter().enumerate().filter(|(_, i)| i.open).map(|(n, _)| n).collect();
                     b.outline = items;
+                    if b.outline.is_empty() && b.layers.iter().any(|l| l.id.is_some()) {
+                        self.side_tab = SideTab::Layers;
+                    }
                 }
             }
             Event::Below { id, items, .. } => {
@@ -341,6 +588,7 @@ impl App {
     fn show(&mut self, path: PathBuf, doc: Arc<Document>) {
         self.remember();
         self.halt();
+        self.md = None;
         let (tell, d) = (self.tell.clone(), doc.clone());
         let sizer = Box::new(move |p| {
             let (w, h) = d.pages.page(&d, p).map_or((612.0, 792.0), |p| p.size());
@@ -352,9 +600,28 @@ impl App {
         if let Some(s) = &seen {
             view.fit = s.fit;
         }
+        let layers = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| list_layers(&doc))).unwrap_or_default();
+        let default_layers = layers.iter().map(|l| l.visible).collect();
+        let has_layers = layers.iter().any(|l| l.id.is_some());
         let pool = Pool::new(doc.clone(), Box::new(move || tell(Event::Wake)));
-        self.book = Some(Book { path, doc, pool, view, outline: Vec::new(), open: HashSet::new(), links: HashMap::new(), back: Vec::new(), ahead: Vec::new(), parts: HashMap::new(), select: None, find: None });
+        self.book = Some(Book {
+            path,
+            doc,
+            pool,
+            view,
+            outline: Vec::new(),
+            open: HashSet::new(),
+            layers,
+            default_layers,
+            links: HashMap::new(),
+            back: Vec::new(),
+            ahead: Vec::new(),
+            parts: HashMap::new(),
+            select: None,
+            find: None,
+        });
         self.side_scroll = 0.0;
+        self.side_tab = if has_layers { SideTab::Layers } else { SideTab::Outline };
         self.layout();
         if let (Some(s), Some(b)) = (seen, &mut self.book) {
             if s.fit == Fit::Free {
@@ -371,6 +638,10 @@ impl App {
         if let Some(b) = &self.book {
             let s = b.view.spot();
             self.recent.put(Seen { path: b.path.clone(), page: s.page, y: s.y, fit: b.view.fit, scale: b.view.scale / self.k as f64 });
+        } else if let Some(md) = &self.md {
+            if let Some(path) = &md.path {
+                self.recent.put(Seen { path: path.clone(), page: 0, y: md.read_scroll as f64, fit: Fit::Auto, scale: md.zoom as f64 });
+            }
         }
     }
 
@@ -380,16 +651,36 @@ impl App {
     }
 
     pub fn title(&self) -> String {
-        self.book.as_ref().map_or("Corpeti PDF".into(), |b| format!("{} — Corpeti PDF", name(&b.path)))
+        if let Some(b) = &self.book {
+            format!("{} — Corpeti PDF", name(&b.path))
+        } else if let Some(md) = &self.md {
+            let dot = if md.editor.dirty { " •" } else { "" };
+            format!("{}{dot} — Corpeti", md.name())
+        } else {
+            "Corpeti PDF".into()
+        }
     }
 
     /// Show the file dialog.
     pub fn choose(&mut self) {
         let tell = self.tell.clone();
-        let dir = self.book.as_ref().map(|b| b.path.clone()).or_else(|| self.recent.list.first().map(|s| s.path.clone())).and_then(|p| p.parent().map(Path::to_path_buf));
+        let dir = self
+            .book
+            .as_ref()
+            .map(|b| b.path.clone())
+            .or_else(|| self.md.as_ref().and_then(|m| m.path.clone()))
+            .or_else(|| self.recent.list.first().map(|s| s.path.clone()))
+            .and_then(|p| p.parent().map(Path::to_path_buf));
         std::thread::spawn(move || {
             let mut c = std::process::Command::new("zenity");
-            c.args(["--file-selection", "--title=Open a PDF", "--file-filter=PDF documents | *.pdf *.PDF *.Pdf", "--file-filter=All files | *"]);
+            c.args([
+                "--file-selection",
+                "--title=Open Document",
+                "--file-filter=PDF & Markdown | *.pdf *.PDF *.Pdf *.md *.MD *.markdown *.mdown *.mkd",
+                "--file-filter=PDF documents | *.pdf *.PDF *.Pdf",
+                "--file-filter=Markdown documents | *.md *.MD *.markdown *.mdown *.mkd",
+                "--file-filter=All files | *",
+            ]);
             if let Some(d) = dir {
                 c.arg(format!("--filename={}/", d.display()));
             }
@@ -413,9 +704,78 @@ impl App {
         if self.fullscreen { 0.0 } else { HEADER }
     }
 
+    fn has_outline(&self) -> bool {
+        self.book.as_ref().is_some_and(|b| !b.outline.is_empty())
+            || self.md.as_ref().is_some_and(|m| m.blocks.iter().any(|blk| matches!(blk, Block::Heading { .. })))
+    }
+
+    fn has_layers(&self) -> bool {
+        self.book.as_ref().is_some_and(|b| b.layers.iter().any(|l| l.id.is_some()))
+    }
+
+    fn has_side_content(&self) -> bool {
+        self.has_outline() || self.has_layers()
+    }
+
+    fn active_side_tab(&self) -> SideTab {
+        match (self.has_outline(), self.has_layers()) {
+            (true, true) => self.side_tab,
+            (false, true) => SideTab::Layers,
+            _ => SideTab::Outline,
+        }
+    }
+
+    fn side_content_top(&self) -> f32 {
+        let mut y = self.header();
+        if self.has_outline() && self.has_layers() {
+            y += SIDE_TABS;
+        }
+        if self.active_side_tab() == SideTab::Layers {
+            y += LAYER_HDR;
+        }
+        y + 6.0
+    }
+
     fn side(&self) -> f32 {
         let room = self.w as f32 / self.k;
-        if self.sidebar && self.book.as_ref().is_some_and(|b| !b.outline.is_empty()) { SIDEBAR.min(room * 0.6) } else { 0.0 }
+        if self.sidebar && self.has_side_content() { SIDEBAR.min(room * 0.6) } else { 0.0 }
+    }
+
+    /// Logical content area for Markdown panes (excludes header, sidebar, and optional status bar).
+    fn md_area(&self) -> Area {
+        let (w, h) = self.logical();
+        let x = self.side();
+        let top = self.header();
+        let bot = if self.md.as_ref().is_some_and(|m| m.view != MdView::Read) { STATUS_BAR } else { 0.0 };
+        Area::new(x, top, (w - x).max(1.0), (h - top - bot).max(1.0))
+    }
+
+    /// Returns `(edit_pane, read_pane)` in logical window coordinates.
+    fn md_panes(&self) -> (Option<Area>, Option<Area>) {
+        let Some(md) = &self.md else { return (None, None) };
+        let a = self.md_area();
+        match md.view {
+            MdView::Read => (None, Some(a)),
+            MdView::Edit => (Some(a), None),
+            MdView::Split => {
+                let half = ((a.w - 1.0) * 0.5).floor().max(1.0);
+                (Some(Area::new(a.x, a.y, half, a.h)), Some(Area::new(a.x + half + 1.0, a.y, (a.w - half - 1.0).max(1.0), a.h)))
+            }
+        }
+    }
+
+    fn md_editor_active(&self) -> bool {
+        self.md.as_ref().is_some_and(|m| m.view != MdView::Read) && self.mode == Mode::Read
+    }
+
+    fn apply_layers(&mut self) {
+        if let Some(b) = &mut self.book {
+            let overrides: Vec<(ObjRef, bool)> = b.layers.iter().filter_map(|l| l.id.map(|id| (id, l.visible))).collect();
+            b.parts.clear();
+            b.pool.set_layers(overrides);
+            self.side_cache = None;
+            self.dirty = true;
+        }
     }
 
     /// Where pages go, in pixels: x, y, width, height.
@@ -447,13 +807,19 @@ impl App {
             out.push((b, Area::new(x, 6.0, w, 32.0)));
             x += w + gap;
         };
-        if self.book.as_ref().is_some_and(|b| !b.outline.is_empty()) {
+        if self.has_side_content() {
             left(Button::Outline, 36.0, 2.0);
         }
         left(Button::Open, 36.0, 8.0);
         if let Some(b) = &self.book {
             let n = b.view.count.to_string().len();
             left(Button::PageField, (self.fonts.width(&format!("{0} / {0}", "0".repeat(n)), 13.0) + 24.0).max(72.0), 0.0);
+        } else if self.md.is_some() {
+            // Compact segmented pill: Read | Split | Edit, plus Save
+            left(Button::MdRead, 48.0, 0.0);
+            left(Button::MdSplit, 48.0, 0.0);
+            left(Button::MdEdit, 48.0, 6.0);
+            left(Button::Save, 34.0, 0.0);
         }
         let mut x = w - 6.0;
         let mut right = |b, w: f32, gap: f32| {
@@ -469,6 +835,11 @@ impl App {
             right(Button::Percent, 54.0, 0.0);
             right(Button::ZoomOut, 32.0, 6.0);
             right(Button::Fit, 36.0, 2.0);
+            right(Button::Find, 36.0, 0.0);
+        } else if self.md.is_some() && w > 520.0 {
+            right(Button::ZoomIn, 32.0, 0.0);
+            right(Button::Percent, 54.0, 0.0);
+            right(Button::ZoomOut, 32.0, 6.0);
             right(Button::Find, 36.0, 0.0);
         }
         out
@@ -500,26 +871,42 @@ impl App {
         out
     }
 
-    fn row_at(&self, x: f32, y: f32) -> Option<usize> {
-        let top = self.header() + 6.0;
-        (x < self.side() && y >= top).then(|| ((y - top + self.side_scroll) / ROW) as usize).filter(|&r| r < self.rows().len())
+    fn side_row_count(&self) -> usize {
+        if self.md.is_some() {
+            return self.md.as_ref().map_or(0, |m| m.blocks.iter().filter(|b| matches!(b, Block::Heading { .. })).count());
+        }
+        match self.active_side_tab() {
+            SideTab::Outline => self.rows().len(),
+            SideTab::Layers => self.book.as_ref().map_or(0, |b| b.layers.len()),
+        }
     }
 
-    /// Recent files listed on the start page.
-    fn start_rows(&self) -> (Area, Vec<(Area, &Seen)>) {
+    fn row_at(&self, x: f32, y: f32) -> Option<usize> {
+        let top = self.side_content_top();
+        (x < self.side() && y >= top).then(|| ((y - top + self.side_scroll) / ROW) as usize).filter(|&r| r < self.side_row_count())
+    }
+
+    /// Start screen action buttons (`Open File`, `New Markdown`) and recent files list.
+    fn start_rows(&self) -> (Area, Area, Vec<(Area, &Seen)>) {
         let (w, h) = self.logical();
         let files: Vec<_> = self.recent.list.iter().take(((h - 260.0) / 46.0).clamp(0.0, 8.0) as usize).collect();
         let wide = (w - 48.0).clamp(120.0, 520.0);
         let tall = 44.0 + if files.is_empty() { 0.0 } else { 56.0 + files.len() as f32 * 46.0 };
         let y = HEADER + ((h - HEADER - tall) / 2.0).max(16.0);
-        let button = Area::new((w - 168.0) / 2.0, y, 168.0, 40.0);
+        let gap = 12.0;
+        let open_w = 148.0;
+        let new_w = 156.0;
+        let total_bw = open_w + gap + new_w;
+        let bx = (w - total_bw) / 2.0;
+        let open_btn = Area::new(bx, y, open_w, 40.0);
+        let new_btn = Area::new(bx + open_w + gap, y, new_w, 40.0);
         let x = (w - wide) / 2.0;
         let rows = files.into_iter().enumerate().map(|(i, s)| (Area::new(x, y + 96.0 + i as f32 * 46.0, wide, 44.0), s)).collect();
-        (button, rows)
+        (open_btn, new_btn, rows)
     }
 
     fn idle_start(&self) -> bool {
-        self.book.is_none() && self.opening.is_none() && !matches!(self.mode, Mode::Password { .. })
+        self.book.is_none() && self.md.is_none() && self.opening.is_none() && !matches!(self.mode, Mode::Password { .. })
     }
 
     /// Scroll bar thumb.
@@ -558,7 +945,7 @@ impl App {
         let (px, py) = if touchpad { (dx, dy) } else { (dx * 64.0 * k, dy * 64.0 * k) };
         if let Some((x, y)) = self.pointer {
             if x < self.side() && y > self.header() {
-                let most = (self.rows().len() as f32 * ROW + 12.0 - (self.logical().1 - self.header())).max(0.0);
+                let most = (self.side_row_count() as f32 * ROW + 12.0 - (self.logical().1 - self.side_content_top())).max(0.0);
                 let times = if touchpad { reach((self.logical().1 - self.header()) as f64) } else { 1.0 };
                 self.side_scroll = (self.side_scroll - (py * times) as f32 / self.k).clamp(0.0, most);
                 return;
@@ -566,6 +953,12 @@ impl App {
         }
         if self.ctrl {
             return self.zoom((if touchpad { dy / k * 0.005 } else { dy * 0.14 }).exp());
+        }
+        if self.md.is_some() {
+            let step = -(py as f32) / self.k;
+            self.md_scroll_at_pointer(step);
+            self.show_bar();
+            return;
         }
         let (px, py) = if self.shift && !touchpad { (py, px) } else { (px, py) };
         self.show_bar();
@@ -616,6 +1009,104 @@ impl App {
         if let Some(b) = &mut self.book {
             b.view.zoom(by, at.0, at.1);
             self.zoomed = Some(Instant::now());
+        } else if let Some(md) = &mut self.md {
+            md.zoom = (md.zoom * by as f32).clamp(0.6, 2.5);
+            md.layout = None;
+        }
+    }
+
+    fn md_scroll_at_pointer(&mut self, dy: f32) {
+        let (ep, rp) = self.md_panes();
+        let px = self.pointer.map(|p| p.0);
+        let in_edit = match (ep, rp, px) {
+            (Some(e), Some(_), Some(x)) => x < e.x + e.w,
+            (Some(_), None, _) => true,
+            _ => false,
+        };
+        let fonts = self.fonts;
+        if let Some(md) = &mut self.md {
+            if in_edit {
+                if let Some(e) = ep {
+                    md.editor.scroll_by(dy, fonts, e.w, e.h, md.zoom);
+                }
+            } else if let Some(r) = rp {
+                let total = md.ensure_layout(fonts, r.w).total_h;
+                md.read_scroll = (md.read_scroll + dy).clamp(0.0, (total - r.h).max(0.0));
+            }
+        }
+    }
+
+    fn md_after_edit(&mut self) {
+        let (ep, rp) = self.md_panes();
+        let fonts = self.fonts;
+        if let Some(md) = &mut self.md {
+            md.sync_blocks();
+            if let Some(e) = ep {
+                md.editor.scroll_to_caret(fonts, e.w, e.h, md.zoom);
+            }
+            if let Some(r) = rp {
+                let ln = md.editor.caret_line_idx();
+                let lay = md.ensure_layout(fonts, r.w);
+                let target_y = lay.y_for_line(ln);
+                let total = lay.total_h;
+                // Gentle keep-in-view sync for live split preview
+                if target_y < md.read_scroll + 24.0 || target_y > md.read_scroll + r.h - 48.0 {
+                    md.read_scroll = (target_y - r.h * 0.35).clamp(0.0, (total - r.h).max(0.0));
+                }
+            }
+            // Refresh live search hits if Find is open
+            if let Some(q) = md.find.as_ref().map(|f| f.text.clone()) {
+                self.md_look_for(q);
+            }
+        }
+    }
+
+    fn md_look_for(&mut self, text: String) {
+        let (ep, rp) = self.md_panes();
+        let fonts = self.fonts;
+        let Some(md) = &mut self.md else { return };
+        let read_hits = if let Some(r) = rp {
+            md.ensure_layout(fonts, r.w).find(&text)
+        } else {
+            Vec::new()
+        };
+        let edit_hits = if let Some(e) = ep {
+            md.editor.find(&text, fonts, e.w, md.zoom)
+        } else {
+            Vec::new()
+        };
+        let count = if md.view == MdView::Read { read_hits.len() } else { edit_hits.len() };
+        let at = (count > 0).then_some(0);
+        md.find = Some(MdFind { text, read_hits, edit_hits, at });
+        self.md_show_hit();
+    }
+
+    fn md_step(&mut self, on: bool) {
+        let Some(md) = &mut self.md else { return };
+        let Some(f) = &mut md.find else { return };
+        let count = if md.view == MdView::Read { f.read_hits.len() } else { f.edit_hits.len() };
+        if count == 0 {
+            return;
+        }
+        let cur = f.at.unwrap_or(0);
+        f.at = Some(if on { (cur + 1) % count } else { (cur + count - 1) % count });
+        self.md_show_hit();
+    }
+
+    fn md_show_hit(&mut self) {
+        let (ep, rp) = self.md_panes();
+        let fonts = self.fonts;
+        let Some(md) = &mut self.md else { return };
+        let Some(at) = md.find.as_ref().and_then(|f| f.at) else { return };
+        if md.view == MdView::Read {
+            if let (Some(hit), Some(r)) = (md.find.as_ref().and_then(|f| f.read_hits.get(at).cloned()), rp) {
+                let total = md.ensure_layout(fonts, r.w).total_h;
+                md.read_scroll = (hit.y - r.h * 0.3).clamp(0.0, (total - r.h).max(0.0));
+            }
+        } else if let (Some(hit), Some(e)) = (md.find.as_ref().and_then(|f| f.edit_hits.get(at).copied()), ep) {
+            md.editor.anchor = hit.start;
+            md.editor.caret = hit.end;
+            md.editor.scroll_to_caret(fonts, e.w, e.h, md.zoom);
         }
     }
 
@@ -689,12 +1180,20 @@ impl App {
                 self.look_for(String::new());
             }
             self.mode = Mode::Find;
+        } else if self.md.is_some() {
+            if self.md.as_ref().is_some_and(|m| m.find.is_none()) {
+                self.md_look_for(String::new());
+            }
+            self.mode = Mode::Find;
         }
     }
 
     fn close_find(&mut self) {
         if let Some(f) = self.book.as_mut().and_then(|b| b.find.take()) {
             f.cancel.set();
+        }
+        if let Some(md) = &mut self.md {
+            md.find = None;
         }
         if self.mode == Mode::Find {
             self.mode = Mode::Read;
@@ -703,6 +1202,9 @@ impl App {
 
     /// Go to the next thing found, or the one before.
     fn step(&mut self, on: bool) {
+        if self.md.is_some() {
+            return self.md_step(on);
+        }
         let Some(f) = self.book.as_mut().and_then(|b| b.find.as_mut()) else { return };
         let Some((page, i)) = f.at else { return };
         f.at = if on {
@@ -731,7 +1233,11 @@ impl App {
 
     /// The search box, and in it the buttons for previous, next and close.
     fn find_areas(&self) -> Option<[Area; 4]> {
-        self.book.as_ref()?.find.as_ref()?;
+        let has_find = self.book.as_ref().is_some_and(|b| b.find.is_some())
+            || self.md.as_ref().is_some_and(|m| m.find.is_some());
+        if !has_find {
+            return None;
+        }
         let w = self.logical().0;
         let cw = (w - self.side() - 24.0).clamp(200.0, 400.0);
         let a = Area::new(w - cw - 14.0, if self.header_shown() { HEADER } else { 0.0 } + 8.0, cw, 44.0);
@@ -829,8 +1335,8 @@ impl App {
         let Some((x, y)) = self.pointer else { return CursorIcon::Default };
         match self.drag {
             Drag::Pan { moved: true, .. } => return CursorIcon::Grabbing,
-            Drag::Bar(_) => return CursorIcon::Default,
-            Drag::Select => return CursorIcon::Text,
+            Drag::Bar(_) | Drag::MdBar(_, _) => return CursorIcon::Default,
+            Drag::Select | Drag::MdSelect | Drag::MdEditSelect => return CursorIcon::Text,
             _ => {}
         }
         if let Some(d) = self.edge_at(x, y) {
@@ -844,6 +1350,28 @@ impl App {
         }
         if let Some(a) = self.find_areas().filter(|a| a[0].has(x, y)) {
             return if x < a[1].x { CursorIcon::Text } else { CursorIcon::Default };
+        }
+        if self.md.is_some() {
+            let (ep, rp) = self.md_panes();
+            if ep.is_some_and(|e| e.has(x, y)) {
+                return CursorIcon::Text;
+            }
+            if let Some(r) = rp.filter(|r| r.has(x, y)) {
+                if x > r.x + r.w - BAR_GRAB {
+                    return CursorIcon::Default;
+                }
+                let fonts = self.fonts;
+                if let Some(md) = &mut self.md {
+                    let doc_y = (y - r.y) + md.read_scroll;
+                    let lx = x - r.x;
+                    let lay = md.ensure_layout(fonts, r.w);
+                    if lay.check_at(lx, doc_y).is_some() || lay.link_at(lx, doc_y).is_some() {
+                        return CursorIcon::Pointer;
+                    }
+                }
+                return CursorIcon::Text;
+            }
+            return CursorIcon::Default;
         }
         if x > self.logical().0 - BAR_GRAB && self.thumb().is_some() {
             return CursorIcon::Default;
@@ -891,6 +1419,50 @@ impl App {
                 }
             }
             Drag::Select => self.extend(),
+            Drag::MdSelect => {
+                if let Some(r) = self.md_panes().1 {
+                    let fonts = self.fonts;
+                    if let Some(md) = &mut self.md {
+                        let doc_y = (y - r.y) + md.read_scroll;
+                        if let Some(off) = md.ensure_layout(fonts, r.w).char_at(fonts, x - r.x, doc_y) {
+                            if let Some(s) = &mut md.read_select {
+                                s.1 = off;
+                            }
+                        }
+                    }
+                }
+            }
+            Drag::MdEditSelect => {
+                if let Some(e) = self.md_panes().0 {
+                    let fonts = self.fonts;
+                    if let Some(md) = &mut self.md {
+                        md.editor.drag_to(fonts, e, md.zoom, x, y);
+                    }
+                }
+            }
+            Drag::MdBar(grab, is_edit) => {
+                let (grab, is_edit) = (*grab, *is_edit);
+                let (ep, rp) = self.md_panes();
+                let fonts = self.fonts;
+                if let Some(md) = &mut self.md {
+                    if is_edit {
+                        if let Some(e) = ep {
+                            let total = md.editor.total_height(fonts, e.w, md.zoom);
+                            let room = (e.h - 8.0).max(1.0);
+                            let th = (room * e.h / total.max(1.0)).clamp(32.0f32.min(room), room);
+                            let frac = ((y - grab - (e.y + 4.0)) / (room - th).max(1.0)).clamp(0.0, 1.0);
+                            md.editor.scroll_y = frac * (total - e.h).max(0.0);
+                        }
+                    } else if let Some(r) = rp {
+                        let total = md.ensure_layout(fonts, r.w).total_h;
+                        let room = (r.h - 8.0).max(1.0);
+                        let th = (room * r.h / total.max(1.0)).clamp(32.0f32.min(room), room);
+                        let frac = ((y - grab - (r.y + 4.0)) / (room - th).max(1.0)).clamp(0.0, 1.0);
+                        md.read_scroll = frac * (total - r.h).max(0.0);
+                    }
+                }
+                self.show_bar();
+            }
             Drag::Bar(grab) => {
                 let grab = *grab;
                 if let Some(t) = self.thumb() {
@@ -922,6 +1494,20 @@ impl App {
             let drag = std::mem::replace(&mut self.drag, Drag::None);
             if drag == Drag::Select {
                 self.copy(true);
+            } else if drag == Drag::MdSelect {
+                if let Some(md) = &self.md {
+                    if let Some((a, b)) = md.read_select.map(|(x, y)| (x.min(y), x.max(y))).filter(|(x, y)| x < y) {
+                        if let Some(lay) = &md.layout {
+                            if lay.plain.is_char_boundary(a) && lay.plain.is_char_boundary(b) {
+                                self.copied = Some((lay.plain[a..b].to_string(), true));
+                            }
+                        }
+                    }
+                }
+            } else if drag == Drag::MdEditSelect {
+                if let Some(s) = self.md.as_ref().and_then(|m| m.editor.selected_text()) {
+                    self.copied = Some((s, true));
+                }
             }
             if matches!(drag, Drag::Pan { moved: false, .. }) || drag == Drag::Select && self.selected().is_none() {
                 if let Some(t) = self.link_at(x, y).filter(|_| !middle).and_then(|l| l.target(&self.book.as_ref()?.doc)) {
@@ -958,15 +1544,17 @@ impl App {
                 return self.open_find();
             }
         }
-        if matches!(self.mode, Mode::Message { .. }) && self.book.is_some() {
+        if matches!(self.mode, Mode::Message { .. }) && (self.book.is_some() || self.md.is_some()) {
             self.mode = Mode::Read;
             return;
         }
         if self.idle_start() {
-            let (open, rows) = self.start_rows();
+            let (open, new_md, rows) = self.start_rows();
             let path = rows.iter().find(|r| r.0.has(x, y)).map(|r| r.1.path.clone());
             if open.has(x, y) {
                 self.choose();
+            } else if new_md.has(x, y) {
+                self.new_markdown();
             } else if let Some(p) = path {
                 self.open(&p, "");
             }
@@ -976,6 +1564,99 @@ impl App {
             return;
         }
         if x < self.side() {
+            let side_w = self.side();
+            // Sidebar tab strip click when both Outline and Layers exist
+            if self.has_outline() && self.has_layers() && y >= self.header() && y < self.header() + SIDE_TABS {
+                let next = if x < side_w * 0.5 { SideTab::Outline } else { SideTab::Layers };
+                if next != self.side_tab {
+                    self.side_tab = next;
+                    self.side_scroll = 0.0;
+                    self.side_cache = None;
+                }
+                return;
+            }
+            // Layers sub-header ("All" / "Reset") click
+            if self.active_side_tab() == SideTab::Layers {
+                let hdr_y = self.header() + if self.has_outline() { SIDE_TABS } else { 0.0 };
+                if y >= hdr_y && y < hdr_y + LAYER_HDR {
+                    let reset_a = Area::new(side_w - 50.0, hdr_y + 3.0, 42.0, LAYER_HDR - 6.0);
+                    let all_a = Area::new(side_w - 86.0, hdr_y + 3.0, 32.0, LAYER_HDR - 6.0);
+                    if all_a.has(x, y) {
+                        if let Some(b) = &mut self.book {
+                            for l in &mut b.layers {
+                                if l.id.is_some() && !l.locked {
+                                    l.visible = true;
+                                }
+                            }
+                        }
+                        self.apply_layers();
+                    } else if reset_a.has(x, y) {
+                        if let Some(b) = &mut self.book {
+                            for (l, &def) in b.layers.iter_mut().zip(&b.default_layers) {
+                                l.visible = def;
+                            }
+                        }
+                        self.apply_layers();
+                    }
+                    return;
+                }
+                if let Some(r) = self.row_at(x, y) {
+                    if let Some(b) = &mut self.book {
+                        if let Some(item) = b.layers.get(r).cloned() {
+                            if item.id.is_some() {
+                                if !item.locked {
+                                    b.layers[r].visible = !b.layers[r].visible;
+                                    self.apply_layers();
+                                }
+                            } else {
+                                // Group heading: toggle all unlocked descendant layers
+                                let mut end = r + 1;
+                                while end < b.layers.len() && b.layers[end].level > item.level {
+                                    end += 1;
+                                }
+                                let any_off = b.layers[r + 1..end].iter().any(|l| l.id.is_some() && !l.locked && !l.visible);
+                                for l in &mut b.layers[r + 1..end] {
+                                    if l.id.is_some() && !l.locked {
+                                        l.visible = any_off;
+                                    }
+                                }
+                                self.apply_layers();
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            // Markdown headings outline click
+            if self.md.is_some() {
+                if let Some(r) = self.row_at(x, y) {
+                    let (ep, rp) = self.md_panes();
+                    let fonts = self.fonts;
+                    if let Some(md) = &mut self.md {
+                        let headings: Vec<(usize, String)> = md
+                            .blocks
+                            .iter()
+                            .filter_map(|b| match b {
+                                Block::Heading { line_idx, slug, .. } => Some((*line_idx, slug.clone())),
+                                _ => None,
+                            })
+                            .collect();
+                        if let Some((line_idx, _)) = headings.get(r).cloned() {
+                            if let Some(rp_a) = rp {
+                                let lay = md.ensure_layout(fonts, rp_a.w);
+                                let y_pos = lay.y_for_line(line_idx);
+                                let total = lay.total_h;
+                                md.read_scroll = (y_pos - 16.0).clamp(0.0, (total - rp_a.h).max(0.0));
+                            }
+                            if let Some(ep_a) = ep {
+                                md.editor.goto_line(line_idx, fonts, ep_a.w, ep_a.h, md.zoom);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            // PDF Outline click
             if let Some(i) = self.row_at(x, y).map(|r| self.rows()[r]) {
                 let Some(b) = &mut self.book else { return };
                 let item = &b.outline[i];
@@ -997,6 +1678,79 @@ impl App {
                 } else if let Some(t) = target {
                     self.follow(t);
                 }
+            }
+            return;
+        }
+        // Markdown pane clicks (Edit, Read, Split)
+        if self.md.is_some() {
+            let (ep, rp) = self.md_panes();
+            let fonts = self.fonts;
+            // Right-edge scrollbar drag in Markdown
+            if x > self.logical().0 - BAR_GRAB {
+                let is_edit = rp.is_none();
+                if let Some(t) = self.md_thumb() {
+                    let on = y >= t.y && y < t.y + t.h;
+                    self.drag = Drag::MdBar(if on { y - t.y } else { t.h / 2.0 }, is_edit);
+                    return self.point(Some(((x * self.k) as f64, (y * self.k) as f64)));
+                }
+            }
+            if let Some(e) = ep.filter(|e| e.has(x, y)) {
+                if !middle {
+                    if let Some(md) = &mut self.md {
+                        md.editor.click(fonts, e, md.zoom, x, y, times, self.shift);
+                        self.drag = Drag::MdEditSelect;
+                    }
+                }
+                return;
+            }
+            if let Some(r) = rp.filter(|r| r.has(x, y)) {
+                if !middle {
+                    let mut open_rel: Option<PathBuf> = None;
+                    let mut open_uri: Option<String> = None;
+                    let mut jumped_slug = false;
+                    let mut toggled = false;
+                    if let Some(md) = &mut self.md {
+                        let doc_y = (y - r.y) + md.read_scroll;
+                        let lx = x - r.x;
+                        let lay = md.ensure_layout(fonts, r.w);
+                        if let Some(line_idx) = lay.check_at(lx, doc_y) {
+                            let mut src = md.editor.text.clone();
+                            if markdown::toggle_task_line(&mut src, line_idx) {
+                                md.editor.replace_all(src);
+                                md.sync_blocks();
+                                md.layout = None;
+                                toggled = true;
+                            }
+                        } else if let Some(target) = lay.link_at(lx, doc_y).map(str::to_string) {
+                            if let Some(slug) = target.strip_prefix('#') {
+                                if let Some(h) = lay.headings.iter().find(|h| h.slug.eq_ignore_ascii_case(slug)) {
+                                    let total = lay.total_h;
+                                    md.read_scroll = h.y.clamp(0.0, (total - r.h).max(0.0));
+                                    jumped_slug = true;
+                                }
+                            } else if target.starts_with("http://") || target.starts_with("https://") || target.starts_with("mailto:") {
+                                open_uri = Some(target);
+                            } else if let Some(base) = md.path.as_ref().and_then(|p| p.parent()) {
+                                let cand = base.join(&target);
+                                if cand.exists() {
+                                    open_rel = Some(cand);
+                                }
+                            }
+                        } else if let Some(off) = lay.char_at(fonts, lx, doc_y) {
+                            md.read_select = Some((off, off));
+                            self.drag = Drag::MdSelect;
+                        } else {
+                            md.read_select = None;
+                        }
+                    }
+                    if let Some(u) = open_uri {
+                        browse(&u);
+                    } else if let Some(p) = open_rel {
+                        self.open(&p, "");
+                    }
+                    let _ = (jumped_slug, toggled);
+                }
+                return;
             }
             return;
         }
@@ -1040,8 +1794,29 @@ impl App {
             }
             Button::Open => self.choose(),
             Button::PageField => self.mode = Mode::Page(String::new()),
+            Button::MdRead => {
+                if let Some(md) = &mut self.md {
+                    md.view = MdView::Read;
+                    md.layout = None;
+                }
+            }
+            Button::MdSplit => {
+                if let Some(md) = &mut self.md {
+                    md.view = MdView::Split;
+                    md.layout = None;
+                }
+            }
+            Button::MdEdit => {
+                if let Some(md) = &mut self.md {
+                    md.view = MdView::Edit;
+                    md.layout = None;
+                }
+            }
+            Button::Save => self.save_markdown(false),
             Button::Find => {
-                if self.book.as_ref().is_some_and(|b| b.find.is_some()) {
+                let has = self.book.as_ref().is_some_and(|b| b.find.is_some())
+                    || self.md.as_ref().is_some_and(|m| m.find.is_some());
+                if has {
                     self.close_find();
                 } else {
                     self.open_find();
@@ -1051,7 +1826,16 @@ impl App {
                 let wide = self.book.as_ref().is_some_and(|b| b.view.fit == Fit::Width);
                 self.fit(if wide { Fit::Page } else { Fit::Width });
             }
-            Button::Percent => self.fit(Fit::Auto),
+            Button::Percent => {
+                if self.md.is_some() {
+                    if let Some(md) = &mut self.md {
+                        md.zoom = 1.0;
+                        md.layout = None;
+                    }
+                } else {
+                    self.fit(Fit::Auto);
+                }
+            }
             Button::ZoomIn => self.zoom_middle(1.2),
             Button::ZoomOut => self.zoom_middle(1.0 / 1.2),
             Button::Minimize => self.asks.push(Ask::Minimize),
@@ -1086,7 +1870,14 @@ impl App {
                 _ => {}
             },
             Mode::Find => {
-                let mut t = self.book.as_ref().and_then(|b| b.find.as_ref()).map_or(String::new(), |f| f.text.clone());
+                let mut t = self
+                    .book
+                    .as_ref()
+                    .and_then(|b| b.find.as_ref())
+                    .map(|f| f.text.clone())
+                    .or_else(|| self.md.as_ref().and_then(|m| m.find.as_ref()).map(|f| f.text.clone()))
+                    .unwrap_or_default();
+                let is_md = self.md.is_some();
                 match named {
                     Some(NamedKey::Escape) => return self.close_find(),
                     Some(NamedKey::Enter) => return self.step(!self.shift),
@@ -1095,9 +1886,14 @@ impl App {
                             t.clear();
                         }
                         t.pop();
-                        return self.look_for(t);
+                        return if is_md { self.md_look_for(t) } else { self.look_for(t) };
                     }
-                    _ if !typed.is_empty() && !typed.chars().any(|c| c.is_control()) => return self.look_for(t + typed),
+                    _ if self.ctrl && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("v")) => {
+                        return self.asks.push(Ask::Paste);
+                    }
+                    _ if !typed.is_empty() && !typed.chars().any(|c| c.is_control()) => {
+                        return if is_md { self.md_look_for(t + typed) } else { self.look_for(t + typed) };
+                    }
                     _ => {}
                 }
             }
@@ -1125,9 +1921,34 @@ impl App {
         if self.ctrl {
             match ch.as_str() {
                 "o" => return self.choose(),
+                "n" => return self.new_markdown(),
                 "q" | "w" => return self.asks.push(Ask::Quit),
                 "f" => return self.open_find(),
-                "c" => return self.copy(false),
+                "s" if self.md.is_some() => return self.save_markdown(self.shift),
+                "e" if self.md.is_some() => {
+                    if let Some(md) = &mut self.md {
+                        md.view = if md.view == MdView::Read { MdView::Edit } else { MdView::Read };
+                        md.layout = None;
+                    }
+                    return;
+                }
+                "\\" if self.md.is_some() => {
+                    if let Some(md) = &mut self.md {
+                        md.view = if md.view == MdView::Split { MdView::Read } else { MdView::Split };
+                        md.layout = None;
+                    }
+                    return;
+                }
+                "0" if self.md.is_some() => {
+                    if let Some(md) = &mut self.md {
+                        md.zoom = 1.0;
+                        md.layout = None;
+                    }
+                    return;
+                }
+                "+" | "=" if self.md.is_some() => return self.zoom_middle(1.15),
+                "-" | "_" if self.md.is_some() => return self.zoom_middle(1.0 / 1.15),
+                "c" if self.book.is_some() => return self.copy(false),
                 "a" if self.book.is_some() => {
                     let b = self.book.as_mut().unwrap();
                     b.select = Some(((0, 0), (b.view.count - 1, usize::MAX)));
@@ -1139,11 +1960,250 @@ impl App {
         }
         match named {
             Some(NamedKey::F11) => return self.asks.push(Ask::Fullscreen),
-            Some(NamedKey::Escape) if self.book.as_ref().is_some_and(|b| b.find.is_some()) => return self.close_find(),
+            Some(NamedKey::F9) if self.has_side_content() => return self.click(Button::Outline),
+            Some(NamedKey::Escape) if self.book.as_ref().is_some_and(|b| b.find.is_some()) || self.md.as_ref().is_some_and(|m| m.find.is_some()) => return self.close_find(),
             Some(NamedKey::Escape) if self.selected().is_some() => return self.book.as_mut().unwrap().select = None,
             Some(NamedKey::F3) => return self.step(!self.shift),
             Some(NamedKey::Escape) if self.fullscreen => return self.asks.push(Ask::Fullscreen),
             _ => {}
+        }
+        // Markdown keyboard handling (Edit, Split, and Read)
+        if self.md.is_some() && !self.modal() {
+            if self.md_editor_active() {
+                if self.ctrl {
+                    match ch.as_str() {
+                        "z" => {
+                            if let Some(md) = &mut self.md {
+                                let changed = if self.shift { md.editor.redo() } else { md.editor.undo() };
+                                if changed {
+                                    self.md_after_edit();
+                                }
+                            }
+                            return;
+                        }
+                        "y" => {
+                            if let Some(md) = &mut self.md {
+                                if md.editor.redo() {
+                                    self.md_after_edit();
+                                }
+                            }
+                            return;
+                        }
+                        "a" => {
+                            if let Some(md) = &mut self.md {
+                                md.editor.select_all();
+                            }
+                            return;
+                        }
+                        "c" => {
+                            if let Some(s) = self.md.as_ref().and_then(|m| m.editor.selected_text()) {
+                                self.copied = Some((s, false));
+                            }
+                            return;
+                        }
+                        "x" => {
+                            if let Some(md) = &mut self.md {
+                                if let Some(s) = md.editor.cut() {
+                                    self.copied = Some((s, false));
+                                    self.md_after_edit();
+                                }
+                            }
+                            return;
+                        }
+                        "v" => return self.asks.push(Ask::Paste),
+                        "b" => {
+                            if let Some(md) = &mut self.md {
+                                md.editor.wrap_selection("**");
+                                self.md_after_edit();
+                            }
+                            return;
+                        }
+                        "i" => {
+                            if let Some(md) = &mut self.md {
+                                md.editor.wrap_selection("*");
+                                self.md_after_edit();
+                            }
+                            return;
+                        }
+                        "k" => {
+                            if let Some(md) = &mut self.md {
+                                md.editor.wrap_selection("`");
+                                self.md_after_edit();
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                let ep = self.md_panes().0;
+                let fonts = self.fonts;
+                match named {
+                    Some(NamedKey::Enter) => {
+                        if let Some(md) = &mut self.md {
+                            md.editor.newline();
+                            self.md_after_edit();
+                        }
+                    }
+                    Some(NamedKey::Backspace) => {
+                        if let Some(md) = &mut self.md {
+                            md.editor.backspace(self.ctrl);
+                            self.md_after_edit();
+                        }
+                    }
+                    Some(NamedKey::Delete) => {
+                        if let Some(md) = &mut self.md {
+                            md.editor.delete(self.ctrl);
+                            self.md_after_edit();
+                        }
+                    }
+                    Some(NamedKey::Tab) => {
+                        if let Some(md) = &mut self.md {
+                            md.editor.indent(self.shift);
+                            self.md_after_edit();
+                        }
+                    }
+                    Some(NamedKey::ArrowLeft) => {
+                        if let Some(md) = &mut self.md {
+                            md.editor.move_left(self.ctrl, self.shift);
+                            if let Some(e) = ep {
+                                md.editor.scroll_to_caret(fonts, e.w, e.h, md.zoom);
+                            }
+                        }
+                    }
+                    Some(NamedKey::ArrowRight) => {
+                        if let Some(md) = &mut self.md {
+                            md.editor.move_right(self.ctrl, self.shift);
+                            if let Some(e) = ep {
+                                md.editor.scroll_to_caret(fonts, e.w, e.h, md.zoom);
+                            }
+                        }
+                    }
+                    Some(NamedKey::ArrowUp) => {
+                        if let Some(md) = &mut self.md {
+                            if let Some(e) = ep {
+                                md.editor.move_vertical(-1, self.shift, fonts, e.w, md.zoom);
+                                md.editor.scroll_to_caret(fonts, e.w, e.h, md.zoom);
+                            }
+                        }
+                    }
+                    Some(NamedKey::ArrowDown) => {
+                        if let Some(md) = &mut self.md {
+                            if let Some(e) = ep {
+                                md.editor.move_vertical(1, self.shift, fonts, e.w, md.zoom);
+                                md.editor.scroll_to_caret(fonts, e.w, e.h, md.zoom);
+                            }
+                        }
+                    }
+                    Some(NamedKey::PageUp) => {
+                        if let Some(md) = &mut self.md {
+                            if let Some(e) = ep {
+                                let lines = (e.h / (22.0 * md.zoom)).max(4.0) as isize;
+                                md.editor.move_vertical(-lines, self.shift, fonts, e.w, md.zoom);
+                                md.editor.scroll_to_caret(fonts, e.w, e.h, md.zoom);
+                            }
+                        }
+                    }
+                    Some(NamedKey::PageDown) => {
+                        if let Some(md) = &mut self.md {
+                            if let Some(e) = ep {
+                                let lines = (e.h / (22.0 * md.zoom)).max(4.0) as isize;
+                                md.editor.move_vertical(lines, self.shift, fonts, e.w, md.zoom);
+                                md.editor.scroll_to_caret(fonts, e.w, e.h, md.zoom);
+                            }
+                        }
+                    }
+                    Some(NamedKey::Home) => {
+                        if let Some(md) = &mut self.md {
+                            md.editor.move_home(self.ctrl, self.shift);
+                            if let Some(e) = ep {
+                                md.editor.scroll_to_caret(fonts, e.w, e.h, md.zoom);
+                            }
+                        }
+                    }
+                    Some(NamedKey::End) => {
+                        if let Some(md) = &mut self.md {
+                            md.editor.move_end(self.ctrl, self.shift);
+                            if let Some(e) = ep {
+                                md.editor.scroll_to_caret(fonts, e.w, e.h, md.zoom);
+                            }
+                        }
+                    }
+                    Some(NamedKey::Space) if !self.ctrl && !self.alt => {
+                        if let Some(md) = &mut self.md {
+                            md.editor.insert(" ");
+                            self.md_after_edit();
+                        }
+                    }
+                    _ if !typed.is_empty() && !typed.chars().any(|c| c.is_control()) => {
+                        if let Some(md) = &mut self.md {
+                            md.editor.insert(typed);
+                            self.md_after_edit();
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            // Markdown Read mode navigation & copy
+            if self.ctrl && ch == "c" {
+                if let Some(md) = &self.md {
+                    if let Some((a, b)) = md.read_select.map(|(x, y)| (x.min(y), x.max(y))).filter(|(x, y)| x < y) {
+                        if let Some(lay) = &md.layout {
+                            if lay.plain.is_char_boundary(a) && lay.plain.is_char_boundary(b) {
+                                self.copied = Some((lay.plain[a..b].to_string(), false));
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            if self.ctrl && ch == "a" {
+                if let Some(md) = &mut self.md {
+                    if let Some(lay) = &md.layout {
+                        md.read_select = Some((0, lay.plain.len()));
+                    }
+                }
+                return;
+            }
+            let step = 72.0;
+            let page = self.md_area().h * 0.85;
+            match named {
+                Some(NamedKey::ArrowDown) => self.md_scroll_at_pointer(step),
+                Some(NamedKey::ArrowUp) => self.md_scroll_at_pointer(-step),
+                Some(NamedKey::Space) if self.shift => self.md_scroll_at_pointer(-page),
+                Some(NamedKey::PageDown | NamedKey::Space) => self.md_scroll_at_pointer(page),
+                Some(NamedKey::PageUp) => self.md_scroll_at_pointer(-page),
+                Some(NamedKey::Home) => {
+                    if let Some(md) = &mut self.md {
+                        md.read_scroll = 0.0;
+                    }
+                }
+                Some(NamedKey::End) => {
+                    if let Some(r) = self.md_panes().1 {
+                        let fonts = self.fonts;
+                        if let Some(md) = &mut self.md {
+                            let total = md.ensure_layout(fonts, r.w).total_h;
+                            md.read_scroll = (total - r.h).max(0.0);
+                        }
+                    }
+                }
+                Some(NamedKey::Escape) => {
+                    if let Some(md) = &mut self.md {
+                        md.read_select = None;
+                    }
+                }
+                _ => match ch.as_str() {
+                    "j" => self.md_scroll_at_pointer(step),
+                    "k" => self.md_scroll_at_pointer(-step),
+                    "+" | "=" => self.zoom_middle(1.15),
+                    "-" | "_" => self.zoom_middle(1.0 / 1.15),
+                    "/" => self.open_find(),
+                    "f" => self.asks.push(Ask::Fullscreen),
+                    _ => {}
+                },
+            }
+            self.show_bar();
+            return;
         }
         if self.book.is_none() || self.modal() {
             return;
@@ -1332,8 +2392,12 @@ impl App {
         let mut f = Frame { px, w: self.w, h: self.h };
         let a = self.area();
         f.fill([a[0], a[1], a[2], a[3]], pack(CANVAS));
-        self.draw_pages(&mut f, now);
-        self.draw_marks(&mut f);
+        if self.md.is_some() {
+            self.draw_markdown(&mut f);
+        } else {
+            self.draw_pages(&mut f, now);
+            self.draw_marks(&mut f);
+        }
         self.draw_bar(&mut f, now);
         if self.side() > 0.0 {
             self.draw_side(&mut f);
@@ -1351,6 +2415,72 @@ impl App {
             }
         }
         moving
+    }
+
+    fn md_thumb(&mut self) -> Option<Area> {
+        let (ep, rp) = self.md_panes();
+        let fonts = self.fonts;
+        let md = self.md.as_mut()?;
+        let (pane, scroll, total) = if let Some(r) = rp {
+            let total = md.ensure_layout(fonts, r.w).total_h;
+            (r, md.read_scroll, total)
+        } else if let Some(e) = ep {
+            let total = md.editor.total_height(fonts, e.w, md.zoom);
+            (e, md.editor.scroll_y, total)
+        } else {
+            return None;
+        };
+        if total <= pane.h + 1.0 {
+            return None;
+        }
+        let room = (pane.h - 8.0).max(1.0);
+        let tall = (room * pane.h / total).clamp(32.0f32.min(room), room);
+        let frac = (scroll / (total - pane.h).max(1.0)).clamp(0.0, 1.0);
+        Some(Area::new(pane.x + pane.w - 10.0, pane.y + 4.0 + (room - tall) * frac, 6.0, tall))
+    }
+
+    fn draw_markdown(&mut self, f: &mut Frame) {
+        let (ep, rp) = self.md_panes();
+        let (w, h) = self.logical();
+        let side = self.side();
+        let k = self.k;
+        let fonts = self.fonts;
+        let focused = self.md_editor_active();
+        let Some(md) = &mut self.md else { return };
+
+        if let Some(e) = ep {
+            let (hits, active) = match &md.find {
+                Some(mf) => (mf.edit_hits.as_slice(), mf.at),
+                None => (&[][..], None),
+            };
+            md.editor.draw(f, fonts, e, k, md.zoom, focused, hits, active);
+        }
+        if let Some(r) = rp {
+            let zoom_scroll = md.read_scroll;
+            let sel = md.read_select;
+            // Ensure layout before borrowing find hits
+            let _ = md.ensure_layout(fonts, r.w);
+            let total = md.layout.as_ref().unwrap().total_h;
+            md.read_scroll = zoom_scroll.clamp(0.0, (total - r.h).max(0.0));
+            let scroll = md.read_scroll;
+            let (hits, active) = match &md.find {
+                Some(mf) => (mf.read_hits.as_slice(), if md.view == MdView::Read { mf.at } else { None }),
+                None => (&[][..], None),
+            };
+            md.layout.as_ref().unwrap().draw(f, fonts, r, k, scroll, sel, hits, active);
+        }
+        // Crisp 1px divider in Split mode
+        if let (Some(e), Some(_)) = (ep, rp) {
+            let x_px = ((e.x + e.w) * k).round() as i32;
+            let y_px = (e.y * k).round() as i32;
+            let h_px = (e.h * k).round() as i32;
+            f.fill([x_px, y_px, k.round().max(1.0) as i32, h_px], pack(EDGE));
+        }
+        // Subtle status bar in Edit / Split modes
+        if md.view != MdView::Read {
+            let bar = Area::new(side, h - STATUS_BAR, (w - side).max(1.0), STATUS_BAR);
+            md.editor.draw_status(f, fonts, bar, k);
+        }
     }
 
     fn draw_pages(&mut self, f: &mut Frame, now: Instant) {
@@ -1446,14 +2576,26 @@ impl App {
 
     fn draw_find(&mut self, f: &mut Frame) {
         let Some([all, before, next, close]) = self.find_areas() else { return };
-        let Some((b, find)) = self.book.as_ref().and_then(|b| Some((b, b.find.as_ref()?))) else { return };
         let typing = self.mode == Mode::Find;
-        let searching = !find.text.trim().is_empty() && find.done < b.view.count;
-        let count = match find.at {
-            Some((p, i)) => format!("{} of {}{}", find.hits.range(..p).map(|h| h.1.len()).sum::<usize>() + i + 1, find.total, if searching { "+" } else { "" }),
-            None if find.text.trim().is_empty() => String::new(),
-            None if searching => format!("Searching… {}%", find.done * 100 / b.view.count),
-            None => "Not found".into(),
+        let (query, count, total) = if let Some((b, find)) = self.book.as_ref().and_then(|b| Some((b, b.find.as_ref()?))) {
+            let searching = !find.text.trim().is_empty() && find.done < b.view.count;
+            let count = match find.at {
+                Some((p, i)) => format!("{} of {}{}", find.hits.range(..p).map(|h| h.1.len()).sum::<usize>() + i + 1, find.total, if searching { "+" } else { "" }),
+                None if find.text.trim().is_empty() => String::new(),
+                None if searching => format!("Searching… {}%", find.done * 100 / b.view.count),
+                None => "Not found".into(),
+            };
+            (find.text.clone(), count, find.total)
+        } else if let Some((md, find)) = self.md.as_ref().and_then(|m| Some((m, m.find.as_ref()?))) {
+            let total = if md.view == MdView::Read { find.read_hits.len() } else { find.edit_hits.len() };
+            let count = match find.at {
+                Some(i) if total > 0 => format!("{} of {}", i + 1, total),
+                _ if find.text.trim().is_empty() => String::new(),
+                _ => "Not found".into(),
+            };
+            (find.text.clone(), count, total)
+        } else {
+            return;
         };
         self.card(f, all, |p, a| {
             let r = Area::new(a.x + 6.0, a.y + 6.0, before.x - a.x - 10.0, a.h - 12.0);
@@ -1464,13 +2606,13 @@ impl App {
             p.text(&count, r.x + r.w - cw - 10.0, y, 12.0, if count == "Not found" { ALERT } else { DIM });
             // The end of the text is what matters while typing.
             let room = r.w - cw - 34.0;
-            let mut t = find.text.as_str();
+            let mut t = query.as_str();
             while p.fonts.width(t, 13.5) > room {
                 let mut c = t.chars();
                 c.next();
                 t = c.as_str();
             }
-            let end = if find.text.is_empty() { p.text("Find in document", r.x + 12.0, y, 13.5, DIM); r.x + 11.0 } else { p.text(t, r.x + 12.0, y, 13.5, TEXT) };
+            let end = if query.is_empty() { p.text("Find in document", r.x + 12.0, y, 13.5, DIM); r.x + 11.0 } else { p.text(t, r.x + 12.0, y, 13.5, TEXT) };
             if typing {
                 p.rect(Area::new(end + 1.0, r.y + 7.0, 1.5, r.h - 14.0), 0.0, ACCENT, 1.0);
             }
@@ -1478,26 +2620,26 @@ impl App {
                 if self.pointer.is_some_and(|(x, y)| at.has(x, y)) {
                     p.rect(Area::new(at.x + 1.0, at.y + 1.0, at.w - 2.0, at.h - 2.0), 6.0, BAR, 1.0);
                 }
-                p.icon(i, at, if find.total > 0 || i == Icon::Close { TEXT } else { DIM });
+                p.icon(i, at, if total > 0 || i == Icon::Close { TEXT } else { DIM });
             }
         });
     }
 
     fn draw_bar(&mut self, f: &mut Frame, now: Instant) {
-        let held = matches!(self.drag, Drag::Bar(_));
+        let held = matches!(self.drag, Drag::Bar(_) | Drag::MdBar(_, _));
         let near = self.pointer.is_some_and(|(x, y)| x > self.logical().0 - BAR_GRAB && y > self.header());
         match self.bar_until {
             Some(t) if now < t && !near && !held => self.wait(t),
             _ if near || held => {}
             _ => return,
         }
-        let Some(t) = self.thumb() else { return };
+        let Some(t) = (if self.md.is_some() { self.md_thumb() } else { self.thumb() }) else { return };
         let t = if near || held { Area::new(t.x - 2.0, t.y, t.w + 2.0, t.h) } else { t };
         let mut p = Painter::new(t, self.k, self.fonts);
         p.rect(t, 4.0, EDGE, 0.35);
         p.rect(Area::new(t.x + 0.75, t.y + 0.75, t.w - 1.5, t.h - 1.5), 4.0, if held { ACCENT } else { DIM }, 0.9);
         f.over(&p.pix, (t.x * self.k) as i32, (t.y * self.k) as i32);
-        if held {
+        if matches!(self.drag, Drag::Bar(_)) {
             let text = self.page_text();
             let w = self.fonts.width(&text, 13.0) + 24.0;
             let y = (t.y + t.h / 2.0 - 16.0).max(self.header() + 4.0);
@@ -1517,18 +2659,37 @@ impl App {
     fn draw_header(&mut self, f: &mut Frame) {
         let hover = self.pointer.and_then(|(x, y)| self.button_at(x, y));
         let typing = matches!(self.mode, Mode::Page(_));
+        let md_view = self.md.as_ref().map(|m| m.view);
+        let md_dirty = self.md.as_ref().is_some_and(|m| m.editor.dirty);
+        let title = if let Some(b) = &self.book {
+            name(&b.path)
+        } else if let Some(md) = &self.md {
+            if md.editor.dirty { format!("{} •", md.name()) } else { md.name() }
+        } else {
+            "Corpeti PDF".into()
+        };
+        let percent = if let Some(b) = &self.book {
+            format!("{:.0}%", b.view.percent())
+        } else if let Some(md) = &self.md {
+            format!("{:.0}%", md.zoom * 100.0)
+        } else {
+            String::new()
+        };
+        let layers_only = !self.has_outline() && self.has_layers();
         let look = BarLook {
             w: self.logical().0,
             k: self.k,
-            title: self.book.as_ref().map_or("Corpeti PDF".into(), |b| name(&b.path)),
+            title,
             page: if let Mode::Page(t) = &self.mode { t.clone() } else { self.page_text() },
-            percent: self.book.as_ref().map_or(String::new(), |b| format!("{:.0}%", b.view.percent())),
+            percent,
             typing,
             hover,
-            // They may come after the page.
-            contents: self.book.as_ref().is_some_and(|b| !b.outline.is_empty()),
+            contents: self.has_side_content(),
+            layers_only,
             sidebar: self.side() > 0.0,
             maximized: self.maximized,
+            md_view,
+            md_dirty,
         };
         if self.bar_cache.as_ref().is_none_or(|c| c.0 != look) {
             let all = Area::new(0.0, 0.0, look.w, HEADER);
@@ -1536,9 +2697,18 @@ impl App {
             p.rect(all, 0.0, BAR, 1.0);
             p.rect(Area::new(0.0, HEADER - 1.0, look.w, 1.0), 0.0, EDGE, 1.0);
             let buttons = self.buttons();
+            // Draw unified backdrop behind the Markdown Read|Split|Edit segmented pill
+            if let (Some((_, a0)), Some((_, a2))) = (
+                buttons.iter().find(|x| x.0 == Button::MdRead),
+                buttons.iter().find(|x| x.0 == Button::MdEdit),
+            ) {
+                let pill = Area::new(a0.x, a0.y + 1.0, (a2.x + a2.w) - a0.x, a0.h - 2.0);
+                p.rect(pill, 7.0, CANVAS, 1.0);
+                p.stroke_rect(pill, 7.0, 1.0, RAISED, 0.9);
+            }
             let (mut from, mut to) = (0.0f32, look.w);
             for &(b, a) in &buttons {
-                if a.x < look.w / 2.0 && matches!(b, Button::Outline | Button::Open | Button::PageField) {
+                if a.x < look.w / 2.0 && matches!(b, Button::Outline | Button::Open | Button::PageField | Button::MdRead | Button::MdSplit | Button::MdEdit | Button::Save) {
                     from = from.max(a.x + a.w);
                 } else {
                     to = to.min(a.x);
@@ -1561,13 +2731,36 @@ impl App {
                     }
                     continue;
                 }
+                if matches!(b, Button::MdRead | Button::MdSplit | Button::MdEdit) {
+                    let (label, target) = match b {
+                        Button::MdRead => ("Read", MdView::Read),
+                        Button::MdSplit => ("Split", MdView::Split),
+                        _ => ("Edit", MdView::Edit),
+                    };
+                    let active = look.md_view == Some(target);
+                    let seg = Area::new(a.x + 2.0, a.y + 3.0, a.w - 4.0, a.h - 6.0);
+                    if active {
+                        p.rect(seg, 5.5, RAISED, 1.0);
+                    } else if lit {
+                        p.rect(seg, 5.5, BAR, 0.9);
+                    }
+                    p.label(label, a, 12.2, if active { ACCENT } else if lit { TEXT } else { DIM });
+                    continue;
+                }
                 if lit || on {
                     p.rect(a, 7.0, RAISED, 1.0);
                 }
-                let color = if on { ACCENT } else { TEXT };
+                let color = if b == Button::Save {
+                    if look.md_dirty { ACCENT } else { DIM }
+                } else if on {
+                    ACCENT
+                } else {
+                    TEXT
+                };
                 let icon = match b {
-                    Button::Outline => Icon::Outline,
+                    Button::Outline => if look.layers_only { Icon::Layers } else { Icon::Outline },
                     Button::Open => Icon::Folder,
+                    Button::Save => Icon::Save,
                     Button::Fit => Icon::Fit,
                     Button::Find => Icon::Find,
                     Button::ZoomOut => Icon::Minus,
@@ -1575,7 +2768,7 @@ impl App {
                     Button::Minimize => Icon::Minimize,
                     Button::Maximize => if look.maximized { Icon::Restore } else { Icon::Maximize },
                     Button::Close => Icon::Close,
-                    Button::Percent | Button::PageField => {
+                    Button::Percent | Button::PageField | Button::MdRead | Button::MdSplit | Button::MdEdit => {
                         p.label(&look.percent, a, 13.0, TEXT);
                         continue;
                     }
@@ -1587,7 +2780,7 @@ impl App {
                 let t = self.fonts.elide(&look.title, 13.5, room);
                 let w = self.fonts.width(&t, 13.5);
                 let x = ((look.w - w) / 2.0).clamp(from + 12.0, to - 12.0 - w);
-                p.text(&t, x, HEADER / 2.0 + 4.5, 13.5, DIM);
+                p.text(&t, x, HEADER / 2.0 + 4.5, 13.5, if look.md_dirty { TEXT } else { DIM });
             }
             let pix = p.pix;
             self.bar_cache = Some((look, pix));
@@ -1602,14 +2795,21 @@ impl App {
             return self.wait(until);
         }
         let text = match b {
+            Button::Outline if !self.has_outline() && self.has_layers() => "Layers  F9",
+            Button::Outline if self.has_layers() => "Contents & Layers  F9",
             Button::Outline => "Contents  F9",
             Button::Open => "Open  Ctrl+O",
+            Button::MdRead => "Read view  Ctrl+E",
+            Button::MdSplit => "Split preview  Ctrl+\\",
+            Button::MdEdit => "Edit Markdown  Ctrl+E",
+            Button::Save => "Save  Ctrl+S",
             Button::Find => "Find  Ctrl+F",
             Button::PageField => "Go to page  Ctrl+G",
             Button::Fit if self.book.as_ref().is_some_and(|b| b.view.fit == Fit::Width) => "Fit page  Ctrl+2",
             Button::Fit => "Fit width  Ctrl+1",
             Button::ZoomOut => "Zoom out  Ctrl+−",
             Button::ZoomIn => "Zoom in  Ctrl++",
+            Button::Percent if self.md.is_some() => "Reset text size  Ctrl+0",
             Button::Percent => "Reading width  Ctrl+0",
             _ => return,
         };
@@ -1622,36 +2822,154 @@ impl App {
     fn draw_side(&mut self, f: &mut Frame) {
         let w = self.side();
         let (top, h) = (self.header(), self.logical().1);
-        let Some(b) = &self.book else { return };
+        let tab = self.active_side_tab();
+        let both_tabs = self.has_outline() && self.has_layers();
+        let layers_hash = self.book.as_ref().map_or(0u64, |b| {
+            b.layers.iter().enumerate().fold(b.layers.len() as u64, |acc, (i, l)| {
+                acc.wrapping_mul(1315423911).wrapping_add((l.visible as u64) << (i % 56))
+            })
+        });
+        let (open_hash, item_count) = if let Some(b) = &self.book {
+            (
+                b.open.iter().fold(b.open.len(), |a, i| a.wrapping_add(i.wrapping_mul(2654435761))),
+                if tab == SideTab::Layers { b.layers.len() } else { b.outline.len() },
+            )
+        } else if let Some(md) = &self.md {
+            (md.blocks_ver as usize, md.blocks.iter().filter(|b| matches!(b, Block::Heading { .. })).count())
+        } else {
+            return;
+        };
         let look = SideLook {
             h,
             k: self.k,
             scroll: self.side_scroll,
             hover: self.pointer.and_then(|(x, y)| self.row_at(x, y)),
-            open: b.open.iter().fold(b.open.len(), |a, i| a.wrapping_add(i.wrapping_mul(2654435761))),
-            items: b.outline.len(),
+            open: open_hash,
+            items: item_count,
             seq: self.seq ^ (w as u64) << 32,
+            tab,
+            both_tabs,
+            layers_hash,
         };
         if self.side_cache.as_ref().is_none_or(|c| c.0 != look) {
             let all = Area::new(0.0, top, w, h - top);
             let mut p = Painter::new(all, self.k, self.fonts);
             p.rect(all, 0.0, BAR, 1.0);
+
+            let mut cur_y = top;
+            // Clean 2-tab strip when PDF has both Contents and Layers
+            if both_tabs {
+                let t1 = Area::new(6.0, cur_y + 4.0, (w - 14.0) * 0.5, SIDE_TABS - 8.0);
+                let t2 = Area::new(t1.x + t1.w + 2.0, cur_y + 4.0, (w - 14.0) * 0.5, SIDE_TABS - 8.0);
+                for (st, area, lbl) in [(SideTab::Outline, t1, "Contents"), (SideTab::Layers, t2, "Layers")] {
+                    let active = tab == st;
+                    if active {
+                        p.rect(area, 6.0, RAISED, 1.0);
+                    }
+                    p.label(lbl, area, 12.2, if active { ACCENT } else { DIM });
+                }
+                cur_y += SIDE_TABS;
+                p.rect(Area::new(0.0, cur_y - 1.0, w - 1.0, 1.0), 0.0, EDGE, 0.9);
+            }
+
+            // Layers panel sub-header ("Layers" + "All" / "Reset")
+            if tab == SideTab::Layers {
+                let on_cnt = self.book.as_ref().map_or(0, |b| b.layers.iter().filter(|l| l.id.is_some() && l.visible).count());
+                let tot_cnt = self.book.as_ref().map_or(0, |b| b.layers.iter().filter(|l| l.id.is_some()).count());
+                p.text(&format!("Layers ({on_cnt}/{tot_cnt})"), 12.0, cur_y + LAYER_HDR / 2.0 + 4.0, 11.8, DIM);
+                let all_a = Area::new(w - 86.0, cur_y + 3.0, 32.0, LAYER_HDR - 6.0);
+                let reset_a = Area::new(w - 50.0, cur_y + 3.0, 42.0, LAYER_HDR - 6.0);
+                p.label("All", all_a, 11.5, ACCENT);
+                p.label("Reset", reset_a, 11.5, DIM);
+                cur_y += LAYER_HDR;
+                p.rect(Area::new(0.0, cur_y - 1.0, w - 1.0, 1.0), 0.0, EDGE, 0.7);
+            }
+
+            let list_top = cur_y + 6.0;
             let first = (self.side_scroll / ROW) as usize;
-            for (r, &i) in self.rows().iter().enumerate().skip(first) {
-                let y = top + 6.0 + r as f32 * ROW - self.side_scroll;
-                if y > h {
-                    break;
+
+            if tab == SideTab::Layers {
+                if let Some(b) = &self.book {
+                    // Track ancestor visibility so children of a hidden parent render subtly dimmed.
+                    let mut hidden_below: Option<usize> = None;
+                    let mut eff_vis = Vec::with_capacity(b.layers.len());
+                    for item in &b.layers {
+                        if hidden_below.is_some_and(|lvl| item.level <= lvl) {
+                            hidden_below = None;
+                        }
+                        let parent_hidden = hidden_below.is_some();
+                        eff_vis.push(!parent_hidden);
+                        if !parent_hidden && item.id.is_some() && !item.visible {
+                            hidden_below = Some(item.level);
+                        }
+                    }
+                    for (r, item) in b.layers.iter().enumerate().skip(first) {
+                        let y = list_top + r as f32 * ROW - self.side_scroll;
+                        if y > h {
+                            break;
+                        }
+                        if look.hover == Some(r) {
+                            p.rect(Area::new(6.0, y, w - 12.0, ROW), 6.0, RAISED, 1.0);
+                        }
+                        let x = 12.0 + indent(item.level);
+                        let parent_on = eff_vis[r];
+                        if item.id.is_some() {
+                            let cbox = Area::new(x, y + (ROW - 14.0) / 2.0, 14.0, 14.0);
+                            if item.visible {
+                                let fill = if item.locked || !parent_on { DIM } else { ACCENT };
+                                p.rect(cbox, 3.5, fill, if parent_on { 0.95 } else { 0.55 });
+                                p.check(cbox, EDGE);
+                            } else {
+                                p.rect(cbox, 3.5, CANVAS, 1.0);
+                                p.stroke_rect(cbox, 3.5, 1.3, DIM, if parent_on { 0.85 } else { 0.45 });
+                            }
+                            let t = self.fonts.elide(&item.name, 12.8, (w - x - 34.0).max(20.0));
+                            let col = if !item.visible || !parent_on { DIM } else if item.level == 0 { TEXT } else { [0xcf, 0xce, 0xca] };
+                            p.text(&t, x + 21.0, y + ROW / 2.0 + 4.3, 12.8, col);
+                        } else {
+                            let t = self.fonts.elide(&item.name, 12.2, (w - x - 16.0).max(20.0));
+                            p.text_styled(Style::Bold, &t, x, y + ROW / 2.0 + 4.2, 12.2, DIM);
+                        }
+                    }
                 }
-                let item = &b.outline[i];
-                if look.hover == Some(r) {
-                    p.rect(Area::new(6.0, y, w - 12.0, ROW), 6.0, RAISED, 1.0);
+            } else if let Some(md) = &self.md {
+                let headings: Vec<(u8, &str)> = md
+                    .blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        Block::Heading { level, plain, .. } => Some((*level, plain.as_str())),
+                        _ => None,
+                    })
+                    .collect();
+                for (r, &(lvl, title)) in headings.iter().enumerate().skip(first) {
+                    let y = list_top + r as f32 * ROW - self.side_scroll;
+                    if y > h {
+                        break;
+                    }
+                    if look.hover == Some(r) {
+                        p.rect(Area::new(6.0, y, w - 12.0, ROW), 6.0, RAISED, 1.0);
+                    }
+                    let x = 12.0 + indent(lvl.saturating_sub(1) as usize);
+                    let t = self.fonts.elide(title, 13.0, (w - x - 18.0).max(20.0));
+                    p.text(&t, x, y + ROW / 2.0 + 4.5, 13.0, if lvl <= 1 { TEXT } else { [0xc9, 0xc8, 0xc6] });
                 }
-                let x = 10.0 + indent(item.level);
-                if item.parent {
-                    p.icon(if b.open.contains(&i) { Icon::Down } else { Icon::Right }, Area::new(x, y, 18.0, ROW), DIM);
+            } else if let Some(b) = &self.book {
+                for (r, &i) in self.rows().iter().enumerate().skip(first) {
+                    let y = list_top + r as f32 * ROW - self.side_scroll;
+                    if y > h {
+                        break;
+                    }
+                    let item = &b.outline[i];
+                    if look.hover == Some(r) {
+                        p.rect(Area::new(6.0, y, w - 12.0, ROW), 6.0, RAISED, 1.0);
+                    }
+                    let x = 10.0 + indent(item.level);
+                    if item.parent {
+                        p.icon(if b.open.contains(&i) { Icon::Down } else { Icon::Right }, Area::new(x, y, 18.0, ROW), DIM);
+                    }
+                    let t = self.fonts.elide(&item.title, 13.0, w - x - 34.0);
+                    p.text(&t, x + 20.0, y + ROW / 2.0 + 4.5, 13.0, if item.level == 0 { TEXT } else { [0xc9, 0xc8, 0xc6] });
                 }
-                let t = self.fonts.elide(&item.title, 13.0, w - x - 34.0);
-                p.text(&t, x + 20.0, y + ROW / 2.0 + 4.5, 13.0, if item.level == 0 { TEXT } else { [0xc9, 0xc8, 0xc6] });
             }
             p.rect(Area::new(w - 1.0, top, 1.0, h - top), 0.0, EDGE, 1.0);
             let pix = p.pix;
@@ -1693,7 +3011,7 @@ impl App {
                     p.text("Esc to cancel", a.x + 24.0, a.y + 150.0, 12.0, DIM);
                 });
             }
-            Mode::Message { title, text } if self.book.is_some() => {
+            Mode::Message { title, text } if self.book.is_some() || self.md.is_some() => {
                 let (t, u) = (self.fonts.elide(&title, 15.0, w - 96.0), self.fonts.elide(&text, 13.0, w - 96.0));
                 let cw = self.fonts.width(&t, 15.0).max(self.fonts.width(&u, 13.0)) + 48.0;
                 self.card(f, Area::new((w - cw) / 2.0, h / 2.0 - 45.0, cw, 90.0), |p, a| {
@@ -1701,24 +3019,39 @@ impl App {
                     p.text(&u, a.x + 24.0, a.y + 63.0, 13.0, DIM);
                 });
             }
-            _ if self.book.is_none() => self.draw_start(f),
+            _ if self.book.is_none() && self.md.is_none() => self.draw_start(f),
             _ => {
                 let Some((x, y)) = self.pointer.filter(|_| self.drag == Drag::None) else { return };
                 if x < self.side() || self.header_shown() && y < HEADER {
                     return;
                 }
-                let Some(Target::Uri(u)) = self.link_at(x, y).and_then(|l| l.target(&self.book.as_ref()?.doc)) else { return };
+                let uri = if self.book.is_some() {
+                    self.link_at(x, y).and_then(|l| match l.target(&self.book.as_ref()?.doc)? {
+                        Target::Uri(u) => Some(u),
+                        _ => None,
+                    })
+                } else if let Some(r) = self.md_panes().1.filter(|r| r.has(x, y)) {
+                    let fonts = self.fonts;
+                    self.md.as_mut().and_then(|md| {
+                        let doc_y = (y - r.y) + md.read_scroll;
+                        md.ensure_layout(fonts, r.w).link_at(x - r.x, doc_y).map(str::to_string)
+                    })
+                } else {
+                    None
+                };
+                let Some(u) = uri else { return };
                 let t = self.fonts.elide(&u, 12.5, (w - self.side()) * 0.7);
                 let cw = self.fonts.width(&t, 12.5) + 20.0;
-                let side = if y > h - 60.0 && x < self.side() + cw + 20.0 { w - cw - 8.0 } else { self.side() + 8.0 };
-                self.card(f, Area::new(side, h - 36.0, cw, 28.0), |p, a| p.label(&t, a, 12.5, TEXT));
+                let bot = if self.md.as_ref().is_some_and(|m| m.view != MdView::Read) { STATUS_BAR } else { 0.0 };
+                let side = if y > h - 60.0 - bot && x < self.side() + cw + 20.0 { w - cw - 8.0 } else { self.side() + 8.0 };
+                self.card(f, Area::new(side, h - 36.0 - bot, cw, 28.0), |p, a| p.label(&t, a, 12.5, TEXT));
             }
         }
     }
 
     fn draw_start(&mut self, f: &mut Frame) {
         let (w, h) = self.logical();
-        let (open, rows) = self.start_rows();
+        let (open, new_md, rows) = self.start_rows();
         let over = |a: &Area| self.pointer.is_some_and(|(x, y)| a.has(x, y));
         let mut p = Painter::new(Area::new(0.0, HEADER, w, h - HEADER), self.k, self.fonts);
         if let Mode::Message { title, text } = &self.mode {
@@ -1728,7 +3061,10 @@ impl App {
             }
         }
         p.rect(open, 9.0, ACCENT, if over(&open) { 1.0 } else { 0.92 });
-        p.label("Open a PDF", open, 14.5, EDGE);
+        p.label("Open File", open, 14.0, EDGE);
+        p.rect(new_md, 9.0, if over(&new_md) { RAISED } else { BAR }, 1.0);
+        p.stroke_rect(new_md, 9.0, 1.0, RAISED, 1.0);
+        p.label("New Markdown", new_md, 14.0, TEXT);
         if let Some((first, _)) = rows.first() {
             p.text("Recent", first.x + 12.0, first.y - 12.0, 12.5, DIM);
         }
@@ -1736,8 +3072,14 @@ impl App {
             if over(a) {
                 p.rect(*a, 8.0, BAR, 1.0);
             }
-            let t = self.fonts.elide(&name(&s.path), 14.0, a.w - 24.0);
+            let badge_w = if is_markdown(&s.path) { 30.0 } else { 0.0 };
+            let t = self.fonts.elide(&name(&s.path), 14.0, a.w - 24.0 - badge_w);
             p.text(&t, a.x + 12.0, a.y + 19.0, 14.0, TEXT);
+            if is_markdown(&s.path) {
+                let pill = Area::new(a.x + a.w - 38.0, a.y + 8.0, 26.0, 16.0);
+                p.rect(pill, 4.0, RAISED, 1.0);
+                p.label("MD", pill, 10.0, ACCENT);
+            }
             let dir = s.path.parent().map_or(String::new(), |d| d.display().to_string());
             let dir = match std::env::var("HOME") {
                 Ok(home) if dir.starts_with(&home) => format!("~{}", &dir[home.len()..]),
@@ -1748,6 +3090,12 @@ impl App {
         }
         f.over(&p.pix, 0, (HEADER * self.k).round() as i32);
     }
+}
+
+fn is_markdown(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdown" | "mkd"))
 }
 
 fn indent(level: usize) -> f32 {

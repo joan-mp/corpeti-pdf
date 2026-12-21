@@ -35,6 +35,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// Caches shared by all renders of one document.
+pub use layers::LayerItem;
+
 #[derive(Default)]
 pub struct ResourceCache {
     pub(crate) fonts: Arc<ahead::Fonts>,
@@ -50,7 +52,17 @@ pub struct ResourceCache {
     pub(crate) averages: Mutex<HashMap<ObjRef, [u8; 4]>>,
     /// Whether each group form uses blend modes.
     pub(crate) blends: Mutex<HashMap<ObjRef, bool>>,
-    layers: std::sync::OnceLock<layers::Layers>,
+    layers: parking_lot::RwLock<Option<Arc<layers::Layers>>>,
+}
+
+impl ResourceCache {
+    pub(crate) fn layers(&self, doc: &Document) -> Arc<layers::Layers> {
+        if let Some(l) = self.layers.read().as_ref() {
+            return l.clone();
+        }
+        let mut w = self.layers.write();
+        w.get_or_insert_with(|| Arc::new(layers::Layers::new(doc))).clone()
+    }
 }
 
 /// Rendered cells of colored tiling patterns.
@@ -273,6 +285,11 @@ pub struct RenderedPage {
     pub pixmap: tiny_skia::Pixmap,
 }
 
+/// Enumerate user-facing Optional Content Groups (layers) defined by `doc`.
+pub fn list_layers(doc: &Document) -> Vec<LayerItem> {
+    layers::Layers::list(doc)
+}
+
 /// Device matrix for a page rendered at `scale` pixels per point.
 pub fn page_matrix(page: &Page, scale: f64) -> (Matrix, u32, u32) {
     let cb = page.crop_box;
@@ -302,6 +319,23 @@ pub struct Renderer {
 impl Renderer {
     pub fn new(doc: Arc<Document>) -> Self {
         Renderer { doc, cache: Default::default() }
+    }
+
+    /// Enumerate user-facing Optional Content Groups (layers) defined by the document.
+    pub fn layers(&self) -> Vec<LayerItem> {
+        layers::Layers::list(&self.doc)
+    }
+
+    /// Override layer visibility and invalidate cached form impostors that may depend on OCGs.
+    pub fn set_layers(&self, overrides: impl IntoIterator<Item = (ObjRef, bool)>) {
+        let map: HashMap<ObjRef, bool> = overrides.into_iter().collect();
+        let next = Arc::new(layers::Layers::with_overrides(&self.doc, &map));
+        *self.cache.layers.write() = Some(next);
+        let mut imp = self.cache.impostors.lock();
+        imp.map.clear();
+        imp.bytes = 0;
+        drop(imp);
+        self.cache.wordless.lock().clear();
     }
 
     /// Bytes kept of groups, images and glyphs, for looking into it.

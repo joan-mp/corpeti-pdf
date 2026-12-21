@@ -259,6 +259,19 @@ impl Pool {
         let s = self.0.state.lock();
         s.running.is_empty() && s.next(Instant::now()).is_ok_and(|j| j.is_none())
     }
+
+    /// Apply new Optional Content Group (layer) visibility overrides and re-render.
+    pub fn set_layers(&self, overrides: impl IntoIterator<Item = (corpeti_core::object::ObjRef, bool)>) {
+        let mut s = self.0.state.lock();
+        for r in &s.running {
+            r.cancel.set();
+        }
+        s.shots.clear();
+        s.texts.clear();
+        self.0.renderer.set_layers(overrides);
+        drop(s);
+        self.0.work.notify_all();
+    }
 }
 
 impl Drop for Pool {
