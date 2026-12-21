@@ -1040,6 +1040,8 @@ mod tests {
                 text: "Reviewed and approved".into(),
                 font_size: 13.0,
                 color: [0.1, 0.1, 0.15],
+                font: crate::annot::FreeTextFont::Serif,
+                bg_color: Some([1.0, 0.98, 0.88]),
             },
             Annotation::Ink {
                 strokes: vec![vec![(50.0, 320.0), (90.0, 340.0), (140.0, 310.0)]],
@@ -1047,6 +1049,7 @@ mod tests {
                 width: 2.2,
                 opacity: 1.0,
             },
+            Annotation::Arrow { from: (200.0, 320.0), to: (205.0, 322.0), color: [0.85, 0.2, 0.2], width: 2.0 },
             Annotation::Arrow { from: (200.0, 320.0), to: (320.0, 360.0), color: [0.85, 0.2, 0.2], width: 2.0 },
             Annotation::RectShape { rect: Rect::new(50.0, 220.0, 170.0, 280.0), color: [0.2, 0.7, 0.4], width: 2.0, fill: None },
             Annotation::CircleShape { rect: Rect::new(200.0, 220.0, 300.0, 280.0), color: [0.8, 0.5, 0.1], width: 2.0, fill: None },

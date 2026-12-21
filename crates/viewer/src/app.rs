@@ -1,8 +1,8 @@
 //! The reader: everything it shows and how it answers, without the window.
 
 use crate::annot_ui::{
-    self, ActiveFormEdit, ActiveNoteEdit, AnnotDraft, AnnotState, AnnotTool, SavedSignature, SignPadHit, SignPadState,
-    ToolbarHit, ANNOT_COLORS,
+    self, ActiveFormEdit, ActiveNoteEdit, AnnotDraft, AnnotState, AnnotTool, NoteEditKind, SavedSignature, SignPadHit,
+    SignPadState, TextCtxHit, ToolbarHit, ANNOT_BAR, ANNOT_COLORS, TEXT_BG_COLORS, TEXT_COLORS,
 };
 use crate::djvu::{self, DjvuDoc, DjvuOutline};
 use crate::editor::{Editor, EditorFindHit};
@@ -1557,8 +1557,13 @@ impl App {
         self.dirty = true;
     }
 
-    fn header(&self) -> f32 {
+    fn bar_height(&self) -> f32 {
         if self.fullscreen { 0.0 } else { HEADER }
+    }
+
+    fn header(&self) -> f32 {
+        let base = self.bar_height();
+        if self.book.as_ref().is_some_and(|b| b.annot.open) { base + ANNOT_BAR } else { base }
     }
 
     fn has_outline(&self) -> bool {
@@ -2614,6 +2619,15 @@ impl App {
                 None => CursorIcon::Default,
             };
         }
+        if self.book.as_ref().is_some_and(|b| b.annot.open) {
+            let (w, _) = self.logical();
+            if annot_ui::toolbar_hit(w, self.bar_height(), x, y).is_some() {
+                return CursorIcon::Pointer;
+            }
+        }
+        if self.text_ctx_hit_at(x, y).is_some() {
+            return CursorIcon::Pointer;
+        }
         if self.button_at(x, y) == Some(Button::PageField) {
             return CursorIcon::Text;
         }
@@ -2622,12 +2636,6 @@ impl App {
                 return CursorIcon::Grab;
             }
             return CursorIcon::Default;
-        }
-        if self.book.as_ref().is_some_and(|b| b.annot.open) {
-            let (w, h) = self.logical();
-            if annot_ui::toolbar_hit(w, h, x, y).is_some() {
-                return CursorIcon::Pointer;
-            }
         }
         if self.book.as_ref().is_some_and(|b| b.annot.placing_sig.is_some() || b.annot.tool != AnnotTool::Select) {
             return CursorIcon::Crosshair;
@@ -2954,6 +2962,17 @@ impl App {
         self.last_press = Some((now, x, y, times));
         if self.header_shown() && y < HEADER {
             return self.asks.push(if times == 2 { Ask::Maximize } else { Ask::Move });
+        }
+        // Top-bar embedded Annotation strip intercepts clicks right below the 44px header
+        if !middle && self.book.as_ref().is_some_and(|b| b.annot.open) {
+            let (w, _) = self.logical();
+            let bar_y = self.bar_height();
+            if y >= bar_y && y < bar_y + ANNOT_BAR {
+                if let Some(hit) = annot_ui::toolbar_hit(w, bar_y, x, y) {
+                    self.annot_toolbar_click(hit);
+                }
+                return;
+            }
         }
         if let Some([all, before, next, close]) = self.find_areas() {
             if close.has(x, y) {
@@ -3295,13 +3314,9 @@ impl App {
                     b.split_active = in_split;
                 }
             }
-            // Floating Annotation toolbar clicks
-            if self.book.as_ref().is_some_and(|b| b.annot.open) {
-                let (w, h) = self.logical();
-                if let Some(hit) = annot_ui::toolbar_hit(w, h, x, y) {
-                    self.annot_toolbar_click(hit);
-                    return;
-                }
+            // Contextual Free-Text styling menu (Font / Size / Color / Background)
+            if self.try_click_text_ctx_menu(x, y) {
+                return;
             }
             // Active AcroForm Choice dropdown menu click
             if self.try_click_choice_dropdown(x, y) {
@@ -3394,7 +3409,7 @@ impl App {
                 }
             }
             Button::Annotate => {
-                if let Some(b) = &mut self.book {
+                let toggled = if let Some(b) = &mut self.book {
                     if b.doc.is_some() {
                         b.annot.open = !b.annot.open;
                         if !b.annot.open {
@@ -3403,8 +3418,17 @@ impl App {
                             b.annot.commit_note_edit();
                             b.annot.commit_form_edit();
                         }
-                        self.bar_cache = None;
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
+                };
+                if toggled {
+                    self.bar_cache = None;
+                    self.side_cache = None;
+                    self.layout();
                 }
             }
             Button::Spread => self.cycle_spread(),
@@ -4446,6 +4470,12 @@ impl App {
                                 if has_anns || has_draft {
                                     let anns = b.annot.per_page.get(&p.page).map_or(&[][..], Vec::as_slice);
                                     let sel_idx = b.annot.selected.filter(|(sp, _)| *sp == p.page).map(|(_, i)| i);
+                                    let edit_ft_idx = b
+                                        .annot
+                                        .note_edit
+                                        .as_ref()
+                                        .filter(|e| e.kind == NoteEditKind::FreeText && e.page == p.page)
+                                        .map(|e| e.index);
                                     let page_draft = if has_draft { b.annot.draft.as_ref() } else { None };
                                     annot_ui::draw_page_annotations(
                                         &mut painter,
@@ -4457,6 +4487,7 @@ impl App {
                                         (*scale as f32) / k,
                                         anns,
                                         sel_idx,
+                                        edit_ft_idx,
                                         page_draft,
                                         b.annot.tool,
                                         b.annot.color(),
@@ -4865,7 +4896,7 @@ impl App {
             .as_ref()
             .and_then(|md| md.layout.as_ref().and_then(|l| l.active_heading(md.read_scroll)));
         let look = SideLook {
-            h,
+            h: h - top,
             k: self.k,
             scroll: self.side_scroll,
             hover: self.pointer.and_then(|(x, y)| self.row_at(x, y)),
@@ -5332,8 +5363,7 @@ impl App {
                 self.wait(until);
                 let cw = (self.fonts.width(&msg, 12.8) + 28.0).min((w - 32.0).max(120.0));
                 let tx = self.side() + ((w - self.side()) - cw) * 0.5;
-                let lift = if self.book.as_ref().is_some_and(|b| b.annot.open) { 72.0 } else { 46.0 };
-                self.card(f, Area::new(tx.max(8.0), h - lift, cw, 32.0), |p, a| p.label(&msg, a, 12.8, TEXT));
+                self.card(f, Area::new(tx.max(8.0), h - 46.0, cw, 32.0), |p, a| p.label(&msg, a, 12.8, TEXT));
             } else {
                 self.toast = None;
             }
@@ -5429,9 +5459,69 @@ impl App {
         None
     }
 
+    /// Apply Highlight / Underline / StrikeOut directly onto the currently selected PDF text.
+    /// Returns `true` if text was selected and marked up.
+    fn apply_selection_markup(&mut self, tool: AnnotTool) -> bool {
+        let Some((from, to)) = self.selected() else { return false };
+        let Some(b) = &mut self.book else { return false };
+        let color = b.annot.color();
+        let mut created_any = false;
+        let mut last_created = None;
+        b.annot.push_undo();
+        for page in from.0..=to.0 {
+            let (Some(ptxt), Some(entry)) = (b.pool.text(page), b.pages.get(page)) else { continue };
+            let Some(doc) = &entry.doc else { continue };
+            let Ok(page_obj) = doc.pages.page(doc, entry.page) else { continue };
+            let rot = (page_obj.rotate + entry.rotate_delta).rem_euclid(360);
+            let a = if page == from.0 { from.1 } else { 0 };
+            let z = if page == to.0 { to.1.min(ptxt.chars.len()) } else { ptxt.chars.len() };
+            if a >= z {
+                continue;
+            }
+            let boxes = ptxt.boxes(a..z);
+            let quads = annot_ui::text_boxes_to_quads(&boxes, page_obj.crop_box, rot);
+            if quads.is_empty() {
+                continue;
+            }
+            let ann = match tool {
+                AnnotTool::Underline => Annotation::Underline { quads, color, note: String::new() },
+                AnnotTool::StrikeOut => Annotation::StrikeOut { quads, color, note: String::new() },
+                _ => Annotation::Highlight { quads, color, opacity: 0.42, note: String::new() },
+            };
+            let list = b.annot.per_page.entry(page).or_default();
+            let idx = list.len();
+            list.push(ann);
+            last_created = Some((page, idx));
+            created_any = true;
+        }
+        if created_any {
+            b.select = None;
+            b.annot.selected = last_created;
+            b.annot.tool = AnnotTool::Select;
+            b.dirty = true;
+            self.bar_cache = None;
+            let msg = match tool {
+                AnnotTool::Underline => "Underlined selection",
+                AnnotTool::StrikeOut => "Struck out selection",
+                _ => "Highlighted selection — click it anytime to attach a note",
+            };
+            self.show_toast(msg);
+            true
+        } else {
+            let _ = b.annot.undo.pop();
+            false
+        }
+    }
+
     fn annot_toolbar_click(&mut self, hit: ToolbarHit) {
-        let mut open_sign = false;
         let mut toast: Option<String> = None;
+        let mut closed_bar = false;
+        // Selection-first Highlight / Underline / StrikeOut
+        if let ToolbarHit::Tool(t @ (AnnotTool::Highlight | AnnotTool::Underline | AnnotTool::StrikeOut)) = hit {
+            if self.apply_selection_markup(t) {
+                return;
+            }
+        }
         if let Some(b) = &mut self.book {
             b.annot.commit_note_edit();
             b.annot.commit_form_edit();
@@ -5442,7 +5532,8 @@ impl App {
                     if t == AnnotTool::Sign {
                         b.annot.ensure_sigs_loaded();
                         b.annot.sign_pad = Some(SignPadState::default());
-                        open_sign = true;
+                    } else if matches!(t, AnnotTool::Highlight | AnnotTool::Underline | AnnotTool::StrikeOut) {
+                        toast = Some("Select text first, then click icon — or drag across text".into());
                     } else {
                         toast = Some(t.tip().to_string());
                     }
@@ -5467,14 +5558,80 @@ impl App {
                     b.annot.tool = AnnotTool::Select;
                     b.annot.placing_sig = None;
                     b.annot.selected = None;
+                    closed_bar = true;
                 }
             }
         }
         self.bar_cache = None;
+        if closed_bar {
+            self.side_cache = None;
+            self.layout();
+        }
         if let Some(m) = toast {
             self.show_toast(m);
         }
-        let _ = open_sign;
+    }
+
+    fn active_freetext_area(&self) -> Option<(usize, usize, Area)> {
+        let (page, idx) = self.book.as_ref()?.annot.active_freetext_target()?;
+        let rect = match self.book.as_ref()?.annot.per_page.get(&page)?.get(idx)? {
+            Annotation::FreeText { rect, .. } => *rect,
+            _ => return None,
+        };
+        let (placed, crop, rot, pane) = self.pdf_page_screen_info(page)?;
+        Some((page, idx, annot_ui::page_rect_to_area(&placed, crop, rot, pane, self.k, rect)))
+    }
+
+    fn text_ctx_hit_at(&self, x: f32, y: f32) -> Option<TextCtxHit> {
+        if self.book.as_ref().is_some_and(|b| b.annot.sign_pad.is_some()) {
+            return None;
+        }
+        if matches!(self.drag, Drag::Annot) {
+            return None;
+        }
+        let (_, _, area) = self.active_freetext_area()?;
+        let (w, h) = self.logical();
+        annot_ui::text_ctx_hit(area, self.header(), w, h, x, y)
+    }
+
+    fn try_click_text_ctx_menu(&mut self, x: f32, y: f32) -> bool {
+        let Some((page, idx, area)) = self.active_freetext_area() else { return false };
+        let (w, h) = self.logical();
+        let Some(hit) = annot_ui::text_ctx_hit(area, self.header(), w, h, x, y) else { return false };
+        if let Some(b) = &mut self.book {
+            b.annot.push_undo();
+            if let Some(Annotation::FreeText { font, font_size, color, bg_color, .. }) =
+                b.annot.per_page.get_mut(&page).and_then(|l| l.get_mut(idx))
+            {
+                match hit {
+                    TextCtxHit::Font(f) => {
+                        *font = f;
+                        b.annot.text_font = f;
+                    }
+                    TextCtxHit::SizeDown => {
+                        *font_size = (*font_size - 2.0).clamp(8.0, 48.0);
+                        b.annot.text_size = *font_size;
+                    }
+                    TextCtxHit::SizeUp => {
+                        *font_size = (*font_size + 2.0).clamp(8.0, 48.0);
+                        b.annot.text_size = *font_size;
+                    }
+                    TextCtxHit::TextColor(i) => {
+                        let c = TEXT_COLORS[i.min(TEXT_COLORS.len() - 1)].0;
+                        *color = c;
+                        b.annot.text_color = c;
+                    }
+                    TextCtxHit::BgColor(i) => {
+                        let bg = TEXT_BG_COLORS[i.min(TEXT_BG_COLORS.len() - 1)].0;
+                        *bg_color = bg;
+                        b.annot.text_bg = bg;
+                    }
+                }
+                b.dirty = true;
+            }
+        }
+        self.bar_cache = None;
+        true
     }
 
     fn choose_signature_file(&self) {
@@ -5724,7 +5881,12 @@ impl App {
                     let idx = list.len();
                     list.push(Annotation::StickyNote { x: pt.0, y: pt.1, color, text: String::new() });
                     b.annot.selected = Some((page, idx));
-                    b.annot.note_edit = Some(ActiveNoteEdit { page, index: idx, text: String::new(), is_freetext: false });
+                    b.annot.note_edit = Some(ActiveNoteEdit {
+                        page,
+                        index: idx,
+                        text: String::new(),
+                        kind: NoteEditKind::StickyNote,
+                    });
                     b.annot.tool = AnnotTool::Select;
                     b.dirty = true;
                 }
@@ -5733,14 +5895,22 @@ impl App {
             }
             AnnotTool::FreeText => {
                 if let Some(b) = &mut self.book {
-                    let color = b.annot.color();
+                    let font = b.annot.text_font;
+                    let font_size = b.annot.text_size;
+                    let color = b.annot.text_color;
+                    let bg_color = b.annot.text_bg;
                     b.annot.push_undo();
-                    let rect = corpeti_core::geom::Rect::new(pt.0, pt.1 - 36.0, pt.0 + 210.0, pt.1 + 4.0);
+                    let rect = corpeti_core::geom::Rect::new(pt.0, pt.1 - 38.0, pt.0 + 220.0, pt.1 + 4.0);
                     let list = b.annot.per_page.entry(page).or_default();
                     let idx = list.len();
-                    list.push(Annotation::FreeText { rect, text: String::new(), font_size: 13.0, color });
+                    list.push(Annotation::FreeText { rect, text: String::new(), font_size, color, font, bg_color });
                     b.annot.selected = Some((page, idx));
-                    b.annot.note_edit = Some(ActiveNoteEdit { page, index: idx, text: String::new(), is_freetext: true });
+                    b.annot.note_edit = Some(ActiveNoteEdit {
+                        page,
+                        index: idx,
+                        text: String::new(),
+                        kind: NoteEditKind::FreeText,
+                    });
                     b.annot.tool = AnnotTool::Select;
                     b.dirty = true;
                 }
@@ -5802,46 +5972,28 @@ impl App {
             }
         }
 
-        // 3) Hit-test user-added annotations on this page (topmost first)
+        // 3) True geometry hit-test on user-added annotations (topmost first)
+        let tol_pt = (10.0 * self.k as f64 / (placed.w.max(1) as f64 / crop.width().max(1.0))).clamp(6.0, 22.0);
         let hit_ann = self.book.as_ref().and_then(|b| {
             let list = b.annot.per_page.get(&page)?;
-            list.iter().enumerate().rev().find_map(|(i, ann)| {
-                let a = annot_ui::page_rect_to_area(&placed, crop, rot, pane, self.k, ann.bounds());
-                let pad = Area::new(a.x - 4.0, a.y - 4.0, a.w + 8.0, a.h + 8.0);
-                pad.has(x, y).then_some(i)
-            })
+            list.iter()
+                .enumerate()
+                .rev()
+                .find_map(|(i, ann)| annot_ui::hit_test_annotation(ann, pt, tol_pt).then_some(i))
         });
         if let Some(idx) = hit_ann {
             if let Some(b) = &mut self.book {
-                let already = b.annot.selected == Some((page, idx));
                 b.annot.selected = Some((page, idx));
-                if already {
-                    if let Some(ann) = b.annot.per_page.get(&page).and_then(|l| l.get(idx)) {
-                        match ann {
-                            Annotation::StickyNote { text, .. } => {
-                                b.annot.note_edit = Some(ActiveNoteEdit {
-                                    page,
-                                    index: idx,
-                                    text: text.clone(),
-                                    is_freetext: false,
-                                });
-                                return true;
-                            }
-                            Annotation::FreeText { text, .. } => {
-                                b.annot.note_edit = Some(ActiveNoteEdit {
-                                    page,
-                                    index: idx,
-                                    text: text.clone(),
-                                    is_freetext: true,
-                                });
-                                return true;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                b.annot.push_undo();
-                b.annot.draft = Some(AnnotDraft::MoveAnnot { page, index: idx, last: pt });
+                // Always enter drag-ready MoveAnnot (even if already selected!) so FreeText/Ink/Shapes
+                // can ALWAYS be moved by dragging, while clicking without dragging opens editing/notes.
+                b.annot.draft = Some(AnnotDraft::MoveAnnot {
+                    page,
+                    index: idx,
+                    start: pt,
+                    last: pt,
+                    moved: false,
+                    pushed_undo: false,
+                });
             }
             self.drag = Drag::Annot;
             return true;
@@ -5976,12 +6128,28 @@ impl App {
                 }
             }
             AnnotDraft::Shape { page: dp, to, .. } if *dp == page => *to = pt,
-            AnnotDraft::MoveAnnot { page: dp, index, last } if *dp == page => {
-                let (dx, dy) = (pt.0 - last.0, pt.1 - last.1);
-                *last = pt;
-                if let Some(ann) = b.annot.per_page.get_mut(&page).and_then(|l| l.get_mut(*index)) {
-                    ann.translate(dx, dy);
-                    b.dirty = true;
+            AnnotDraft::MoveAnnot { page: dp, index, start, last, moved, pushed_undo } if *dp == page => {
+                if !*moved && (pt.0 - start.0).hypot(pt.1 - start.1) > 3.0 {
+                    *moved = true;
+                }
+                if *moved {
+                    let idx = *index;
+                    let (dx, dy) = (pt.0 - last.0, pt.1 - last.1);
+                    *last = pt;
+                    let need_undo = !*pushed_undo;
+                    *pushed_undo = true;
+                    // Borrow split: drop `draft` mutable borrow before `push_undo()`
+                    if need_undo {
+                        let d_clone = b.annot.draft.clone();
+                        b.annot.draft = None;
+                        b.annot.push_undo();
+                        b.annot.draft = d_clone;
+                    }
+                    b.annot.note_edit = None;
+                    if let Some(ann) = b.annot.per_page.get_mut(&page).and_then(|l| l.get_mut(idx)) {
+                        ann.translate(dx, dy);
+                        b.dirty = true;
+                    }
                 }
             }
             AnnotDraft::ResizeRect { page: dp, index, anchor } if *dp == page => {
@@ -6122,7 +6290,42 @@ impl App {
                         changed = true;
                     }
                 }
-                AnnotDraft::MoveAnnot { .. } | AnnotDraft::ResizeRect { .. } => {
+                AnnotDraft::MoveAnnot { page, index, moved, .. } => {
+                    if moved {
+                        changed = true;
+                    } else if let Some(ann) = b.annot.per_page.get(&page).and_then(|l| l.get(index)) {
+                        // Clicking without dragging opens editing for FreeText, StickyNote, or Highlight Note
+                        // (Underline & StrikeOut do NOT attach notes).
+                        match ann {
+                            Annotation::FreeText { text, .. } => {
+                                b.annot.note_edit = Some(ActiveNoteEdit {
+                                    page,
+                                    index,
+                                    text: text.clone(),
+                                    kind: NoteEditKind::FreeText,
+                                });
+                            }
+                            Annotation::StickyNote { text, .. } => {
+                                b.annot.note_edit = Some(ActiveNoteEdit {
+                                    page,
+                                    index,
+                                    text: text.clone(),
+                                    kind: NoteEditKind::StickyNote,
+                                });
+                            }
+                            Annotation::Highlight { note, .. } => {
+                                b.annot.note_edit = Some(ActiveNoteEdit {
+                                    page,
+                                    index,
+                                    text: note.clone(),
+                                    kind: NoteEditKind::HighlightNote,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                AnnotDraft::ResizeRect { .. } => {
                     changed = true;
                 }
             }
@@ -6169,12 +6372,15 @@ impl App {
                 }
                 _ => return false,
             }
-            // Live mirror text into the annotation so FreeText shows live on the page!
+            // Live mirror text into the annotation (StickyNote, Highlight Note, or FreeText)
             if let Some(ed) = &b.annot.note_edit {
                 if let Some(ann) = b.annot.per_page.get_mut(&ed.page).and_then(|l| l.get_mut(ed.index)) {
                     match ann {
                         Annotation::StickyNote { text: t, .. } | Annotation::FreeText { text: t, .. } => {
                             *t = ed.text.clone();
+                        }
+                        Annotation::Highlight { note, .. } => {
+                            *note = ed.text.clone();
                         }
                         _ => {}
                     }
@@ -6240,6 +6446,8 @@ impl App {
                     b.annot.open = false;
                     b.annot.selected = None;
                     self.bar_cache = None;
+                    self.side_cache = None;
+                    self.layout();
                 }
                 return true;
             }
@@ -6258,11 +6466,18 @@ impl App {
                     _ => None,
                 };
                 if let Some(t) = picked {
-                    b.annot.tool = t;
-                    b.annot.placing_sig = None;
-                    if t == AnnotTool::Sign {
-                        b.annot.ensure_sigs_loaded();
-                        b.annot.sign_pad = Some(SignPadState::default());
+                    if matches!(t, AnnotTool::Highlight | AnnotTool::Underline | AnnotTool::StrikeOut) {
+                        if self.apply_selection_markup(t) {
+                            return true;
+                        }
+                    }
+                    if let Some(b) = &mut self.book {
+                        b.annot.tool = t;
+                        b.annot.placing_sig = None;
+                        if t == AnnotTool::Sign {
+                            b.annot.ensure_sigs_loaded();
+                            b.annot.sign_pad = Some(SignPadState::default());
+                        }
                     }
                     return true;
                 }
@@ -6351,9 +6566,9 @@ impl App {
         let k = self.k;
         let pointer = self.pointer;
 
-        // 1) Active Sticky Note popup editor
+        // 1) Active Sticky Note OR Highlight Note popup editor
         let note_edit = self.book.as_ref().and_then(|b| b.annot.note_edit.clone());
-        if let Some(ed) = note_edit.filter(|e| !e.is_freetext) {
+        if let Some(ed) = note_edit.filter(|e| e.kind != NoteEditKind::FreeText) {
             if let Some((placed, crop, rot, pane)) = self.pdf_page_screen_info(ed.page) {
                 let anchor = self
                     .book
@@ -6364,14 +6579,43 @@ impl App {
                         annot_ui::page_pt_to_screen(&placed, crop, rot, pane, k, r.x1, r.y1)
                     })
                     .unwrap_or((w * 0.5, h * 0.4));
+                let title = match ed.kind {
+                    NoteEditKind::HighlightNote => "Highlight Note",
+                    _ => "Sticky Note",
+                };
                 let full = Area::new(0.0, 0.0, w, h);
                 let mut p = Painter::new(full, k, self.fonts);
-                annot_ui::draw_note_popup(&mut p, anchor, w, h, "Sticky Note", &ed.text, true);
+                annot_ui::draw_note_popup(&mut p, anchor, self.header(), w, h, title, &ed.text, true);
                 f.over(&p.pix, 0, 0);
             }
         }
 
-        // 2) Existing PDF Sticky Note read-only popup
+        // 2) Contextual Free-Text styling menu (Font / Size / Color / Background)
+        if !matches!(self.drag, Drag::Annot) && self.book.as_ref().is_none_or(|b| b.annot.sign_pad.is_none()) {
+            if let Some((page, idx, area)) = self.active_freetext_area() {
+                if let Some(Annotation::FreeText { font, font_size, color, bg_color, .. }) =
+                    self.book.as_ref().and_then(|b| b.annot.per_page.get(&page)?.get(idx)).cloned()
+                {
+                    let full = Area::new(0.0, 0.0, w, h);
+                    let mut p = Painter::new(full, k, self.fonts);
+                    annot_ui::draw_text_ctx_menu(
+                        &mut p,
+                        area,
+                        self.header(),
+                        w,
+                        h,
+                        font,
+                        font_size,
+                        color,
+                        bg_color,
+                        pointer,
+                    );
+                    f.over(&p.pix, 0, 0);
+                }
+            }
+        }
+
+        // 3) Existing PDF Sticky Note read-only popup
         let viewing = self.book.as_ref().and_then(|b| b.annot.viewing_note.clone());
         if let Some((page, note)) = viewing {
             if let Some((placed, crop, rot, pane)) = self.pdf_page_screen_info(page) {
@@ -6379,12 +6623,12 @@ impl App {
                 let title = if note.author.is_empty() { "Note".to_string() } else { format!("Note — {}", note.author) };
                 let full = Area::new(0.0, 0.0, w, h);
                 let mut p = Painter::new(full, k, self.fonts);
-                annot_ui::draw_note_popup(&mut p, anchor, w, h, &title, &note.text, false);
+                annot_ui::draw_note_popup(&mut p, anchor, self.header(), w, h, &title, &note.text, false);
                 f.over(&p.pix, 0, 0);
             }
         }
 
-        // 3) Active AcroForm Choice dropdown menu
+        // 4) Active AcroForm Choice dropdown menu
         let active_choice = self.book.as_ref().and_then(|b| match &b.annot.active_form {
             Some(ActiveFormEdit::Choice { page, annot_index, options, selected }) => {
                 Some((*page, *annot_index, options.clone(), selected.clone()))
@@ -6405,18 +6649,19 @@ impl App {
             }
         }
 
-        // 4) Floating Annotation Toolbar (bottom-center pill)
+        // 5) Top-Bar Embedded Icon-Only Annotation Sub-Bar
         if let Some(b) = &self.book {
             if b.annot.open && b.annot.sign_pad.is_none() {
-                let hover = pointer.and_then(|(mx, my)| annot_ui::toolbar_hit(w, h, mx, my));
-                let full = Area::new(0.0, 0.0, w, h);
-                let mut p = Painter::new(full, k, self.fonts);
-                annot_ui::draw_toolbar(&mut p, w, h, &b.annot, hover);
-                f.over(&p.pix, 0, 0);
+                let bar_y = self.bar_height();
+                let hover = pointer.and_then(|(mx, my)| annot_ui::toolbar_hit(w, bar_y, mx, my));
+                let strip = Area::new(0.0, bar_y, w, ANNOT_BAR + 36.0);
+                let mut p = Painter::new(strip, k, self.fonts);
+                annot_ui::draw_toolbar(&mut p, w, bar_y, &b.annot, hover);
+                f.over(&p.pix, 0, (bar_y * k).round() as i32);
             }
         }
 
-        // 5) Signature Pad modal
+        // 6) Signature Pad modal
         if let Some(b) = &self.book {
             if let Some(pad) = &b.annot.sign_pad {
                 let full = Area::new(0.0, 0.0, w, h);
@@ -6858,5 +7103,113 @@ mod tests {
         assert!(b.org_paste_pages(&token));
         assert_eq!(b.book.as_ref().unwrap().pages.len(), 3);
         assert!(b.book.as_ref().unwrap().dirty);
+    }
+
+    #[test]
+    fn annot_ux_ink_select_delete_freetext_move_and_highlight_notes() {
+        let pdf = b"%PDF-1.7\n\
+            1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+            2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj\n\
+            3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n\
+            4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n\
+            5 0 obj << /Length 48 >> stream\nBT /F1 18 Tf 72 700 Td (Hello Corpeti PDF) Tj ET\nendstream endobj\n";
+        let doc = Document::from_bytes(pdf.to_vec()).unwrap();
+        let mut app = App::new(Arc::new(|_| {}));
+        app.resize(1200, 800, 1.0);
+        app.show(PathBuf::from("annot.pdf"), doc);
+        app.book.as_mut().unwrap().annot.open = true;
+        app.layout();
+
+        // 1) Draw a short 3px arrow (must NOT panic) and a normal arrow
+        app.book.as_mut().unwrap().annot.tool = AnnotTool::Arrow;
+        app.point(Some((400.0, 400.0)));
+        app.press(true, false);
+        app.point(Some((403.0, 401.0)));
+        app.press(false, false);
+
+        // 2) Draw a Freehand Ink stroke from (500, 350) to (660, 430)
+        app.book.as_mut().unwrap().annot.tool = AnnotTool::Ink;
+        app.point(Some((500.0, 350.0)));
+        app.press(true, false);
+        app.point(Some((660.0, 430.0)));
+        app.press(false, false);
+        assert_eq!(app.book.as_ref().unwrap().annot.per_page.get(&0).map_or(0, Vec::len), 1);
+        let ink_bounds = app.book.as_ref().unwrap().annot.per_page[&0][0].bounds();
+        assert!(
+            ink_bounds.width() > 50.0 && ink_bounds.height() > 20.0,
+            "Ink::bounds() must return actual stroke bbox, got {ink_bounds:?}"
+        );
+
+        // Deselect, switch to Select tool, then click midpoint (580, 390) to select Ink stroke!
+        app.book.as_mut().unwrap().annot.tool = AnnotTool::Select;
+        app.book.as_mut().unwrap().annot.selected = None;
+        app.point(Some((580.0, 390.0)));
+        app.press(true, false);
+        app.press(false, false);
+        assert_eq!(
+            app.book.as_ref().unwrap().annot.selected,
+            Some((0, 0)),
+            "clicking midpoint of freehand ink stroke must select it"
+        );
+
+        // Delete selected Ink stroke via toolbar Delete
+        app.annot_toolbar_click(ToolbarHit::Delete);
+        assert_eq!(app.book.as_ref().unwrap().annot.per_page.get(&0).map_or(0, Vec::len), 0);
+
+        // 3) Create FreeText, keep it SELECTED, then drag it to move!
+        app.book.as_mut().unwrap().annot.tool = AnnotTool::FreeText;
+        app.point(Some((400.0, 300.0)));
+        app.press(true, false);
+        app.press(false, false);
+        // Type text while editing
+        app.key(&Key::Character("A".into()), Some("A"));
+        assert_eq!(app.book.as_ref().unwrap().annot.selected, Some((0, 0)));
+        let r0 = app.book.as_ref().unwrap().annot.per_page[&0][0].bounds();
+        // Drag while ALREADY SELECTED!
+        app.point(Some((430.0, 310.0)));
+        app.press(true, false);
+        app.point(Some((530.0, 360.0)));
+        app.press(false, false);
+        let r1 = app.book.as_ref().unwrap().annot.per_page[&0][0].bounds();
+        assert!(
+            (r1.x0 - r0.x0).abs() > 40.0 && (r1.y0 - r0.y0).abs() > 20.0,
+            "dragging an already-selected FreeText must move it: r0={r0:?} r1={r1:?}"
+        );
+
+        // 4) Clicking Highlight opens HighlightNote; clicking Underline/StrikeOut does NOT
+        let q = [100.0, 500.0, 260.0, 500.0, 100.0, 480.0, 260.0, 480.0];
+        {
+            let b = app.book.as_mut().unwrap();
+            let list = b.annot.per_page.entry(0).or_default();
+            list.push(Annotation::Highlight { quads: vec![q], color: [1.0, 0.9, 0.2], opacity: 0.42, note: String::new() });
+            list.push(Annotation::Underline { quads: vec![[100.0, 450.0, 260.0, 450.0, 100.0, 430.0, 260.0, 430.0]], color: [0.2, 0.8, 0.4], note: String::new() });
+            list.push(Annotation::StrikeOut { quads: vec![[100.0, 400.0, 260.0, 400.0, 100.0, 380.0, 260.0, 380.0]], color: [0.9, 0.2, 0.2], note: String::new() });
+        }
+        let (placed, crop, rot, pane) = app.pdf_page_screen_info(0).unwrap();
+        let (hx, hy) = annot_ui::page_pt_to_screen(&placed, crop, rot, pane, app.k, 180.0, 490.0);
+        app.point(Some((hx as f64, hy as f64)));
+        app.press(true, false);
+        app.press(false, false);
+        assert_eq!(
+            app.book.as_ref().unwrap().annot.note_edit.as_ref().map(|e| e.kind),
+            Some(NoteEditKind::HighlightNote),
+            "clicking Highlight must open HighlightNote"
+        );
+        let (ux, uy) = annot_ui::page_pt_to_screen(&placed, crop, rot, pane, app.k, 180.0, 440.0);
+        app.point(Some((ux as f64, uy as f64)));
+        app.press(true, false);
+        app.press(false, false);
+        assert!(
+            app.book.as_ref().unwrap().annot.note_edit.is_none(),
+            "clicking Underline must NOT open a note editor"
+        );
+        let (sx, sy) = annot_ui::page_pt_to_screen(&placed, crop, rot, pane, app.k, 180.0, 390.0);
+        app.point(Some((sx as f64, sy as f64)));
+        app.press(true, false);
+        app.press(false, false);
+        assert!(
+            app.book.as_ref().unwrap().annot.note_edit.is_none(),
+            "clicking StrikeOut must NOT open a note editor"
+        );
     }
 }

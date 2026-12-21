@@ -240,7 +240,8 @@ impl Annot<'_> {
                             let len = dx.hypot(dy);
                             if len > 1e-3 {
                                 let (ux, uy) = (dx / len, dy / len);
-                                let hl = (w * 5.0).clamp(7.0, len * 0.45);
+                                let max_hl = (len * 0.45).max(1.0);
+                                let hl = (w * 5.0).max(7.0).min(max_hl);
                                 let hw = hl * 0.5;
                                 let (bx, by) = (tip.0 - ux * hl, tip.1 - uy * hl);
                                 let (px, py) = (-uy * hw, ux * hw);

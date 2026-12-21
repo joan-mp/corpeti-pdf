@@ -10,6 +10,33 @@ use crate::render::text_string;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+/// Font family for Free-Text annotations (maps to standard PDF Base14 fonts).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum FreeTextFont {
+    #[default]
+    Sans,
+    Serif,
+    Mono,
+}
+
+impl FreeTextFont {
+    pub fn pdf_base_font(self) -> &'static [u8] {
+        match self {
+            FreeTextFont::Sans => b"Helvetica",
+            FreeTextFont::Serif => b"Times-Roman",
+            FreeTextFont::Mono => b"Courier",
+        }
+    }
+
+    pub fn pdf_name(self) -> &'static str {
+        match self {
+            FreeTextFont::Sans => "Helv",
+            FreeTextFont::Serif => "TiRo",
+            FreeTextFont::Mono => "Cour",
+        }
+    }
+}
+
 /// A user-authored annotation in PDF page user-space coordinates (origin bottom-left).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Annotation {
@@ -45,6 +72,8 @@ pub enum Annotation {
         text: String,
         font_size: f64,
         color: [f64; 3],
+        font: FreeTextFont,
+        bg_color: Option<[f64; 3]>,
     },
     /// Freehand ink drawing (one or more polylines in page user space).
     Ink {
@@ -111,7 +140,7 @@ impl Annotation {
             | Annotation::CircleShape { rect, .. }
             | Annotation::Signature { rect, .. } => norm_rect(*rect),
             Annotation::Ink { strokes, width, .. } => {
-                let mut r = Rect::new(f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                let mut r = Rect::EMPTY;
                 for st in strokes {
                     for &(x, y) in st {
                         r.x0 = r.x0.min(x);
@@ -184,7 +213,7 @@ impl Annotation {
 }
 
 pub fn quads_bounds(quads: &[[f64; 8]]) -> Rect {
-    let mut r = Rect::new(f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut r = Rect::EMPTY;
     for q in quads {
         for i in (0..8).step_by(2) {
             r.x0 = r.x0.min(q[i]);
@@ -484,7 +513,7 @@ pub(crate) fn build_annotation_object(
 
     let mut extras = Vec::new();
     let ap_num = alloc();
-    let mut need_helv = false;
+    let mut need_font: Option<FreeTextFont> = None;
     let mut need_mult_gs = false;
     let mut img_xobj: Option<(u32, Option<u32>)> = None;
 
@@ -579,22 +608,30 @@ pub(crate) fn build_annotation_object(
                 y0 + h * 0.28
             );
         }
-        Annotation::FreeText { rect: r, text, font_size, color } => {
+        Annotation::FreeText { rect: r, text, font_size, color, font, bg_color } => {
             d.insert("Subtype", Object::Name(Name::new(b"FreeText")));
             d.insert("Contents", pdf_str(text.as_bytes()));
-            let da = format!("/Helv {:.2} Tf {:.4} {:.4} {:.4} rg", font_size, color[0], color[1], color[2]);
+            let fname = font.pdf_name();
+            let da = format!("/{fname} {:.2} Tf {:.4} {:.4} {:.4} rg", font_size, color[0], color[1], color[2]);
             d.insert("DA", pdf_str(da.as_bytes()));
-            need_helv = true;
+            if let Some(bg) = bg_color {
+                d.insert("C", rgb_arr(*bg));
+            }
+            need_font = Some(*font);
             let rn = norm_rect(*r);
             let fs = font_size.clamp(6.0, 96.0);
-            let _ = writeln!(
-                ops,
-                "q {:.3} {:.3} {:.3} {:.3} re W n BT /Helv {fs:.2} Tf {:.4} {:.4} {:.4} rg",
-                rn.x0, rn.y0, rn.width(), rn.height(), color[0], color[1], color[2]
-            );
+            let _ = writeln!(ops, "q {:.3} {:.3} {:.3} {:.3} re W n", rn.x0, rn.y0, rn.width(), rn.height());
+            if let Some(bg) = bg_color {
+                let _ = writeln!(
+                    ops,
+                    "{:.4} {:.4} {:.4} rg {:.3} {:.3} {:.3} {:.3} re f",
+                    bg[0], bg[1], bg[2], rn.x0, rn.y0, rn.width(), rn.height()
+                );
+            }
+            let _ = writeln!(ops, "BT /{fname} {fs:.2} Tf {:.4} {:.4} {:.4} rg", color[0], color[1], color[2]);
             let mut y = rn.y1 - fs * 1.05;
-            for line in wrap_pdf_lines(text, (rn.width() - 6.0).max(20.0), fs) {
-                let _ = write!(ops, "1 0 0 1 {:.3} {:.3} Tm <", rn.x0 + 3.0, y);
+            for line in wrap_pdf_lines(text, (rn.width() - 8.0).max(20.0), fs) {
+                let _ = write!(ops, "1 0 0 1 {:.3} {:.3} Tm <", rn.x0 + 4.0, y);
                 for b in encode_winansi(&line) {
                     let _ = write!(ops, "{b:02X}");
                 }
@@ -671,7 +708,8 @@ pub(crate) fn build_annotation_object(
             let len = dx.hypot(dy);
             if len > 1e-3 {
                 let (ux, uy) = (dx / len, dy / len);
-                let head_len = (lw * 5.0).clamp(8.0, len * 0.45);
+                let max_hl = (len * 0.45).max(1.0);
+                let head_len = (lw * 5.0).max(8.0).min(max_hl);
                 let head_w = head_len * 0.52;
                 let base_x = to.0 - ux * head_len;
                 let base_y = to.1 - uy * head_len;
@@ -767,14 +805,14 @@ pub(crate) fn build_annotation_object(
 
     // Build Form XObject /AP /N stream
     let mut resources = Dict::new();
-    if need_helv {
-        let mut helv = Dict::new();
-        helv.insert("Type", Object::Name(Name::new(b"Font")));
-        helv.insert("Subtype", Object::Name(Name::new(b"Type1")));
-        helv.insert("BaseFont", Object::Name(Name::new(b"Helvetica")));
-        helv.insert("Encoding", Object::Name(Name::new(b"WinAnsiEncoding")));
+    if let Some(ft_font) = need_font {
+        let mut fdict = Dict::new();
+        fdict.insert("Type", Object::Name(Name::new(b"Font")));
+        fdict.insert("Subtype", Object::Name(Name::new(b"Type1")));
+        fdict.insert("BaseFont", Object::Name(Name::new(ft_font.pdf_base_font())));
+        fdict.insert("Encoding", Object::Name(Name::new(b"WinAnsiEncoding")));
         let mut fonts = Dict::new();
-        fonts.insert("Helv", Object::Dict(Arc::new(helv)));
+        fonts.insert(ft_font.pdf_name(), Object::Dict(Arc::new(fdict)));
         resources.insert("Font", Object::Dict(Arc::new(fonts)));
     }
     if need_mult_gs {

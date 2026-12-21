@@ -1,15 +1,19 @@
-//! Interactive PDF Annotation, AcroForm & Signature UI state, rendering,
-//! hit-testing, and local signature vault (`~/.local/share/corpeti/signatures/`).
+//! Interactive PDF Annotation, AcroForm & Signature UI state, top-bar icon
+//! strip, Free-Text contextual styling menu, geometry hit-testing, and local
+//! signature vault (`~/.local/share/corpeti/signatures/`).
 
 use crate::md_media;
 use crate::paint::{Area, Fonts, Painter, Rgb, Style, ACCENT, BAR, CANVAS, DIM, EDGE, RAISED, TEXT};
 use crate::view::Placed;
-use corpeti_core::annot::{Annotation, ExistingNote, FormField, FormValue};
+use corpeti_core::annot::{Annotation, ExistingNote, FormField, FormValue, FreeTextFont};
 use corpeti_core::geom::Rect;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tiny_skia::{Pixmap, PremultipliedColorU8};
+
+/// Height of the embedded top annotation sub-bar when Annotate mode is active.
+pub const ANNOT_BAR: f32 = 40.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum AnnotTool {
@@ -42,28 +46,12 @@ impl AnnotTool {
         AnnotTool::Sign,
     ];
 
-    pub fn short(self) -> &'static str {
-        match self {
-            AnnotTool::Select => "Sel",
-            AnnotTool::Highlight => "Hi",
-            AnnotTool::Underline => "U",
-            AnnotTool::StrikeOut => "S",
-            AnnotTool::Note => "Note",
-            AnnotTool::FreeText => "Txt",
-            AnnotTool::Ink => "Pen",
-            AnnotTool::Arrow => "Arr",
-            AnnotTool::Rect => "Box",
-            AnnotTool::Circle => "Ovl",
-            AnnotTool::Sign => "Sign",
-        }
-    }
-
     pub fn tip(self) -> &'static str {
         match self {
             AnnotTool::Select => "Select / Forms  Esc",
-            AnnotTool::Highlight => "Highlight text  H",
-            AnnotTool::Underline => "Underline text  U",
-            AnnotTool::StrikeOut => "Strikethrough text  S",
+            AnnotTool::Highlight => "Highlight selected text  H",
+            AnnotTool::Underline => "Underline selected text  U",
+            AnnotTool::StrikeOut => "Strikethrough selected text  S",
             AnnotTool::Note => "Sticky Note  N",
             AnnotTool::FreeText => "Free-Text  T",
             AnnotTool::Ink => "Freehand Pen  P",
@@ -83,6 +71,23 @@ pub const ANNOT_COLORS: [([f64; 3], Rgb, &str); 5] = [
     ([0.10, 0.14, 0.28], [0x26, 0x32, 0x52], "Ink"),
 ];
 
+pub const TEXT_COLORS: [([f64; 3], Rgb, &str); 6] = [
+    ([0.10, 0.14, 0.22], [0x1c, 0x24, 0x38], "Ink"),
+    ([0.86, 0.22, 0.22], [0xdc, 0x38, 0x38], "Red"),
+    ([0.14, 0.46, 0.88], [0x24, 0x75, 0xe0], "Blue"),
+    ([0.14, 0.62, 0x38 as f64 / 255.0], [0x24, 0x9e, 0x38], "Green"),
+    ([0.85, 0.56, 0.08], [0xd9, 0x8f, 0x14], "Amber"),
+    ([0.96, 0.96, 0.96], [0xf5, 0xf5, 0xf5], "White"),
+];
+
+pub const TEXT_BG_COLORS: [(Option<[f64; 3]>, Rgb, &str); 5] = [
+    (None, [0x2a, 0x2b, 0x30], "Transparent"),
+    (Some([1.0, 1.0, 1.0]), [0xff, 0xff, 0xff], "White"),
+    (Some([1.0, 0.97, 0.84]), [0xff, 0xf7, 0xd6], "Cream"),
+    (Some([0.90, 0.95, 1.0]), [0xe6, 0xf2, 0xff], "Sky"),
+    (Some([0.14, 0.16, 0.21]), [0x24, 0x29, 0x36], "Slate"),
+];
+
 #[inline]
 pub fn rgb_from_f64(c: [f64; 3]) -> Rgb {
     [
@@ -90,6 +95,15 @@ pub fn rgb_from_f64(c: [f64; 3]) -> Rgb {
         (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
         (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
     ]
+}
+
+#[inline]
+pub fn freetext_style(font: FreeTextFont) -> Style {
+    match font {
+        FreeTextFont::Sans => Style::Regular,
+        FreeTextFont::Serif => Style::Math,
+        FreeTextFont::Mono => Style::Mono,
+    }
 }
 
 /// Locally saved signature (vector pen strokes and/or imported PNG/SVG image).
@@ -130,8 +144,15 @@ pub enum AnnotDraft {
     TextMarkup { page: usize, start: (f64, f64), end: (f64, f64) },
     Ink { page: usize, pts: Vec<(f64, f64)> },
     Shape { page: usize, from: (f64, f64), to: (f64, f64) },
-    MoveAnnot { page: usize, index: usize, last: (f64, f64) },
+    MoveAnnot { page: usize, index: usize, start: (f64, f64), last: (f64, f64), moved: bool, pushed_undo: bool },
     ResizeRect { page: usize, index: usize, anchor: (f64, f64) },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoteEditKind {
+    StickyNote,
+    HighlightNote,
+    FreeText,
 }
 
 #[derive(Clone)]
@@ -139,7 +160,7 @@ pub struct ActiveNoteEdit {
     pub page: usize,
     pub index: usize,
     pub text: String,
-    pub is_freetext: bool,
+    pub kind: NoteEditKind,
 }
 
 #[derive(Clone)]
@@ -159,12 +180,17 @@ pub struct AnnotState {
     pub tool: AnnotTool,
     pub color_idx: usize,
     pub stroke_width: f64,
+    /// Defaults for newly created Free-Text annotations.
+    pub text_font: FreeTextFont,
+    pub text_size: f64,
+    pub text_color: [f64; 3],
+    pub text_bg: Option<[f64; 3]>,
     /// User-added annotations keyed by virtual page index.
     pub per_page: HashMap<usize, Vec<Annotation>>,
-    /// Currently selected annotation `(page, index)` for move/resize/delete.
+    /// Currently selected annotation `(page, index)` for move/resize/delete/contextual edit.
     pub selected: Option<(usize, usize)>,
     pub draft: Option<AnnotDraft>,
-    /// Inline editor for a Sticky Note popup or FreeText box.
+    /// Inline editor for a Sticky Note popup, Highlight Note popup, or FreeText box.
     pub note_edit: Option<ActiveNoteEdit>,
     /// Read-only popup when clicking an existing PDF sticky note.
     pub viewing_note: Option<(usize, ExistingNote)>,
@@ -195,6 +221,10 @@ impl Default for AnnotState {
             tool: AnnotTool::Select,
             color_idx: 0,
             stroke_width: 2.2,
+            text_font: FreeTextFont::Sans,
+            text_size: 13.0,
+            text_color: TEXT_COLORS[0].0,
+            text_bg: None,
             per_page: HashMap::new(),
             selected: None,
             draft: None,
@@ -273,6 +303,9 @@ impl AnnotState {
                         Annotation::StickyNote { text, .. } | Annotation::FreeText { text, .. } => {
                             *text = ed.text;
                         }
+                        Annotation::Highlight { note, .. } => {
+                            *note = ed.text;
+                        }
                         _ => {}
                     }
                 }
@@ -300,6 +333,17 @@ impl AnnotState {
             }
         }
         false
+    }
+
+    /// Return `(page, index)` if the currently selected or edited annotation is a `FreeText`.
+    pub fn active_freetext_target(&self) -> Option<(usize, usize)> {
+        if let Some(ed) = &self.note_edit {
+            if ed.kind == NoteEditKind::FreeText {
+                return Some((ed.page, ed.index));
+            }
+        }
+        let (p, i) = self.selected?;
+        matches!(self.per_page.get(&p)?.get(i)?, Annotation::FreeText { .. }).then_some((p, i))
     }
 }
 
@@ -367,6 +411,91 @@ pub fn page_rect_to_area(
     Area::new(lx, ty, (x0 - x1).abs().max(2.0), (y0 - y1).abs().max(2.0))
 }
 
+// ------------------------------------------------------------ True Geometry Hit-Testing
+
+fn dist_pt_to_seg(pt: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (vx, vy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = vx * vx + vy * vy;
+    if len2 <= 1e-9 {
+        return (pt.0 - a.0).hypot(pt.1 - a.1);
+    }
+    let t = (((pt.0 - a.0) * vx + (pt.1 - a.1) * vy) / len2).clamp(0.0, 1.0);
+    let (px, py) = (a.0 + vx * t, a.1 + vy * t);
+    (pt.0 - px).hypot(pt.1 - py)
+}
+
+/// Accurate geometry hit-testing in PDF page user-space so freehand `Ink` drawings,
+/// `Arrow` shafts, hollow `Rect`/`Circle` borders, and `Highlight` quads can always
+/// be selected cleanly without overlapping bounding boxes blocking clicks.
+pub fn hit_test_annotation(ann: &Annotation, pt: (f64, f64), tol_pt: f64) -> bool {
+    let tol = tol_pt.max(6.0);
+    match ann {
+        Annotation::Highlight { quads, .. }
+        | Annotation::Underline { quads, .. }
+        | Annotation::StrikeOut { quads, .. } => quads.iter().any(|q| {
+            let x0 = q[0].min(q[2]).min(q[4]).min(q[6]) - 3.0;
+            let x1 = q[0].max(q[2]).max(q[4]).max(q[6]) + 3.0;
+            let y0 = q[1].min(q[3]).min(q[5]).min(q[7]) - 3.0;
+            let y1 = q[1].max(q[3]).max(q[5]).max(q[7]) + 3.0;
+            pt.0 >= x0 && pt.0 <= x1 && pt.1 >= y0 && pt.1 <= y1
+        }),
+        Annotation::StickyNote { .. } | Annotation::FreeText { .. } | Annotation::Signature { .. } => {
+            let b = ann.bounds();
+            pt.0 >= b.x0 - 4.0 && pt.0 <= b.x1 + 4.0 && pt.1 >= b.y0 - 4.0 && pt.1 <= b.y1 + 4.0
+        }
+        Annotation::Ink { strokes, width, .. } => {
+            let r = (width * 0.5 + tol).max(9.0);
+            for st in strokes {
+                if st.len() == 1 {
+                    if (pt.0 - st[0].0).hypot(pt.1 - st[0].1) <= r {
+                        return true;
+                    }
+                } else {
+                    for seg in st.windows(2) {
+                        if dist_pt_to_seg(pt, seg[0], seg[1]) <= r {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        Annotation::Arrow { from, to, width, .. } => {
+            let r = (width * 0.5 + tol).max(9.0);
+            dist_pt_to_seg(pt, *from, *to) <= r
+        }
+        Annotation::RectShape { rect, width, fill, .. } => {
+            let b = Rect::new(rect.x0.min(rect.x1), rect.y0.min(rect.y1), rect.x0.max(rect.x1), rect.y0.max(rect.y1));
+            let r = (width * 0.5 + tol).max(8.0);
+            if fill.is_some() {
+                return pt.0 >= b.x0 - r && pt.0 <= b.x1 + r && pt.1 >= b.y0 - r && pt.1 <= b.y1 + r;
+            }
+            let edges = [
+                ((b.x0, b.y0), (b.x1, b.y0)),
+                ((b.x1, b.y0), (b.x1, b.y1)),
+                ((b.x1, b.y1), (b.x0, b.y1)),
+                ((b.x0, b.y1), (b.x0, b.y0)),
+            ];
+            edges.iter().any(|&(a, e)| dist_pt_to_seg(pt, a, e) <= r)
+        }
+        Annotation::CircleShape { rect, width, fill, .. } => {
+            let b = Rect::new(rect.x0.min(rect.x1), rect.y0.min(rect.y1), rect.x0.max(rect.x1), rect.y0.max(rect.y1));
+            let cx = (b.x0 + b.x1) * 0.5;
+            let cy = (b.y0 + b.y1) * 0.5;
+            let rx = (b.width() * 0.5).max(1.0);
+            let ry = (b.height() * 0.5).max(1.0);
+            let dx = (pt.0 - cx) / rx;
+            let dy = (pt.1 - cy) / ry;
+            let d = dx.hypot(dy);
+            if fill.is_some() {
+                return d <= 1.0 + tol / rx.min(ry);
+            }
+            let band = ((width * 0.5 + tol).max(8.0)) / rx.min(ry);
+            (d - 1.0).abs() <= band.max(0.12)
+        }
+    }
+}
+
 // ------------------------------------------------------------ Overlay rendering
 
 pub fn rgba_to_pixmap(w: u32, h: u32, rgba: &[u8]) -> Option<Pixmap> {
@@ -393,6 +522,7 @@ pub fn draw_page_annotations(
     scale_pt_to_logical: f32,
     annots: &[Annotation],
     selected_idx: Option<usize>,
+    editing_freetext_idx: Option<usize>,
     draft: Option<&AnnotDraft>,
     tool: AnnotTool,
     draft_color: [f64; 3],
@@ -402,12 +532,12 @@ pub fn draw_page_annotations(
     let map_r = |r: Rect| page_rect_to_area(placed, crop, rot, pane_px, k, r);
 
     for (idx, ann) in annots.iter().enumerate() {
-        draw_one_annotation(p, ann, &map, &map_r, scale_pt_to_logical);
+        let is_editing_ft = editing_freetext_idx == Some(idx);
+        draw_one_annotation(p, ann, &map, &map_r, scale_pt_to_logical, is_editing_ft);
         if selected_idx == Some(idx) {
             let a = map_r(ann.bounds());
             let sel_box = Area::new(a.x - 3.0, a.y - 3.0, a.w + 6.0, a.h + 6.0);
             p.stroke_rect(sel_box, 3.0, 1.5, ACCENT, 0.95);
-            // Bottom-right resize handle for resizable boxes/signatures
             if matches!(
                 ann,
                 Annotation::Signature { .. }
@@ -422,7 +552,6 @@ pub fn draw_page_annotations(
         }
     }
 
-    // Live preview of in-progress drag draft
     if let Some(d) = draft {
         match d {
             AnnotDraft::TextMarkup { start, end, .. } => {
@@ -433,7 +562,7 @@ pub fn draw_page_annotations(
                     AnnotTool::StrikeOut => Annotation::StrikeOut { quads: vec![q], color: draft_color, note: String::new() },
                     _ => Annotation::Highlight { quads: vec![q], color: draft_color, opacity: 0.40, note: String::new() },
                 };
-                draw_one_annotation(p, &preview, &map, &map_r, scale_pt_to_logical);
+                draw_one_annotation(p, &preview, &map, &map_r, scale_pt_to_logical, false);
             }
             AnnotDraft::Ink { pts, .. } => {
                 let preview = Annotation::Ink {
@@ -442,7 +571,7 @@ pub fn draw_page_annotations(
                     width: stroke_width,
                     opacity: 1.0,
                 };
-                draw_one_annotation(p, &preview, &map, &map_r, scale_pt_to_logical);
+                draw_one_annotation(p, &preview, &map, &map_r, scale_pt_to_logical, false);
             }
             AnnotDraft::Shape { from, to, .. } => {
                 let r = Rect::new(from.0.min(to.0), from.1.min(to.1), from.0.max(to.0), from.1.max(to.1));
@@ -451,7 +580,7 @@ pub fn draw_page_annotations(
                     AnnotTool::Circle => Annotation::CircleShape { rect: r, color: draft_color, width: stroke_width, fill: None },
                     _ => Annotation::RectShape { rect: r, color: draft_color, width: stroke_width, fill: None },
                 };
-                draw_one_annotation(p, &preview, &map, &map_r, scale_pt_to_logical);
+                draw_one_annotation(p, &preview, &map, &map_r, scale_pt_to_logical, false);
             }
             _ => {}
         }
@@ -464,13 +593,35 @@ fn draw_one_annotation(
     map: &dyn Fn(f64, f64) -> (f32, f32),
     map_r: &dyn Fn(Rect) -> Area,
     scale: f32,
+    is_editing_ft: bool,
 ) {
     match ann {
-        Annotation::Highlight { quads, color, opacity, .. } => {
+        Annotation::Highlight { quads, color, opacity, note } => {
             let rgb = rgb_from_f64(*color);
             for q in quads {
                 let pts = [map(q[0], q[1]), map(q[2], q[3]), map(q[6], q[7]), map(q[4], q[5])];
                 p.fill_poly(&pts, rgb, (*opacity as f32).clamp(0.15, 0.55));
+            }
+            // Small crisp note indicator badge when a highlight has an attached comment
+            if !note.trim().is_empty() {
+                if let Some(q0) = quads.first() {
+                    let (rx, ry) = map(q0[2], q0[3]);
+                    let badge = Area::new(rx - 5.0, ry - 5.0, 11.0, 11.0);
+                    p.rect(badge, 3.0, ACCENT, 0.96);
+                    p.stroke_rect(badge, 3.0, 1.0, EDGE, 0.9);
+                    p.polyline(
+                        &[(badge.x + 2.5, badge.y + 4.0), (badge.x + 8.5, badge.y + 4.0)],
+                        1.0,
+                        EDGE,
+                        0.9,
+                    );
+                    p.polyline(
+                        &[(badge.x + 2.5, badge.y + 7.0), (badge.x + 6.8, badge.y + 7.0)],
+                        1.0,
+                        EDGE,
+                        0.9,
+                    );
+                }
             }
         }
         Annotation::Underline { quads, color, .. } => {
@@ -512,17 +663,27 @@ fn draw_one_annotation(
                 p.polyline(&[(lx0, y), (rx, y)], 1.2, [0x2a, 0x24, 0x1c], 0.8);
             }
         }
-        Annotation::FreeText { rect, text, font_size, color } => {
+        Annotation::FreeText { rect, text, font_size, color, font, bg_color } => {
             let a = map_r(*rect);
+            if let Some(bg) = bg_color {
+                p.rect(a, 3.0, rgb_from_f64(*bg), 0.96);
+            } else if is_editing_ft {
+                p.rect(a, 3.0, [0xff, 0xff, 0xff], 0.40);
+            }
             let rgb = rgb_from_f64(*color);
+            let style = freetext_style(*font);
             let fs = (*font_size as f32 * scale).clamp(7.0, 72.0);
-            let mut y = a.y + fs * 1.05;
-            for line in text.split('\n') {
-                p.text(line, a.x + 3.0, y, fs, rgb);
+            let shown = if is_editing_ft { format!("{text}|") } else { text.clone() };
+            let mut y = a.y + fs * 1.08;
+            for line in shown.split('\n') {
+                p.text_styled(style, line, a.x + 4.0, y, fs, rgb);
                 y += fs * 1.25;
                 if y > a.y + a.h + fs {
                     break;
                 }
+            }
+            if text.is_empty() && is_editing_ft {
+                p.text_styled(style, "Type text…", a.x + 12.0, a.y + fs * 1.08, fs, [0x88, 0x8a, 0x92]);
             }
         }
         Annotation::Ink { strokes, color, width, opacity } => {
@@ -545,7 +706,8 @@ fn draw_one_annotation(
             let len = dx.hypot(dy);
             if len > 1.5 {
                 let (ux, uy) = (dx / len, dy / len);
-                let hl = (w * 5.0).clamp(8.0, len * 0.45);
+                let max_hl = (len * 0.45).max(1.0);
+                let hl = (w * 5.0).max(8.0).min(max_hl);
                 let hw = hl * 0.52;
                 let base = (p1.0 - ux * hl, p1.1 - uy * hl);
                 let (px, py) = (-uy * hw, ux * hw);
@@ -616,7 +778,6 @@ pub fn draw_page_forms(
         };
         let modified = values.get(&(page, f.annot_index));
 
-        // Subtle interactive form tint so fillable fields feel discoverable without clutter
         if is_active {
             p.rect(a, 2.0, [0xff, 0xff, 0xff], 0.96);
             p.stroke_rect(a, 2.0, 1.6, ACCENT, 0.98);
@@ -628,7 +789,6 @@ pub fn draw_page_forms(
             p.stroke_rect(a, 2.0, 1.2, [0x4a, 0x86, 0xd8], 0.65);
         }
 
-        // Render live edited or active value over the widget rect
         if let Some(ActiveFormEdit::Text { page: fp, annot_index, text, multiline }) = active_form {
             if *fp == page && *annot_index == f.annot_index {
                 let fs = (a.h * 0.62).clamp(9.0, 15.0);
@@ -678,7 +838,7 @@ pub fn draw_page_forms(
     }
 }
 
-// ------------------------------------------------------------ Floating Toolbar
+// ------------------------------------------------------------ Top-Bar Embedded Icon Toolbar
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ToolbarHit {
@@ -689,57 +849,210 @@ pub enum ToolbarHit {
     Close,
 }
 
-pub fn toolbar_rect(win_w: f32, win_h: f32) -> Area {
-    let w = (win_w - 28.0).clamp(420.0, 690.0);
-    let h = 44.0;
-    Area::new(((win_w - w) * 0.5).max(14.0), (win_h - h - 18.0).max(52.0), w, h)
+pub fn toolbar_rect(win_w: f32, header_h: f32) -> Area {
+    Area::new(0.0, header_h, win_w, ANNOT_BAR)
 }
 
-pub fn toolbar_items(win_w: f32, win_h: f32) -> (Area, Vec<(ToolbarHit, Area)>) {
-    let bar = toolbar_rect(win_w, win_h);
+pub fn toolbar_items(win_w: f32, header_h: f32) -> (Area, Vec<(ToolbarHit, Area)>) {
+    let bar = toolbar_rect(win_w, header_h);
     let mut items = Vec::new();
-    let mut x = bar.x + 8.0;
-    let y = bar.y + 6.0;
-    let bh = bar.h - 12.0;
+    let bh = 30.0;
+    let y = bar.y + (bar.h - bh) * 0.5;
 
-    // 11 compact tool pills
-    let tool_w = ((bar.w - 196.0) / AnnotTool::ALL.len() as f32).clamp(28.0, 42.0);
+    // Centered compact row of 11 icon buttons + 5 color dots + Delete/Undo/Close
+    let tool_w = 32.0f32;
+    let tools_total = AnnotTool::ALL.len() as f32 * (tool_w + 2.0);
+    let colors_total = ANNOT_COLORS.len() as f32 * 22.0;
+    let actions_total = 3.0 * 30.0;
+    let group_w = tools_total + 16.0 + colors_total + 16.0 + actions_total;
+    let mut x = ((win_w - group_w) * 0.5).max(8.0);
+
     for t in AnnotTool::ALL {
         items.push((ToolbarHit::Tool(t), Area::new(x, y, tool_w, bh)));
         x += tool_w + 2.0;
     }
 
-    // Divider gap + 5 color dots
-    x += 8.0;
+    x += 14.0;
     for i in 0..ANNOT_COLORS.len() {
-        items.push((ToolbarHit::Color(i), Area::new(x, y + 6.0, 20.0, 20.0)));
+        items.push((ToolbarHit::Color(i), Area::new(x, y + 5.0, 20.0, 20.0)));
         x += 22.0;
     }
 
-    // Right actions: Delete (if selected), Undo, Close
-    let rx = bar.x + bar.w - 8.0;
-    items.push((ToolbarHit::Close, Area::new(rx - 26.0, y, 26.0, bh)));
-    items.push((ToolbarHit::Undo, Area::new(rx - 56.0, y, 26.0, bh)));
-    items.push((ToolbarHit::Delete, Area::new(rx - 86.0, y, 26.0, bh)));
+    x += 14.0;
+    items.push((ToolbarHit::Delete, Area::new(x, y, 28.0, bh)));
+    x += 30.0;
+    items.push((ToolbarHit::Undo, Area::new(x, y, 28.0, bh)));
+    x += 30.0;
+    items.push((ToolbarHit::Close, Area::new(x, y, 28.0, bh)));
     (bar, items)
 }
 
-pub fn toolbar_hit(win_w: f32, win_h: f32, mx: f32, my: f32) -> Option<ToolbarHit> {
-    let (bar, items) = toolbar_items(win_w, win_h);
+pub fn toolbar_hit(win_w: f32, header_h: f32, mx: f32, my: f32) -> Option<ToolbarHit> {
+    let (bar, items) = toolbar_items(win_w, header_h);
     if !bar.has(mx, my) {
         return None;
     }
     items.into_iter().find(|(_, a)| a.has(mx, my)).map(|(h, _)| h)
 }
 
-pub fn draw_toolbar(p: &mut Painter, win_w: f32, win_h: f32, st: &AnnotState, hover: Option<ToolbarHit>) {
-    let (bar, items) = toolbar_items(win_w, win_h);
-    p.rect(Area::new(bar.x, bar.y + 3.0, bar.w, bar.h), 12.0, EDGE, 0.55);
-    p.rect(bar, 11.0, BAR, 0.97);
-    p.stroke_rect(bar, 11.0, 1.0, RAISED, 0.95);
+/// Crisp vector SVG-style icons for every annotation tool (no text words).
+fn draw_tool_icon(p: &mut Painter, tool: AnnotTool, a: Area, c: Rgb, swatch: Rgb) {
+    let cx = a.x + a.w * 0.5;
+    let cy = a.y + a.h * 0.5;
+    match tool {
+        AnnotTool::Select => {
+            // Classic sharp cursor pointer arrow
+            let pts = [
+                (cx - 4.0, cy - 6.5),
+                (cx - 4.0, cy + 5.5),
+                (cx - 0.8, cy + 2.5),
+                (cx + 1.8, cy + 6.5),
+                (cx + 3.6, cy + 5.5),
+                (cx + 1.2, cy + 1.6),
+                (cx + 5.2, cy + 1.6),
+            ];
+            p.polyline(&[pts[0], pts[1], pts[2], pts[3], pts[4], pts[5], pts[6], pts[0]], 1.4, c, 1.0);
+        }
+        AnnotTool::Highlight => {
+            // Angled chisel highlighter marker + colored highlight bar underneath
+            p.polyline(
+                &[
+                    (cx - 5.5, cy + 2.0),
+                    (cx + 1.5, cy - 5.5),
+                    (cx + 5.5, cy - 1.5),
+                    (cx - 1.5, cy + 5.5),
+                    (cx - 5.5, cy + 2.0),
+                ],
+                1.4,
+                c,
+                1.0,
+            );
+            p.polyline(&[(cx - 6.5, cy + 6.5), (cx + 6.5, cy + 6.5)], 2.6, swatch, 0.95);
+        }
+        AnnotTool::Underline => {
+            // Crisp U glyph vector + underline stroke
+            let u_pts = [
+                (cx - 4.2, cy - 6.0),
+                (cx - 4.2, cy + 0.5),
+                (cx - 3.2, cy + 2.8),
+                (cx - 1.2, cy + 3.8),
+                (cx + 1.2, cy + 3.8),
+                (cx + 3.2, cy + 2.8),
+                (cx + 4.2, cy + 0.5),
+                (cx + 4.2, cy - 6.0),
+            ];
+            p.polyline(&u_pts, 1.5, c, 1.0);
+            p.polyline(&[(cx - 5.8, cy + 6.5), (cx + 5.8, cy + 6.5)], 1.6, swatch, 1.0);
+        }
+        AnnotTool::StrikeOut => {
+            // Crisp S curve + horizontal strikethrough bar
+            let s_pts = [
+                (cx + 3.8, cy - 4.6),
+                (cx + 1.5, cy - 6.0),
+                (cx - 1.8, cy - 6.0),
+                (cx - 3.8, cy - 4.4),
+                (cx - 3.4, cy - 1.8),
+                (cx + 3.4, cy + 1.6),
+                (cx + 3.8, cy + 4.4),
+                (cx + 1.6, cy + 6.0),
+                (cx - 1.8, cy + 6.0),
+                (cx - 4.0, cy + 4.4),
+            ];
+            p.polyline(&s_pts, 1.4, c, 1.0);
+            p.polyline(&[(cx - 6.8, cy), (cx + 6.8, cy)], 1.6, swatch, 1.0);
+        }
+        AnnotTool::Note => {
+            // Sticky note square with folded bottom-right corner + 2 lines
+            p.polyline(
+                &[
+                    (cx - 5.8, cy - 5.8),
+                    (cx + 5.8, cy - 5.8),
+                    (cx + 5.8, cy + 2.2),
+                    (cx + 2.2, cy + 5.8),
+                    (cx - 5.8, cy + 5.8),
+                    (cx - 5.8, cy - 5.8),
+                ],
+                1.4,
+                c,
+                1.0,
+            );
+            p.polyline(&[(cx + 2.2, cy + 5.8), (cx + 2.2, cy + 2.2), (cx + 5.8, cy + 2.2)], 1.3, c, 1.0);
+            p.polyline(&[(cx - 3.2, cy - 2.0), (cx + 3.2, cy - 2.0)], 1.2, c, 0.85);
+            p.polyline(&[(cx - 3.2, cy + 1.0), (cx + 1.0, cy + 1.0)], 1.2, c, 0.85);
+        }
+        AnnotTool::FreeText => {
+            // Crisp vector typography "T"
+            p.polyline(&[(cx - 5.5, cy - 4.2), (cx - 5.5, cy - 5.8), (cx + 5.5, cy - 5.8), (cx + 5.5, cy - 4.2)], 1.5, c, 1.0);
+            p.polyline(&[(cx, cy - 5.8), (cx, cy + 5.8)], 1.6, c, 1.0);
+            p.polyline(&[(cx - 2.8, cy + 5.8), (cx + 2.8, cy + 5.8)], 1.5, c, 1.0);
+        }
+        AnnotTool::Ink => {
+            // Freehand wavy ink curve + pen tip
+            let wave = [
+                (cx - 6.5, cy + 4.0),
+                (cx - 4.0, cy - 2.5),
+                (cx - 1.5, cy + 3.5),
+                (cx + 1.2, cy - 3.0),
+                (cx + 3.8, cy + 2.5),
+                (cx + 6.5, cy - 4.0),
+            ];
+            p.polyline(&wave, 1.7, c, 1.0);
+        }
+        AnnotTool::Arrow => {
+            // Diagonal arrow from bottom-left to top-right
+            p.polyline(&[(cx - 5.8, cy + 5.5), (cx + 5.2, cy - 5.2)], 1.6, c, 1.0);
+            p.fill_poly(&[(cx + 6.2, cy - 6.2), (cx + 0.6, cy - 5.6), (cx + 5.6, cy - 0.6)], c, 1.0);
+        }
+        AnnotTool::Rect => {
+            p.stroke_rect(Area::new(cx - 6.2, cy - 4.8, 12.4, 9.6), 1.2, 1.5, c, 1.0);
+        }
+        AnnotTool::Circle => {
+            p.stroke_ellipse(Area::new(cx - 6.0, cy - 5.2, 12.0, 10.4), 1.5, c, 1.0);
+        }
+        AnnotTool::Sign => {
+            // Cursive signature flourish + baseline
+            let sig = [
+                (cx - 6.2, cy + 2.0),
+                (cx - 3.6, cy - 4.8),
+                (cx - 1.6, cy + 1.6),
+                (cx + 0.6, cy - 2.4),
+                (cx + 2.4, cy + 1.4),
+                (cx + 5.8, cy - 0.6),
+            ];
+            p.polyline(&sig, 1.5, c, 1.0);
+            p.polyline(&[(cx - 6.5, cy + 5.2), (cx + 6.5, cy + 5.2)], 1.2, c, 0.7);
+        }
+    }
+}
 
+pub fn draw_toolbar(p: &mut Painter, win_w: f32, header_h: f32, st: &AnnotState, hover: Option<ToolbarHit>) {
+    let (bar, items) = toolbar_items(win_w, header_h);
+    p.rect(bar, 0.0, BAR, 1.0);
+    p.rect(Area::new(bar.x, bar.y + bar.h - 1.0, bar.w, 1.0), 0.0, EDGE, 1.0);
+
+    // Subtle dividers between Tools | Colors | Actions
+    if let (Some((_, last_tool)), Some((_, first_col))) = (
+        items.iter().find(|(h, _)| *h == ToolbarHit::Tool(AnnotTool::Sign)),
+        items.iter().find(|(h, _)| *h == ToolbarHit::Color(0)),
+    ) {
+        let dx = (last_tool.x + last_tool.w + first_col.x) * 0.5;
+        p.rect(Area::new(dx, bar.y + 9.0, 1.0, bar.h - 18.0), 0.0, RAISED, 0.9);
+    }
+    if let (Some((_, last_col)), Some((_, del_btn))) = (
+        items.iter().find(|(h, _)| *h == ToolbarHit::Color(ANNOT_COLORS.len() - 1)),
+        items.iter().find(|(h, _)| *h == ToolbarHit::Delete),
+    ) {
+        let dx = (last_col.x + last_col.w + del_btn.x) * 0.5;
+        p.rect(Area::new(dx, bar.y + 9.0, 1.0, bar.h - 18.0), 0.0, RAISED, 0.9);
+    }
+
+    let swatch = ANNOT_COLORS[st.color_idx.min(ANNOT_COLORS.len() - 1)].1;
+    let mut hover_area = None;
     for (hit, a) in items {
         let is_hover = hover == Some(hit);
+        if is_hover {
+            hover_area = Some((hit, a));
+        }
         match hit {
             ToolbarHit::Tool(t) => {
                 let active = st.tool == t;
@@ -750,7 +1063,7 @@ pub fn draw_toolbar(p: &mut Painter, win_w: f32, win_h: f32, st: &AnnotState, ho
                     p.rect(a, 6.0, RAISED, 0.95);
                 }
                 let fg = if active { ACCENT } else if is_hover { TEXT } else { DIM };
-                p.label(t.short(), a, 11.2, fg);
+                draw_tool_icon(p, t, a, fg, swatch);
             }
             ToolbarHit::Color(ci) => {
                 let rgb = ANNOT_COLORS[ci].1;
@@ -785,8 +1098,8 @@ pub fn draw_toolbar(p: &mut Painter, win_w: f32, win_h: f32, st: &AnnotState, ho
         }
     }
 
-    // Subtle hover tooltip right above the floating toolbar
-    if let Some(h) = hover {
+    // Hover tooltip right below the embedded top annotation sub-bar
+    if let Some((h, ha)) = hover_area {
         let tip = match h {
             ToolbarHit::Tool(t) => t.tip(),
             ToolbarHit::Color(ci) => ANNOT_COLORS[ci].2,
@@ -795,21 +1108,205 @@ pub fn draw_toolbar(p: &mut Painter, win_w: f32, win_h: f32, st: &AnnotState, ho
             ToolbarHit::Close => "Close Annotate  Esc",
         };
         let tw = p.fonts.width(tip, 11.8) + 16.0;
-        let tx = (bar.x + (bar.w - tw) * 0.5).clamp(8.0, (win_w - tw - 8.0).max(8.0));
-        let ta = Area::new(tx, bar.y - 30.0, tw, 24.0);
-        p.rect(ta, 6.0, BAR, 0.96);
-        p.stroke_rect(ta, 6.0, 1.0, RAISED, 0.9);
+        let tx = (ha.x + (ha.w - tw) * 0.5).clamp(8.0, (win_w - tw - 8.0).max(8.0));
+        let ta = Area::new(tx, bar.y + bar.h + 5.0, tw, 24.0);
+        p.rect(ta, 6.0, BAR, 0.97);
+        p.stroke_rect(ta, 6.0, 1.0, RAISED, 0.95);
         p.label(tip, ta, 11.8, TEXT);
+    }
+}
+
+// ------------------------------------------------------------ Contextual Free-Text Styling Menu
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TextCtxHit {
+    Font(FreeTextFont),
+    SizeDown,
+    SizeUp,
+    TextColor(usize),
+    BgColor(usize),
+}
+
+pub fn text_ctx_items(
+    anchor_box: Area,
+    min_y: f32,
+    win_w: f32,
+    win_h: f32,
+) -> (Area, Vec<(TextCtxHit, Area)>) {
+    let w = 442.0f32;
+    let h = 36.0f32;
+    let x = (anchor_box.x + (anchor_box.w - w) * 0.5).clamp(10.0, (win_w - w - 10.0).max(10.0));
+    let above = anchor_box.y - h - 10.0;
+    let below = anchor_box.y + anchor_box.h + 10.0;
+    let y = if above >= min_y + 4.0 {
+        above
+    } else if below + h <= win_h - 10.0 {
+        below
+    } else {
+        (min_y + 6.0).min((win_h - h - 10.0).max(min_y))
+    };
+    let bar = Area::new(x, y, w, h);
+    let mut items = Vec::new();
+    let mut cx = bar.x + 8.0;
+    let cy = bar.y + 5.0;
+    let bh = 26.0;
+
+    // 3 Font family pills: Sans / Serif / Mono
+    for (font, fw) in [(FreeTextFont::Sans, 36.0), (FreeTextFont::Serif, 38.0), (FreeTextFont::Mono, 38.0)] {
+        items.push((TextCtxHit::Font(font), Area::new(cx, cy, fw, bh)));
+        cx += fw + 2.0;
+    }
+    cx += 6.0;
+    // Size - / +
+    items.push((TextCtxHit::SizeDown, Area::new(cx, cy, 22.0, bh)));
+    cx += 44.0; // leave 22px in middle for numeric size display
+    items.push((TextCtxHit::SizeUp, Area::new(cx, cy, 22.0, bh)));
+    cx += 30.0;
+
+    // Text color dots (6)
+    for i in 0..TEXT_COLORS.len() {
+        items.push((TextCtxHit::TextColor(i), Area::new(cx, cy + 4.0, 18.0, 18.0)));
+        cx += 20.0;
+    }
+    cx += 8.0;
+
+    // Background color chips (5: Transparent + 4 fills)
+    for i in 0..TEXT_BG_COLORS.len() {
+        items.push((TextCtxHit::BgColor(i), Area::new(cx, cy + 4.0, 18.0, 18.0)));
+        cx += 20.0;
+    }
+    (bar, items)
+}
+
+pub fn text_ctx_hit(
+    anchor_box: Area,
+    min_y: f32,
+    win_w: f32,
+    win_h: f32,
+    mx: f32,
+    my: f32,
+) -> Option<TextCtxHit> {
+    let (bar, items) = text_ctx_items(anchor_box, min_y, win_w, win_h);
+    if !bar.has(mx, my) {
+        return None;
+    }
+    items.into_iter().find(|(_, a)| a.has(mx, my)).map(|(h, _)| h)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_ctx_menu(
+    p: &mut Painter,
+    anchor_box: Area,
+    min_y: f32,
+    win_w: f32,
+    win_h: f32,
+    font: FreeTextFont,
+    font_size: f64,
+    color: [f64; 3],
+    bg_color: Option<[f64; 3]>,
+    pointer: Option<(f32, f32)>,
+) {
+    let (bar, items) = text_ctx_items(anchor_box, min_y, win_w, win_h);
+    p.rect(Area::new(bar.x, bar.y + 3.0, bar.w, bar.h), 9.0, EDGE, 0.55);
+    p.rect(bar, 9.0, BAR, 0.98);
+    p.stroke_rect(bar, 9.0, 1.1, RAISED, 0.95);
+
+    let close_rgb = |a: [f64; 3], b: [f64; 3]| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs() < 0.08;
+
+    let mut size_label_x = None;
+    for (hit, a) in items {
+        let hov = pointer.is_some_and(|(mx, my)| a.has(mx, my));
+        match hit {
+            TextCtxHit::Font(f) => {
+                let active = f == font;
+                if active {
+                    p.rect(a, 5.0, ACCENT, 0.22);
+                    p.stroke_rect(a, 5.0, 1.0, ACCENT, 0.9);
+                } else if hov {
+                    p.rect(a, 5.0, RAISED, 1.0);
+                }
+                let (lbl, st) = match f {
+                    FreeTextFont::Sans => ("Sans", Style::Regular),
+                    FreeTextFont::Serif => ("Serif", Style::Math),
+                    FreeTextFont::Mono => ("Mono", Style::Mono),
+                };
+                let tw = p.fonts.width_styled(st, lbl, 11.2);
+                p.text_styled(
+                    st,
+                    lbl,
+                    a.x + (a.w - tw) * 0.5,
+                    a.y + a.h * 0.5 + 3.8,
+                    11.2,
+                    if active { ACCENT } else { TEXT },
+                );
+            }
+            TextCtxHit::SizeDown => {
+                size_label_x = Some(a.x + a.w);
+                if hov {
+                    p.rect(a, 5.0, RAISED, 1.0);
+                }
+                p.label("−", a, 13.0, TEXT);
+            }
+            TextCtxHit::SizeUp => {
+                if hov {
+                    p.rect(a, 5.0, RAISED, 1.0);
+                }
+                p.label("+", a, 13.0, TEXT);
+            }
+            TextCtxHit::TextColor(i) => {
+                let (c_f64, rgb, _) = TEXT_COLORS[i];
+                let active = close_rgb(color, c_f64);
+                p.fill_ellipse(Area::new(a.x + 2.5, a.y + 2.5, a.w - 5.0, a.h - 5.0), rgb, 1.0);
+                if active {
+                    p.stroke_ellipse(Area::new(a.x + 0.5, a.y + 0.5, a.w - 1.0, a.h - 1.0), 1.5, ACCENT, 1.0);
+                } else if hov {
+                    p.stroke_ellipse(Area::new(a.x + 1.0, a.y + 1.0, a.w - 2.0, a.h - 2.0), 1.1, TEXT, 0.85);
+                }
+            }
+            TextCtxHit::BgColor(i) => {
+                let (bg_opt, rgb, _) = TEXT_BG_COLORS[i];
+                let active = match (bg_color, bg_opt) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => close_rgb(a, b),
+                    _ => false,
+                };
+                let sq = Area::new(a.x + 2.0, a.y + 2.0, a.w - 4.0, a.h - 4.0);
+                p.rect(sq, 3.5, rgb, 1.0);
+                p.stroke_rect(sq, 3.5, 0.9, DIM, 0.7);
+                if bg_opt.is_none() {
+                    // Transparent diagonal slash indicator
+                    p.polyline(&[(sq.x + 2.0, sq.y + sq.h - 2.0), (sq.x + sq.w - 2.0, sq.y + 2.0)], 1.3, [0xeb, 0x4d, 0x4d], 0.95);
+                }
+                if active {
+                    p.stroke_rect(Area::new(a.x + 0.5, a.y + 0.5, a.w - 1.0, a.h - 1.0), 4.5, 1.5, ACCENT, 1.0);
+                } else if hov {
+                    p.stroke_rect(Area::new(a.x + 0.5, a.y + 0.5, a.w - 1.0, a.h - 1.0), 4.5, 1.1, TEXT, 0.85);
+                }
+            }
+        }
+    }
+    if let Some(sx) = size_label_x {
+        let sa = Area::new(sx, bar.y + 5.0, 22.0, 26.0);
+        p.label(&format!("{}", font_size.round() as i32), sa, 11.2, DIM);
     }
 }
 
 // ------------------------------------------------------------ Note & Dropdown Popups
 
-pub fn draw_note_popup(p: &mut Painter, anchor: (f32, f32), win_w: f32, win_h: f32, title: &str, text: &str, editable: bool) -> Area {
-    let w = 270.0f32.min((win_w - 24.0).max(160.0));
+pub fn draw_note_popup(
+    p: &mut Painter,
+    anchor: (f32, f32),
+    min_y: f32,
+    win_w: f32,
+    win_h: f32,
+    title: &str,
+    text: &str,
+    editable: bool,
+) -> Area {
+    let w = 276.0f32.min((win_w - 24.0).max(160.0));
     let h = 132.0f32;
     let x = (anchor.0 + 14.0).clamp(12.0, (win_w - w - 12.0).max(12.0));
-    let y = (anchor.1 - 12.0).clamp(52.0, (win_h - h - 72.0).max(52.0));
+    let y = (anchor.1 - 12.0).clamp(min_y + 8.0, (win_h - h - 20.0).max(min_y + 8.0));
     let card = Area::new(x, y, w, h);
     p.rect(Area::new(x, y + 3.0, w, h), 9.0, EDGE, 0.55);
     p.rect(card, 9.0, BAR, 0.98);
@@ -911,7 +1408,6 @@ pub fn sign_pad_layout(win_w: f32, win_h: f32) -> (Area, Area, Vec<(SignPadHit, 
     let canvas = Area::new(card.x + 18.0, card.y + 48.0, card.w - 36.0, 152.0);
     let mut hits = vec![(SignPadHit::Canvas, canvas)];
 
-    // Color swatches + Clear / Import row below canvas
     let ry = canvas.y + canvas.h + 10.0;
     for (idx, ci) in [4usize, 1, 3].into_iter().enumerate() {
         hits.push((SignPadHit::Color(ci), Area::new(card.x + 18.0 + idx as f32 * 24.0, ry + 3.0, 20.0, 20.0)));
@@ -919,7 +1415,6 @@ pub fn sign_pad_layout(win_w: f32, win_h: f32) -> (Area, Area, Vec<(SignPadHit, 
     hits.push((SignPadHit::Clear, Area::new(card.x + card.w - 190.0, ry, 72.0, 26.0)));
     hits.push((SignPadHit::Import, Area::new(card.x + card.w - 110.0, ry, 92.0, 26.0)));
 
-    // Saved signatures strip (up to 4 visible slots)
     let sy = ry + 38.0;
     let slot_w = (card.w - 36.0 - 24.0) / 4.0;
     for i in 0..4 {
@@ -928,7 +1423,6 @@ pub fn sign_pad_layout(win_w: f32, win_h: f32) -> (Area, Area, Vec<(SignPadHit, 
         hits.push((SignPadHit::DeleteSaved(i), Area::new(sx + slot_w - 18.0, sy + 2.0, 16.0, 16.0)));
     }
 
-    // Footer: Flatten checkbox + Cancel + Place Signature
     let fy = card.y + card.h - 42.0;
     hits.push((SignPadHit::FlattenToggle, Area::new(card.x + 18.0, fy + 4.0, 190.0, 24.0)));
     hits.push((SignPadHit::Cancel, Area::new(card.x + card.w - 208.0, fy, 74.0, 30.0)));
@@ -938,7 +1432,6 @@ pub fn sign_pad_layout(win_w: f32, win_h: f32) -> (Area, Area, Vec<(SignPadHit, 
 
 pub fn sign_pad_hit(win_w: f32, win_h: f32, mx: f32, my: f32, saved_len: usize) -> Option<SignPadHit> {
     let (_, _, hits) = sign_pad_layout(win_w, win_h);
-    // Check delete buttons before slot rects
     for (h, a) in &hits {
         if let SignPadHit::DeleteSaved(i) = *h {
             if i < saved_len && a.has(mx, my) {
@@ -979,10 +1472,8 @@ pub fn draw_sign_pad(
     p.text_styled(Style::Bold, "Sign PDF", card.x + 18.0, card.y + 29.0, 15.0, TEXT);
     p.text("Draw below, import PNG/SVG, or pick a saved signature", card.x + 92.0, card.y + 29.0, 11.8, DIM);
 
-    // Drawing canvas (crisp off-white paper)
     p.rect(canvas, 8.0, [0xf8, 0xf8, 0xf6], 1.0);
     p.stroke_rect(canvas, 8.0, 1.0, RAISED, 0.9);
-    // Subtle signature baseline rule
     let base_y = canvas.y + canvas.h * 0.78;
     p.polyline(&[(canvas.x + 24.0, base_y), (canvas.x + canvas.w - 24.0, base_y)], 1.0, [0xc8, 0xc9, 0xce], 0.8);
 
@@ -1187,7 +1678,6 @@ pub fn import_signature_file(path: &Path, fonts: &Fonts) -> Option<(u32, u32, Ve
             let img = md_media::render_svg(text, fonts)?;
             let w = img.pix.width();
             let h = img.pix.height();
-            // Convert premultiplied Pixmap RGBA back to straight RGBA for PDF SMask export
             let mut rgba = Vec::with_capacity((w * h * 4) as usize);
             for p in img.pix.pixels() {
                 let a = p.alpha();
@@ -1249,7 +1739,6 @@ pub fn text_boxes_to_quads(boxes: &[[f32; 4]], crop: Rect, rot: i32) -> Vec<[f64
     };
     let mut out = Vec::with_capacity(boxes.len());
     for &[l, t, r, b] in boxes {
-        // Convert page-display top-left points -> normalized (nx, ny) -> PDF user-space (ux, uy)
         let to_pdf = |dx: f32, dy: f32| -> (f64, f64) {
             let nx = dx as f64 / pw.max(1e-3);
             let ny = dy as f64 / ph.max(1e-3);
@@ -1268,4 +1757,30 @@ pub fn text_boxes_to_quads(boxes: &[[f32; 4]], crop: Rect, rot: i32) -> Vec<[f64
         out.push([x0, y1, x1, y1b, x0b, y0, x1b, y0b]);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hit_tests_freehand_ink_and_short_arrow_without_panic() {
+        let ink = Annotation::Ink {
+            strokes: vec![vec![(100.0, 200.0), (150.0, 250.0), (200.0, 200.0)]],
+            color: [0.1, 0.2, 0.8],
+            width: 2.0,
+            opacity: 1.0,
+        };
+        assert!(hit_test_annotation(&ink, (125.0, 225.0), 8.0));
+        assert!(!hit_test_annotation(&ink, (150.0, 205.0), 6.0)); // empty middle below peak
+
+        // Short arrow (len ~3.6 px) must render without panic
+        let fonts = Fonts::default();
+        let mut p = Painter::new(Area::new(0.0, 0.0, 100.0, 100.0), 1.0, &fonts);
+        let arrow = Annotation::Arrow { from: (10.0, 10.0), to: (13.0, 12.0), color: [0.9, 0.2, 0.2], width: 2.0 };
+        let map = |x: f64, y: f64| (x as f32, y as f32);
+        let map_r = |r: Rect| Area::new(r.x0 as f32, r.y0 as f32, r.width() as f32, r.height() as f32);
+        draw_one_annotation(&mut p, &arrow, &map, &map_r, 1.0, false);
+        assert!(hit_test_annotation(&arrow, (11.5, 11.0), 8.0));
+    }
 }
