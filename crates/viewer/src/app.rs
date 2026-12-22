@@ -228,6 +228,24 @@ struct Book {
     annot: AnnotState,
 }
 
+impl Book {
+    fn active_view(&self) -> &View {
+        if self.split_active {
+            self.split_view.as_ref().unwrap_or(&self.view)
+        } else {
+            &self.view
+        }
+    }
+
+    fn active_view_mut(&mut self) -> &mut View {
+        if self.split_active {
+            self.split_view.as_mut().unwrap_or(&mut self.view)
+        } else {
+            &mut self.view
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct XrefHover {
     target_page: usize,
@@ -775,9 +793,13 @@ impl App {
                 Pinch::Begin => self.halt(),
                 Pinch::Move { zoom, dx, dy } => {
                     self.zoom(zoom);
+                    let in_split = self.pointer_in_split();
                     let k = self.k as f64;
                     if let Some(b) = &mut self.book {
-                        b.view.scroll(-dx * k, -dy * k);
+                        if b.split_view.is_some() {
+                            b.split_active = in_split;
+                        }
+                        b.active_view_mut().scroll(-dx * k, -dy * k);
                     }
                 }
                 Pinch::End => {}
@@ -979,7 +1001,6 @@ impl App {
             return;
         }
         self.halt();
-        let a = self.area();
         let k = self.k as f64;
         let Some(b) = &mut self.book else { return };
         if push_undo {
@@ -995,9 +1016,13 @@ impl App {
 
         let fit = b.view.fit;
         let scale = b.view.scale;
+        let spread = b.view.spread;
+        let (left_a, right_a) = self.book_panes();
+        let Some(b) = &mut self.book else { return };
         let mut view = View::new(b.pages.len(), make_plan_sizer(b.plan_arc.clone()));
         view.fit = fit;
-        view.resize(a[2] as f64, a[3] as f64, k);
+        view.spread = spread;
+        view.resize(left_a[2] as f64, left_a[3] as f64, k);
         if fit == Fit::Free {
             view.scale = scale;
             view.zoom(1.0, 0.0, 0.0);
@@ -1005,6 +1030,18 @@ impl App {
         let focus = focus_page.min(b.pages.len() - 1);
         view.go_page(focus);
         b.view = view;
+        if let (Some(old_sv), Some(ra)) = (b.split_view.take(), right_a) {
+            let mut sv = View::new(b.pages.len(), make_plan_sizer(b.plan_arc.clone()));
+            sv.fit = old_sv.fit;
+            sv.spread = old_sv.spread;
+            sv.resize(ra[2] as f64, ra[3] as f64, k);
+            if old_sv.fit == Fit::Free {
+                sv.scale = old_sv.scale;
+                sv.zoom(1.0, 0.0, 0.0);
+            }
+            sv.go_page(old_sv.current().min(b.pages.len() - 1));
+            b.split_view = Some(sv);
+        }
         b.selected = next_sel.into_iter().filter(|&p| p < b.pages.len()).collect();
         b.sel_anchor = Some(focus);
         b.dirty = true;
@@ -1667,8 +1704,8 @@ impl App {
         }
         let Some(b) = &self.book else { return };
         let view_h = (self.logical().1 - self.side_content_top()).max(THUMB_ROW);
-        let most = (b.view.count as f32 * THUMB_ROW + 12.0 - view_h).max(0.0);
-        let target = b.view.current() as f32 * THUMB_ROW - (view_h - THUMB_ROW) * 0.5;
+        let most = (b.active_view().count as f32 * THUMB_ROW + 12.0 - view_h).max(0.0);
+        let target = b.active_view().current() as f32 * THUMB_ROW - (view_h - THUMB_ROW) * 0.5;
         self.side_scroll = target.clamp(0.0, most);
     }
 
@@ -1733,6 +1770,28 @@ impl App {
         ([a[0], a[1], lw, a[3]], Some([a[0] + lw + div, a[1], rw, a[3]]))
     }
 
+    /// Logical `(grab_min_x, grab_max_x, thumb_x)` for the focused PDF pane's scrollbar.
+    fn pdf_scrollbar_band(&self) -> Option<(f32, f32, f32)> {
+        let b = self.book.as_ref()?;
+        let (left, right) = self.book_panes();
+        let in_left_of_split = right.is_some() && !b.split_active;
+        let pane = if b.split_active { right.unwrap_or(left) } else { left };
+        let pane_right = (pane[0] + pane[2]) as f32 / self.k;
+        if in_left_of_split {
+            // Stay slightly left of the split divider's ±4px grab zone.
+            Some((pane_right - BAR_GRAB - 4.0, pane_right - 4.0, pane_right - 12.0))
+        } else {
+            Some((pane_right - BAR_GRAB, pane_right + 1.0, pane_right - 10.0))
+        }
+    }
+
+    fn on_pdf_scrollbar(&self, x: f32, y: f32) -> bool {
+        if self.md.is_some() || y <= self.header() {
+            return false;
+        }
+        self.pdf_scrollbar_band().is_some_and(|(lo, hi, _)| x >= lo && x <= hi)
+    }
+
     fn pointer_in_split(&self) -> bool {
         let Some((x, y)) = self.pointer else { return false };
         let (_, right) = self.book_panes();
@@ -1746,7 +1805,7 @@ impl App {
         let px = (x * self.k) as i32;
         let py = (y * self.k) as i32;
         let mid = (left[0] + left[2] + right[0]) / 2;
-        let grab = (5.0 * self.k).round() as i32;
+        let grab = (4.0 * self.k).round() as i32;
         py >= left[1] && (px - mid).abs() <= grab
     }
 
@@ -1779,12 +1838,13 @@ impl App {
     fn cycle_spread(&mut self) {
         let label = {
             let Some(b) = &mut self.book else { return };
-            let next = match b.view.spread {
+            let v = b.active_view_mut();
+            let next = match v.spread {
                 Spread::Single => Spread::TwoUp,
                 Spread::TwoUp => Spread::BookCover,
                 Spread::BookCover => Spread::Single,
             };
-            b.view.set_spread(next);
+            v.set_spread(next);
             match next {
                 Spread::Single => "Single Page View",
                 Spread::TwoUp => "Two-Page Spread",
@@ -1810,7 +1870,10 @@ impl App {
     }
 
     fn page_text(&self) -> String {
-        self.book.as_ref().map_or(String::new(), |b| format!("{} / {}", b.view.current() + 1, b.view.count))
+        self.book.as_ref().map_or(String::new(), |b| {
+            let v = b.active_view();
+            format!("{} / {}", v.current() + 1, v.count)
+        })
     }
 
     fn buttons(&self) -> Vec<(Button, Area)> {
@@ -1940,16 +2003,18 @@ impl App {
         self.book.is_none() && self.md.is_none() && self.opening.is_none() && !matches!(self.mode, Mode::Password { .. })
     }
 
-    /// Scroll bar thumb.
+    /// Scroll bar thumb for the currently focused PDF pane.
     fn thumb(&self) -> Option<Area> {
         let b = self.book.as_ref()?;
-        let at = b.view.progress()? as f32;
-        let (w, h) = self.logical();
+        let v = b.active_view();
+        let at = v.progress()? as f32;
+        let (_, _, tx) = self.pdf_scrollbar_band()?;
+        let (_, h) = self.logical();
         let top = self.header() + 4.0;
         let room = h - top - 4.0;
-        let one = b.view.page_size(b.view.current()).1 as f32 / self.k;
-        let tall = (room * (h - top) / (one * b.view.count as f32)).clamp(36.0f32.min(room), room);
-        Some(Area::new(w - 10.0, top + (room - tall) * at, 6.0, tall))
+        let one = v.page_size(v.current()).1 as f32 / self.k;
+        let tall = (room * (h - top) / (one * v.count as f32)).clamp(36.0f32.min(room), room);
+        Some(Area::new(tx, top + (room - tall) * at, 6.0, tall))
     }
 
     // ---------------------------------------------------------------- input
@@ -2036,6 +2101,12 @@ impl App {
             return;
         }
         let in_split = self.pointer_in_split();
+        if let Some(b) = &mut self.book {
+            if b.split_view.is_some() && b.split_active != in_split {
+                b.split_active = in_split;
+                self.bar_cache = None;
+            }
+        }
         let target = if in_split { ScrollTarget::PdfSplit } else { ScrollTarget::Main };
         if self.motion.target != target {
             self.motion = Motion { target, ..Default::default() };
@@ -2074,7 +2145,7 @@ impl App {
             }
         }
         if let Some(b) = &self.book {
-            reach(b.view.h / self.k as f64)
+            reach(b.active_view().h / self.k as f64)
         } else if self.md.is_some() {
             reach(self.md_area().h as f64)
         } else {
@@ -2083,19 +2154,41 @@ impl App {
     }
 
     fn glide(&mut self, dy: f64) {
-        if self.motion.target != ScrollTarget::Main {
-            self.motion = Motion { target: ScrollTarget::Main, ..Default::default() };
+        let target = if self.book.as_ref().is_some_and(|b| b.split_view.is_some() && b.split_active) {
+            ScrollTarget::PdfSplit
+        } else {
+            ScrollTarget::Main
+        };
+        if self.motion.target != target {
+            self.motion = Motion { target, ..Default::default() };
         }
         self.motion.glide += dy;
         self.show_bar();
     }
 
     fn zoom(&mut self, by: f64) {
-        let in_split = self.pointer_in_split();
         let (left, right) = self.book_panes();
+        let ptr_in_left = self.pointer.is_some_and(|(x, y)| {
+            let (px, py) = ((x * self.k) as i32, (y * self.k) as i32);
+            px >= left[0] && py >= left[1] && px < left[0] + left[2] && py < left[1] + left[3]
+        });
+        let ptr_in_right = self.pointer_in_split();
+        let in_split = if ptr_in_right {
+            true
+        } else if ptr_in_left {
+            false
+        } else {
+            self.book.as_ref().is_some_and(|b| b.split_view.is_some() && b.split_active)
+        };
+        if let Some(b) = &mut self.book {
+            if b.split_view.is_some() && (ptr_in_left || ptr_in_right) && b.split_active != in_split {
+                b.split_active = in_split;
+                self.bar_cache = None;
+            }
+        }
         let a = if in_split { right.unwrap_or(left) } else { left };
         let at = self.pointer.map(|(x, y)| ((x * self.k) as f64 - a[0] as f64, (y * self.k) as f64 - a[1] as f64));
-        let at = at.filter(|p| p.0 >= 0.0 && p.1 >= 0.0).unwrap_or((a[2] as f64 / 2.0, a[3] as f64 / 2.0));
+        let at = at.filter(|p| p.0 >= 0.0 && p.1 >= 0.0 && p.0 <= a[2] as f64 && p.1 <= a[3] as f64).unwrap_or((a[2] as f64 / 2.0, a[3] as f64 / 2.0));
         self.zoom_at_pane(by, at, in_split);
     }
 
@@ -2238,8 +2331,9 @@ impl App {
     fn fit(&mut self, f: Fit) {
         self.halt();
         if let Some(b) = &mut self.book {
-            b.view.set_fit(f);
+            b.active_view_mut().set_fit(f);
         }
+        self.bar_cache = None;
     }
 
     fn md_set_width(&mut self, width: Option<f32>, label: impl Into<String>) {
@@ -2344,7 +2438,7 @@ impl App {
         self.find_seq += 1;
         let (seq, tell) = (self.find_seq, self.tell.clone());
         let Some(b) = &mut self.book else { return };
-        let from = b.find.as_ref().map_or(b.view.current(), |f| f.from);
+        let from = b.find.as_ref().map_or(b.active_view().current(), |f| f.from);
         if let Some(f) = &b.find {
             f.cancel.set();
         }
@@ -2408,7 +2502,7 @@ impl App {
         if let Some(b) = &mut self.book {
             let at = b.find.as_ref().and_then(|f| f.at.map(|(p, i)| (p, f.hits[&p][i][0])));
             if let Some((page, r)) = at {
-                b.view.reveal(page, r);
+                b.active_view_mut().reveal(page, r);
             }
         }
     }
@@ -2431,9 +2525,10 @@ impl App {
         self.halt();
         self.show_bar();
         if let Some(b) = &mut self.book {
-            let from = b.view.spot();
-            to(&mut b.view);
-            if b.view.spot().page != from.page {
+            let v = b.active_view_mut();
+            let from = v.spot();
+            to(v);
+            if v.spot().page != from.page {
                 b.back.push(from);
                 b.ahead.clear();
             }
@@ -2443,10 +2538,14 @@ impl App {
     fn travel(&mut self, back: bool) {
         self.halt();
         if let Some(b) = &mut self.book {
-            let (from, to) = if back { (&mut b.back, &mut b.ahead) } else { (&mut b.ahead, &mut b.back) };
-            if let Some(s) = from.pop() {
-                to.push(b.view.spot());
-                b.view.go(s);
+            let spot = b.active_view().spot();
+            let next = if back {
+                b.back.pop().inspect(|_| b.ahead.push(spot))
+            } else {
+                b.ahead.pop().inspect(|_| b.back.push(spot))
+            };
+            if let Some(s) = next {
+                b.active_view_mut().go(s);
             }
         }
     }
@@ -2669,7 +2768,7 @@ impl App {
             }
             return CursorIcon::Default;
         }
-        if x > self.logical().0 - BAR_GRAB && self.thumb().is_some() {
+        if self.on_pdf_scrollbar(x, y) && self.thumb().is_some() {
             return CursorIcon::Default;
         }
         if self.link_at(x, y).is_some() {
@@ -2753,7 +2852,7 @@ impl App {
         }
         match &mut self.drag {
             Drag::None => {
-                if x > self.logical().0 - BAR_GRAB {
+                if self.on_pdf_scrollbar(x, y) || (self.md.is_some() && x > self.logical().0 - BAR_GRAB) {
                     self.show_bar();
                 }
                 self.update_xref_hover(x, y);
@@ -2826,7 +2925,7 @@ impl App {
                     let top = self.header() + 4.0;
                     let room = self.logical().1 - top - 4.0 - t.h;
                     if let Some(b) = &mut self.book {
-                        b.view.go_progress(((y - grab - top) / room.max(1.0)) as f64);
+                        b.active_view_mut().go_progress(((y - grab - top) / room.max(1.0)) as f64);
                     }
                 }
                 self.show_bar();
@@ -3307,11 +3406,21 @@ impl App {
                 self.drag = Drag::SplitDivider;
                 return;
             }
+            // Scrollbar of the currently focused PDF pane (checked before pane clicks/annotations)
+            if self.on_pdf_scrollbar(x, y) {
+                if let Some(t) = self.thumb() {
+                    let on = y >= t.y && y < t.y + t.h;
+                    self.drag = Drag::Bar(if on { y - t.y } else { t.h / 2.0 });
+                    return self.point(Some(((x * self.k) as f64, (y * self.k) as f64)));
+                }
+            }
             // Track active split pane when clicking inside either pane
             let in_split = self.pointer_in_split();
             if let Some(b) = &mut self.book {
-                if b.split_view.is_some() {
+                if b.split_view.is_some() && b.split_active != in_split {
                     b.split_active = in_split;
+                    self.bar_cache = None;
+                    self.show_bar();
                 }
             }
             // Contextual Free-Text styling menu (Font / Size / Color / Background)
@@ -3327,7 +3436,7 @@ impl App {
                 return;
             }
         }
-        if x > self.logical().0 - BAR_GRAB {
+        if self.on_pdf_scrollbar(x, y) {
             if let Some(t) = self.thumb() {
                 let on = y >= t.y && y < t.y + t.h;
                 self.drag = Drag::Bar(if on { y - t.y } else { t.h / 2.0 });
@@ -3446,7 +3555,7 @@ impl App {
                 if self.md.is_some() {
                     self.md_cycle_width();
                 } else {
-                    let wide = self.book.as_ref().is_some_and(|b| b.view.fit == Fit::Width);
+                    let wide = self.book.as_ref().is_some_and(|b| b.active_view().fit == Fit::Width);
                     self.fit(if wide { Fit::Page } else { Fit::Width });
                 }
             }
@@ -3974,13 +4083,17 @@ impl App {
             Some(NamedKey::End) => self.jump(|v| v.go_progress(1.0)),
             Some(n @ (NamedKey::ArrowLeft | NamedKey::ArrowRight)) => {
                 let on = n == NamedKey::ArrowRight;
-                let v = &mut self.book.as_mut().unwrap().view;
+                let v = self.book.as_mut().unwrap().active_view_mut();
                 if v.visible().iter().any(|p| p.w as f64 > v.w) {
                     v.scroll(if on { line } else { -line }, 0.0);
                 } else {
                     let p = v.current();
                     self.halt();
-                    self.book.as_mut().unwrap().view.go_page(if on { p + 1 } else { p.saturating_sub(1) });
+                    self.book
+                        .as_mut()
+                        .unwrap()
+                        .active_view_mut()
+                        .go_page(if on { p + 1 } else { p.saturating_sub(1) });
                     self.show_bar();
                 }
             }
@@ -4129,23 +4242,23 @@ impl App {
             }
             seen
         };
-        let seen = collect_view(&b.view, &b.pool, &b.parts, &mut wants, &mut parts);
-        if let Some(sv) = &b.split_view {
-            let _ = collect_view(sv, &b.pool, &b.parts, &mut wants, &mut parts);
-        }
+        let seen_left = collect_view(&b.view, &b.pool, &b.parts, &mut wants, &mut parts);
+        let seen_right = b.split_view.as_ref().map(|sv| collect_view(sv, &b.pool, &b.parts, &mut wants, &mut parts));
         let in_sight = wants.len();
+        let active_v = b.active_view();
+        let seen = if b.split_active { seen_right.as_deref().unwrap_or(&seen_left) } else { &seen_left };
         if let (Some(first), Some(last)) = (seen.first(), seen.last()) {
             let left = self.motion.glide + self.motion.fling.left()[1];
             let (mut next, mut other) = (last.page + 1, first.page.wrapping_sub(1));
             if left < 0.0 {
                 (next, other) = (other, next);
             }
-            let stop = Some(b.view.page_after(left)).filter(|p| ![next, other].contains(p) && !(first.page..=last.page).contains(p));
+            let stop = Some(active_v.page_after(left)).filter(|p| ![next, other].contains(p) && !(first.page..=last.page).contains(p));
             for page in [Some(next), stop, Some(other)].into_iter().flatten() {
-                if page < b.view.count {
-                    let (w, h) = b.view.page_size(page);
+                if page < active_v.count {
+                    let (w, h) = active_v.page_size(page);
                     if w as i64 * h as i64 <= WHOLE {
-                        wants.push((Part { page, scale: b.view.scale, part: [0, 0, w, h] }, (w, h)));
+                        wants.push((Part { page, scale: active_v.scale, part: [0, 0, w, h] }, (w, h)));
                     }
                 }
             }
@@ -4175,7 +4288,7 @@ impl App {
         // Request sidebar page thumbnails ONLY when the sidebar is open on the Pages tab.
         let want_pages = self.sidebar && self.active_side_tab() == SideTab::Pages;
         if want_pages {
-            if let Some(cur) = self.book.as_ref().map(|b| b.view.current()) {
+            if let Some(cur) = self.book.as_ref().map(|b| b.active_view().current()) {
                 let in_side = self.pointer.is_some_and(|(x, _)| x < self.side());
                 if self.last_thumb_page != Some(cur) {
                     self.last_thumb_page = Some(cur);
@@ -4249,7 +4362,7 @@ impl App {
             let past = (y - bottom).max(0.0) + (y - top).min(0.0);
             if past != 0.0 {
                 if let Some(b) = &mut self.book {
-                    b.view.scroll(0.0, (past.clamp(-80.0, 80.0) * 0.25 * self.k) as f64);
+                    b.active_view_mut().scroll(0.0, (past.clamp(-80.0, 80.0) * 0.25 * self.k) as f64);
                 }
                 self.extend();
                 moving = true;
@@ -4627,7 +4740,13 @@ impl App {
 
     fn draw_bar(&mut self, f: &mut Frame, now: Instant) {
         let held = matches!(self.drag, Drag::Bar(_) | Drag::MdBar(_, _));
-        let near = self.pointer.is_some_and(|(x, y)| x > self.logical().0 - BAR_GRAB && y > self.header());
+        let near = self.pointer.is_some_and(|(x, y)| {
+            if self.md.is_some() {
+                x > self.logical().0 - BAR_GRAB && y > self.header()
+            } else {
+                self.on_pdf_scrollbar(x, y)
+            }
+        });
         match self.bar_until {
             Some(t) if now < t && !near && !held => self.wait(t),
             _ if near || held => {}
@@ -4670,7 +4789,7 @@ impl App {
             "Corpeti PDF".into()
         };
         let percent = if let Some(b) = &self.book {
-            format!("{:.0}%", b.view.percent())
+            format!("{:.0}%", b.active_view().percent())
         } else if let Some(md) = &self.md {
             format!("{:.0}%", md.zoom * 100.0)
         } else {
@@ -4692,7 +4811,7 @@ impl App {
             md_view,
             md_dirty,
             annot_open: self.book.as_ref().is_some_and(|b| b.annot.open),
-            spread: self.book.as_ref().map_or(Spread::Single, |b| b.view.spread),
+            spread: self.book.as_ref().map_or(Spread::Single, |b| b.active_view().spread),
             split_pdf: self.book.as_ref().is_some_and(|b| b.split_view.is_some()),
         };
         if self.bar_cache.as_ref().is_none_or(|c| c.0 != look) {
@@ -4835,8 +4954,8 @@ impl App {
             Button::MdEdit => "Edit Markdown  Ctrl+E",
             Button::Save => "Save  Ctrl+S",
             Button::Annotate => "Annotate, Forms & Sign  Ctrl+Shift+A",
-            Button::Spread if self.book.as_ref().is_some_and(|b| b.view.spread == Spread::TwoUp) => "Book Cover Spread  Ctrl+Shift+2",
-            Button::Spread if self.book.as_ref().is_some_and(|b| b.view.spread == Spread::BookCover) => "Single Page  Ctrl+Shift+2",
+            Button::Spread if self.book.as_ref().is_some_and(|b| b.active_view().spread == Spread::TwoUp) => "Book Cover Spread  Ctrl+Shift+2",
+            Button::Spread if self.book.as_ref().is_some_and(|b| b.active_view().spread == Spread::BookCover) => "Single Page  Ctrl+Shift+2",
             Button::Spread => "Two-Page Spread  Ctrl+Shift+2",
             Button::SplitPdf if self.book.as_ref().is_some_and(|b| b.split_view.is_some()) => "Close Split View  Ctrl+\\",
             Button::SplitPdf => "Split Document View  Ctrl+\\",
@@ -4847,7 +4966,7 @@ impl App {
                 "Full width  Ctrl+1"
             }
             Button::Fit if self.md.is_some() => "Wider column  Ctrl+] / Ctrl+1",
-            Button::Fit if self.book.as_ref().is_some_and(|b| b.view.fit == Fit::Width) => "Fit page  Ctrl+2",
+            Button::Fit if self.book.as_ref().is_some_and(|b| b.active_view().fit == Fit::Width) => "Fit page  Ctrl+2",
             Button::Fit => "Fit width  Ctrl+1",
             Button::ZoomOut => "Zoom out  Ctrl+−",
             Button::ZoomIn => "Zoom in  Ctrl++",
@@ -5068,7 +5187,7 @@ impl App {
 
         let Some(b) = &self.book else { return };
         let k = self.k;
-        let cur_page = b.view.current();
+        let cur_page = b.active_view().current();
         let (max_w, max_h, mw_px, mh_px) = thumb_box(w, k);
 
         let all = Area::new(0.0, top, w, h - top);
@@ -5443,9 +5562,17 @@ impl App {
     fn pdf_page_screen_info(&self, target_page: usize) -> Option<(Placed, corpeti_core::geom::Rect, i32, [i32; 4])> {
         let (left_a, right_a) = self.book_panes();
         let b = self.book.as_ref()?;
-        let mut candidates: Vec<([i32; 4], Vec<Placed>)> = vec![(left_a, b.view.visible())];
-        if let (Some(ra), Some(sv)) = (right_a, &b.split_view) {
-            candidates.push((ra, sv.visible()));
+        let mut candidates: Vec<([i32; 4], Vec<Placed>)> = Vec::with_capacity(2);
+        if b.split_active {
+            if let (Some(ra), Some(sv)) = (right_a, &b.split_view) {
+                candidates.push((ra, sv.visible()));
+            }
+            candidates.push((left_a, b.view.visible()));
+        } else {
+            candidates.push((left_a, b.view.visible()));
+            if let (Some(ra), Some(sv)) = (right_a, &b.split_view) {
+                candidates.push((ra, sv.visible()));
+            }
         }
         for (pane, vis) in candidates {
             if let Some(placed) = vis.into_iter().find(|p| p.page == target_page) {
@@ -7326,5 +7453,81 @@ mod tests {
             );
             assert!(app.book.as_ref().unwrap().annot.draft.is_none());
         }
+    }
+
+    #[test]
+    fn split_view_controls_and_scrollbar_apply_to_focused_pane() {
+        let mut kids = String::new();
+        let mut objs = String::new();
+        for i in 0..6 {
+            let id = 3 + i;
+            kids.push_str(&format!("{id} 0 R "));
+            objs.push_str(&format!("{id} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] >> endobj\n"));
+        }
+        let pdf = format!(
+            "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Count 6 /Kids [{kids}] >> endobj\n{objs}"
+        );
+        let doc = Document::from_bytes(pdf.into_bytes()).unwrap();
+        let mut app = App::new(Arc::new(|_| {}));
+        app.resize(1200, 800, 1.0);
+        app.show(PathBuf::from("split.pdf"), doc);
+        app.toggle_pdf_split();
+        assert!(app.book.as_ref().unwrap().split_view.is_some());
+        assert!(!app.book.as_ref().unwrap().split_active);
+
+        // Left pane focused: scrollbar is near left pane right edge (~588), NOT window right edge (~1190)
+        let lt = app.thumb().expect("left pane thumb");
+        assert!(lt.x < 610.0 && lt.x > 560.0, "left pane thumb should sit on left pane edge, got x={}", lt.x);
+
+        // Click right pane -> focuses right pane and moves scrollbar to right edge (~1190)
+        app.point(Some((900.0, 400.0)));
+        app.press(true, false);
+        app.press(false, false);
+        assert!(app.book.as_ref().unwrap().split_active);
+        let rt = app.thumb().expect("right pane thumb");
+        assert!(rt.x > 1170.0, "right pane thumb should sit on right window edge, got x={}", rt.x);
+
+        // Drag right pane scrollbar to bottom -> moves ONLY right pane, left stays on page 0
+        app.point(Some(((rt.x + 2.0) as f64, (rt.y + 4.0) as f64)));
+        app.press(true, false);
+        app.point(Some(((rt.x + 2.0) as f64, 780.0)));
+        app.press(false, false);
+        assert_eq!(app.book.as_ref().unwrap().view.current(), 0, "left pane must stay on page 0");
+        assert_eq!(
+            app.book.as_ref().unwrap().split_view.as_ref().unwrap().current(),
+            5,
+            "right pane must scroll to last page"
+        );
+        assert_eq!(app.page_text(), "6 / 6");
+
+        // Header tools (ZoomIn, Fit, Spread) apply ONLY to right focused pane
+        let left_scale = app.book.as_ref().unwrap().view.scale;
+        let right_scale0 = app.book.as_ref().unwrap().split_view.as_ref().unwrap().scale;
+        app.click(Button::ZoomIn);
+        assert!((app.book.as_ref().unwrap().view.scale - left_scale).abs() < 1e-6);
+        assert!(app.book.as_ref().unwrap().split_view.as_ref().unwrap().scale > right_scale0);
+
+        app.click(Button::Spread);
+        assert_eq!(app.book.as_ref().unwrap().view.spread, Spread::Single);
+        assert_eq!(app.book.as_ref().unwrap().split_view.as_ref().unwrap().spread, Spread::TwoUp);
+
+        app.click(Button::Fit);
+        assert_eq!(app.book.as_ref().unwrap().view.fit, Fit::Auto);
+        assert_eq!(app.book.as_ref().unwrap().split_view.as_ref().unwrap().fit, Fit::Width);
+
+        // Keyboard Home jumps ONLY right pane back to page 0; then End on left pane moves ONLY left pane
+        app.key(&Key::Named(NamedKey::Home), None);
+        assert_eq!(app.book.as_ref().unwrap().split_view.as_ref().unwrap().current(), 0);
+        assert_eq!(app.page_text(), "1 / 6");
+
+        // Focus left pane and press End -> moves ONLY left pane
+        app.point(Some((250.0, 400.0)));
+        app.press(true, false);
+        app.press(false, false);
+        assert!(!app.book.as_ref().unwrap().split_active);
+        app.key(&Key::Named(NamedKey::End), None);
+        assert_eq!(app.book.as_ref().unwrap().view.current(), 5);
+        assert_eq!(app.book.as_ref().unwrap().split_view.as_ref().unwrap().current(), 0);
+        assert_eq!(app.page_text(), "6 / 6");
     }
 }
