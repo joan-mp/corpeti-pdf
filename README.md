@@ -1,3 +1,5 @@
+<img src="crates/viewer/data/corpeti-pdf.svg" alt="Corpeti PDF logo: a serif C on a page with an amber folded corner" width="112">
+
 # Corpeti PDF
 
 A fast, lightweight, pure-Rust desktop reader and document studio for **PDF**, **DjVu**, and **Markdown + LaTeX** — offline, low-memory, and zero external runtime dependencies. (Only if you give it a web address does it go online, through the system's `curl`.)
