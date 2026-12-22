@@ -9,7 +9,10 @@
 mod annot_ui;
 mod app;
 mod djvu;
+mod djvu_save;
+mod djvu_ui;
 mod editor;
+mod fetch;
 mod fling;
 mod ipc;
 mod markdown;
@@ -355,7 +358,7 @@ fn main() {
     let mut args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     match args.first().map(|s| s.as_str()) {
         Some("--help" | "-h") => {
-            println!("usage: corpeti-pdf [FILE]\n\nSupports PDF (layers, page organizer, merge/split) and Markdown (reading & editing).\nKeys: arrows, Space, Page Up/Down, Home, End; Ctrl +/-/0/1/2 zoom; digits or Ctrl+G go to page;\nCtrl+F find, Enter/Shift+Enter next and previous; Ctrl+C copy, Ctrl+V paste, Ctrl+A select all;\nPages sidebar (F9): drag to reorder or drag to another window, R/Shift+R rotate, Ctrl+D duplicate,\nDel delete, Ctrl+C/V copy-paste pages across windows, Ctrl+Z/Y undo/redo, Ctrl+S save;\nMarkdown: Ctrl+N new, Ctrl+E read/edit, Ctrl+\\ split preview, Ctrl+S save, Ctrl+B/I/K format;\nF9 pages/contents/layers, F11 full screen, Alt+Left back, Ctrl+O open, Ctrl+Q quit");
+            println!("usage: corpeti-pdf [FILE or http(s) ADDRESS]\n\nSupports PDF and DjVu (layers, page organizer, merge/split) and Markdown (reading & editing).\nKeys: arrows, Space, Page Up/Down, Home, End; Ctrl +/-/0/1/2 zoom; digits or Ctrl+G go to page;\nCtrl+F find, Enter/Shift+Enter next and previous; Ctrl+C copy, Ctrl+V paste, Ctrl+A select all;\nPages sidebar (F9): drag to reorder or drag to another window, R/Shift+R rotate, Ctrl+D duplicate,\nDel delete, Ctrl+C/V copy-paste pages across windows, Ctrl+Z/Y undo/redo, Ctrl+S save;\nMarkdown: Ctrl+N new, Ctrl+E read/edit, Ctrl+\\ split preview, Ctrl+S save, Ctrl+B/I/K format;\nF9 pages/contents/layers, F11 full screen, Alt+Left back, Ctrl+O open, Ctrl+Q quit");
             return;
         }
         Some("--version") => return println!("corpeti-pdf {}", env!("CARGO_PKG_VERSION")),
@@ -382,7 +385,11 @@ fn main() {
     // The document opens while the window does.
     if let Some(f) = args.first() {
         let f = platform::local_path(f);
-        app.open(Path::new(f), "");
+        if fetch::is_url(f) {
+            app.open_url(f);
+        } else {
+            app.open(Path::new(f), "");
+        }
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     pinch::listen(&el.owned_display_handle(), Box::new(move |p| tell(Event::Pinch(p))));
@@ -420,7 +427,9 @@ fn snapshot(args: &[String]) {
         }
         app.draw(px);
     };
-    if let Some(f) = args.get(2).filter(|f| !f.is_empty()) {
+    if let Some(f) = args.get(2).filter(|f| fetch::is_url(f)) {
+        app.open_url(f);
+    } else if let Some(f) = args.get(2).filter(|f| !f.is_empty()) {
         app.open(Path::new(f), "");
     }
     settle(&mut app, &mut px);
@@ -489,6 +498,8 @@ fn snapshot(args: &[String]) {
             "diff" => app.open_diff_path(Path::new(v)),
             "diff_mode" => app.set_diff_mode(v),
             "end" => app.key(&Key::Named(NamedKey::End), None),
+            "save" => app.write_book_to(v.into()),
+            "insert" => app.event(Event::InsertChosen(vec![v.into()])),
             "wait" => std::thread::sleep(Duration::from_millis(v.parse().unwrap_or(0))),
             "go" => {
                 // So long, no matter what is missing.

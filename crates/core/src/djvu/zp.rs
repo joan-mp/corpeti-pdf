@@ -158,6 +158,249 @@ impl<'a> Zp<'a> {
     }
 }
 
+/// What reads or writes bits. Reading and writing a picture take the same
+/// steps: who writes is told each bit (`want`), who reads finds it out.
+pub trait Coder {
+    fn code(&mut self, k: &mut u8, want: impl FnOnce() -> bool) -> bool;
+    fn code_plain(&mut self, want: impl FnOnce() -> bool) -> bool;
+    fn exhausted(&self) -> bool;
+}
+
+impl Coder for Zp<'_> {
+    #[inline(always)]
+    fn code(&mut self, k: &mut u8, _: impl FnOnce() -> bool) -> bool {
+        self.bit(k)
+    }
+
+    #[inline(always)]
+    fn code_plain(&mut self, _: impl FnOnce() -> bool) -> bool {
+        self.plain()
+    }
+
+    fn exhausted(&self) -> bool {
+        Zp::exhausted(self)
+    }
+}
+
+/// The reader turned around. Its `c` is what follows of the data, and lies
+/// between `a` and 0x10000: here `low` is the data for which it would be `a`.
+#[derive(Default)]
+pub struct ZpWriter {
+    a: u32,
+    low: u64,
+    /// Bits of `low` that are done, above the 16 of the reader.
+    done: u32,
+    out: Vec<u8>,
+}
+
+impl ZpWriter {
+    fn add(&mut self, n: u32) {
+        self.low += n as u64;
+        if self.low >> (16 + self.done) != 0 {
+            self.low &= (1 << (16 + self.done)) - 1;
+            for b in self.out.iter_mut().rev() {
+                *b = b.wrapping_add(1);
+                if *b != 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn renormalize(&mut self) {
+        let n = (self.a as u16).leading_ones();
+        self.a = self.a << n & 0xFFFF;
+        self.low <<= n;
+        self.done += n;
+        while self.done >= 8 {
+            self.done -= 8;
+            self.out.push((self.low >> (16 + self.done)) as u8);
+            self.low &= (1 << (16 + self.done)) - 1;
+        }
+    }
+
+    /// `up`: the part of the range from `z` on, or the one below it.
+    fn split(&mut self, z: u32, up: bool) {
+        if up {
+            self.add(z - self.a);
+            self.a = z;
+        } else {
+            self.a += 0x10000 - z;
+        }
+        self.renormalize();
+    }
+
+    fn even(&mut self, z: u32, bit: bool) {
+        self.split(z, !bit);
+    }
+
+    fn raw(&mut self, bit: bool) {
+        self.even(0x8000 + (self.a >> 1), bit);
+    }
+
+    /// The shortest data that reads as what was written. Ones follow it.
+    pub fn finish(mut self) -> Vec<u8> {
+        let end = self.low + 0x10000 - self.a as u64;
+        let last = (0..=16 + self.done).rev().map(|s| (end >> s << s).wrapping_sub(1)).find(|&v| v != u64::MAX && v >= self.low);
+        self.add((last.unwrap_or(self.low) - self.low) as u32);
+        let have = 16 + self.done;
+        let bits = self.low << (64 - have) | u64::MAX >> have;
+        self.out.extend(&bits.to_be_bytes()[..have.div_ceil(8) as usize]);
+        while self.out.last() == Some(&0xFF) {
+            self.out.pop();
+        }
+        self.out
+    }
+}
+
+impl Coder for ZpWriter {
+    fn code(&mut self, k: &mut u8, want: impl FnOnce() -> bool) -> bool {
+        let bit = want();
+        let (step, enough, up, down) = STATES[*k as usize];
+        let z = self.a + step as u32;
+        let likely = bit == (*k & 1 == 1);
+        if likely && z < 0x8000 {
+            self.add(step as u32);
+            self.a = z;
+            return bit;
+        }
+        let z = z.min(0x6000 + ((z + self.a) >> 2));
+        if !likely {
+            *k = down;
+        } else if self.a >= enough as u32 {
+            *k = up;
+        }
+        self.split(z, likely);
+        bit
+    }
+
+    fn code_plain(&mut self, want: impl FnOnce() -> bool) -> bool {
+        let bit = want();
+        self.even(0x8000 + (3 * self.a >> 3), bit);
+        bit
+    }
+
+    fn exhausted(&self) -> bool {
+        false
+    }
+}
+
+/// The bytes in the order in which they are expected.
+struct Front {
+    order: [u8; 256],
+    freq: [u32; 4],
+    add: u32,
+    shift: u32,
+}
+
+impl Front {
+    fn new(shift: u32) -> Front {
+        Front { order: std::array::from_fn(|i| i as u8), freq: [0; 4], add: 4, shift }
+    }
+
+    /// The byte at a place. Those seen often lately stay in front.
+    #[inline]
+    fn take(&mut self, place: usize) -> u8 {
+        let Front { order, freq, add, shift } = self;
+        let byte = order[place];
+        *add += *add >> *shift;
+        if *add > 0x1000_0000 {
+            *add >>= 24;
+            freq.iter_mut().for_each(|f| *f >>= 24);
+        }
+        let f = if place < 4 { *add + freq[place] } else { *add };
+        let mut k = place;
+        if k > 3 {
+            order.copy_within(3..k, 4);
+            k = 3;
+        }
+        while k > 0 && f >= freq[k - 1] {
+            order[k] = order[k - 1];
+            freq[k] = freq[k - 1];
+            k -= 1;
+        }
+        order[k] = byte;
+        freq[k] = f;
+        byte
+    }
+}
+
+/// How much is sorted at once.
+const BLOCK: usize = 1 << 20;
+
+/// Pack as the general compressor (BZZ) does.
+pub fn pack(data: &[u8]) -> Vec<u8> {
+    let mut z = ZpWriter::default();
+    let mut ctx = [0u8; 262];
+    for block in data.chunks(BLOCK) {
+        pack_block(&mut z, &mut ctx, block);
+    }
+    (0..24).for_each(|_| z.raw(false));
+    z.finish()
+}
+
+fn pack_block(z: &mut ZpWriter, ctx: &mut [u8; 262], data: &[u8]) {
+    let size = data.len() + 1;
+    (0..24).rev().for_each(|i| z.raw(size >> i & 1 == 1));
+    let shift = if size < 100_000 { 0 } else { 1 };
+    z.raw(shift > 0);
+    if shift > 0 {
+        z.raw(shift > 1);
+    }
+    let mut front = Front::new(shift);
+    let mut last = 3usize;
+    for from in sorted(data) {
+        let place = match (from as usize).checked_sub(1) {
+            Some(i) => front.order.iter().position(|&b| b == data[i]).unwrap_or(0),
+            None => 256,
+        };
+        let near = last.min(2);
+        last = place;
+        if !z.code(&mut ctx[near], || place == 0) && !z.code(&mut ctx[near + 3], || place == 1) {
+            let mut at = 6;
+            for b in 1..8 {
+                let group = 1usize << b;
+                if z.code(&mut ctx[at], || place < 2 * group) {
+                    let mut n = 1;
+                    for i in (0..b).rev() {
+                        n = n << 1 | z.code(&mut ctx[at + n], || place >> i & 1 == 1) as usize;
+                    }
+                    break;
+                }
+                at += group;
+            }
+        }
+        if place < 256 {
+            front.take(place);
+        }
+    }
+}
+
+/// Where the ends of the data begin, in alphabetical order, the empty one
+/// first.
+fn sorted(data: &[u8]) -> Vec<u32> {
+    let n = data.len() + 1;
+    let mut rank: Vec<u32> = data.iter().map(|&b| b as u32 + 1).chain([0]).collect();
+    let mut all: Vec<(u64, u32)> = Vec::new();
+    // By their first bytes, twice as many each time.
+    let mut len = 0;
+    loop {
+        let next = |i: usize| rank.get(i + len).copied().unwrap_or(0) as u64;
+        all.clear();
+        all.extend((0..n).map(|i| ((rank[i] as u64) << 32 | if len > 0 { next(i) } else { 0 }, i as u32)));
+        all.sort_unstable();
+        let mut r = 0;
+        for k in 0..n {
+            r += (k > 0 && all[k].0 != all[k - 1].0) as u32;
+            rank[all[k].1 as usize] = r;
+        }
+        if r as usize == n - 1 {
+            return all.into_iter().map(|a| a.1).collect();
+        }
+        len = (2 * len).max(1);
+    }
+}
+
 /// Unpack what the general compressor (BZZ) packed; as much as is good.
 pub fn unpack(data: &[u8], max: usize) -> Vec<u8> {
     let mut z = Zp::new(data);
@@ -174,9 +417,7 @@ fn unpack_block(z: &mut Zp, ctx: &mut [u8; 262], out: &mut Vec<u8>, max: usize) 
     }
     let shift = if z.raw() { 1 + z.raw() as u32 } else { 0 };
 
-    let mut order: [u8; 256] = std::array::from_fn(|i| i as u8);
-    let mut freq = [0u32; 4];
-    let mut add = 4u32;
+    let mut front = Front::new(shift);
     let mut last = 3usize;
     let mut marker = None;
     let mut data = Vec::with_capacity(size);
@@ -215,27 +456,7 @@ fn unpack_block(z: &mut Zp, ctx: &mut [u8; 262], out: &mut Vec<u8>, max: usize) 
         if i & 0xFFF == 0 && z.exhausted() {
             return None;
         }
-        let byte = order[place];
-        data.push(byte);
-        // Those seen often lately stay in front.
-        add += add >> shift;
-        if add > 0x1000_0000 {
-            add >>= 24;
-            freq.iter_mut().for_each(|f| *f >>= 24);
-        }
-        let f = if place < 4 { add + freq[place] } else { add };
-        let mut k = place;
-        if k > 3 {
-            order.copy_within(3..k, 4);
-            k = 3;
-        }
-        while k > 0 && f >= freq[k - 1] {
-            order[k] = order[k - 1];
-            freq[k] = freq[k - 1];
-            k -= 1;
-        }
-        order[k] = byte;
-        freq[k] = f;
+        data.push(front.take(place));
     }
 
     // Undo the sorting: each entry has its byte and how many like it are before.
@@ -263,4 +484,43 @@ fn unpack_block(z: &mut Zp, ctx: &mut [u8; 262], out: &mut Vec<u8>, max: usize) 
         k = (count[(l >> 24) as usize] + (l & 0xFF_FFFF)) as usize;
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_packed_unpacks() {
+        let mut n = 7u64;
+        let mut noise = |len: usize, of: u64| -> Vec<u8> {
+            let mut next = || {
+                n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (n >> 33) % of
+            };
+            (0..len).map(|_| next() as u8).collect()
+        };
+        let mut all = vec![Vec::new(), vec![0], vec![255; 5000], b"abracadabra".repeat(700)];
+        all.extend([1, 2, 3, 100, 4097, 120_000].map(|len| noise(len, 256)));
+        all.extend([1, 50, 9000].map(|len| noise(len, 3)));
+        for data in all {
+            assert_eq!(unpack(&pack(&data), 1 << 24), data);
+        }
+    }
+
+    #[test]
+    fn bits_come_out_as_they_went_in() {
+        let bits: Vec<bool> = (0..60_000u32).map(|i| i.wrapping_mul(2654435761) >> 24 < if i / 9000 % 2 == 0 { 3 } else { 140 }).collect();
+        for len in (0..200).chain([bits.len()]) {
+            let (mut w, mut k) = (ZpWriter::default(), [0u8; 3]);
+            for (i, &b) in bits[..len].iter().enumerate() {
+                if i % 7 == 0 { w.code_plain(|| b) } else { w.code(&mut k[i % 3], || b) };
+            }
+            let data = w.finish();
+            let (mut z, mut k) = (Zp::new(&data), [0u8; 3]);
+            for (i, &b) in bits[..len].iter().enumerate() {
+                assert_eq!(if i % 7 == 0 { z.plain() } else { z.bit(&mut k[i % 3]) }, b, "bit {i} of {len}");
+            }
+        }
+    }
 }

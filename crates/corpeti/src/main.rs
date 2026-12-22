@@ -1,3 +1,5 @@
+mod djvu;
+
 use corpeti_core::crypt::{EncryptConfig, Permissions};
 use corpeti_core::diff::diff_documents_text;
 use corpeti_core::edit::{
@@ -258,8 +260,16 @@ fn main() {
         Some("stamp") if args.len() >= 4 => cmd_stamp(&args[2..]),
         Some("pdf2md") if args.len() >= 3 => cmd_pdf2md(&args[2..]),
         Some("diff") if args.len() >= 4 => cmd_diff(&args[2..]),
+        Some("djvu") if args.len() >= 4 => match djvu::run(&args[2..]) {
+            Ok(done) => println!("{done}"),
+            Err(e) => {
+                eprintln!("corpeti djvu: {e}");
+                std::process::exit(1);
+            }
+        },
         _ => eprintln!(
-            "usage: corpeti info FILE... | text FILE PAGE | render FILE PAGE OUT.ppm [SIDE] |\n       corpeti merge OUT.pdf IN1.pdf[:RANGES] IN2.pdf[:RANGES]... |\n       corpeti split FILE.pdf (--pages RANGES -o OUT.pdf | --burst [-o DIR] | --chapters [-o DIR]) |\n       corpeti protect IN.pdf OUT.pdf --user-pass PW [--owner-pass PW] [--no-print] [--no-copy] [--no-modify] |\n       corpeti unlock IN.pdf OUT.pdf --password PW |\n       corpeti scrub IN.pdf OUT.pdf |\n       corpeti compress IN.pdf OUT.pdf [--dpi 150] [--no-dedup] [--keep-metadata] |\n       corpeti stamp IN.pdf OUT.pdf [--watermark TEXT] [--opacity 0.18] [--angle 45] [--footer 'Page {{page}} of {{total}}'] |\n       corpeti pdf2md IN.pdf [OUT.md] |\n       corpeti diff A.pdf B.pdf |\n       corpeti arena FILE SIDE PREFIX PAGE..."
+            "usage: corpeti info FILE... | text FILE PAGE | render FILE PAGE OUT.ppm [SIDE] |\n       corpeti merge OUT.pdf IN1.pdf[:RANGES] IN2.pdf[:RANGES]... |\n       corpeti split FILE.pdf (--pages RANGES -o OUT.pdf | --burst [-o DIR] | --chapters [-o DIR]) |\n       corpeti protect IN.pdf OUT.pdf --user-pass PW [--owner-pass PW] [--no-print] [--no-copy] [--no-modify] |\n       corpeti unlock IN.pdf OUT.pdf --password PW |\n       corpeti scrub IN.pdf OUT.pdf |\n       corpeti compress IN.pdf OUT.pdf [--dpi 150] [--no-dedup] [--keep-metadata] |\n       corpeti stamp IN.pdf OUT.pdf [--watermark TEXT] [--opacity 0.18] [--angle 45] [--footer 'Page {{page}} of {{total}}'] |\n       corpeti pdf2md IN.pdf [OUT.md] |\n       corpeti diff A.pdf B.pdf |\n       {} |\n       corpeti arena FILE SIDE PREFIX PAGE...",
+            djvu::USAGE
         ),
     }
 }

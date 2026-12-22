@@ -7,4 +7,5 @@ description = "Corpeti PDF reader"
 
 [dependencies]
 corpeti-core = { path = "../core" }
+png = "0.18"
 tiny-skia = "0.12"

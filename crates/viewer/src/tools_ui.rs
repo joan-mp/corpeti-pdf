@@ -130,10 +130,17 @@ impl PendingStudio {
             || self.optimize.is_some()
     }
 
+    /// Whether there is something that only PDF files can have.
+    pub fn needs_pdf(&self) -> bool {
+        self.encrypt.is_some() || self.optimize.is_some() || self.scrub_metadata || self.unlock
+    }
+
     /// Short explanation if overwriting the original file via `Save` must be disabled.
     pub fn save_disabled_reason(&self, is_djvu: bool) -> Option<&'static str> {
         if is_djvu {
-            return Some("DjVu edits export to PDF — use Save As instead.");
+            if self.needs_pdf() {
+                return Some("DjVu has no encryption or optimizing — use Save As for a PDF.");
+            }
         }
         if self.redacted {
             return Some("Permanent redactions cannot be undone — use Save As.");

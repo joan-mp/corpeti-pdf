@@ -355,6 +355,7 @@ name = "corpeti"
 version = "0.1.0"
 dependencies = [
  "corpeti-core",
+ "png",
  "tiny-skia",
 ]
 

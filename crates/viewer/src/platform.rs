@@ -36,6 +36,11 @@ pub fn export(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if cfg!(windows) { write_file(path, bytes) } else { std::fs::write(path, bytes) }
 }
 
+/// Put a file in the place of another, which may be open.
+pub fn put_in_place(new: &Path, old: &Path) -> io::Result<()> {
+    replace(new, old)
+}
+
 /// Write all of a file or, if that fails, leave the old one.
 pub fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("corpeti.tmp");

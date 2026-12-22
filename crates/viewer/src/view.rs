@@ -66,6 +66,8 @@ pub struct View {
     x: f64,
     /// Progress at the last screenful.
     end: f64,
+    /// Where pages go if there is room: from -1, left and top, to 1.
+    pub align: (i32, i32),
 }
 
 const GAP: f64 = 12.0;
@@ -88,6 +90,7 @@ impl View {
             y: f64::MIN,
             x: 0.0,
             end: 1.0,
+            align: (0, 0),
         }
     }
 
@@ -168,6 +171,17 @@ impl View {
         }
         let (w, h) = *s.entry(page).or_insert_with(|| (self.sizer)(page));
         ((w * self.scale).round().max(1.0), (h * self.scale).round().max(1.0))
+    }
+
+    /// Pages may have other sizes now.
+    pub fn measure(&mut self) {
+        let spot = self.spot();
+        self.sizes.borrow_mut().clear();
+        self.refit();
+        if self.y != f64::MIN {
+            self.go(spot);
+        }
+        self.settle();
     }
 
     fn gap(&self) -> f64 {
@@ -339,7 +353,8 @@ impl View {
                 self.end = ((p as f64 + (end / h).max(0.0)) / self.count as f64).clamp(0.0, 1.0);
                 if p == 0 && end < -self.margin() {
                     // All of it fits: center it.
-                    (self.page, self.y) = (0, (end - self.margin()) / 2.0);
+                    let down = (self.align.1 + 1) as f64 / 2.0;
+                    (self.page, self.y) = (0, -self.margin() + (end + self.margin()) * down);
                     hit[1] = true;
                 } else if (self.page, self.y) > (p, end) {
                     (self.page, self.y) = (p, end);
@@ -368,7 +383,10 @@ impl View {
             row = nr;
         }
         let room = ((widest - self.w) / 2.0 + self.margin()).max(0.0);
-        let x = if widest <= self.w { 0.0 } else { self.x.clamp(-room, room) };
+        let x = if widest <= self.w {
+            -self.align.0 as f64 * ((self.w - widest) / 2.0 - self.margin()).max(0.0)
+        } else { self.x.clamp(-room, room)
+        };
         hit[0] = x != self.x;
         self.x = x;
         hit
