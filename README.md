@@ -1,4 +1,4 @@
-<img src="crates/viewer/data/corpeti-pdf.svg" alt="Corpeti PDF logo: a serif C on a page with an amber folded corner" width="112">
+<img src="crates/viewer/data/corpeti-pdf.svg" alt="Corpeti PDF logo: a black serif C on an outlined page with an amber folded corner" width="112">
 
 # Corpeti PDF
 
