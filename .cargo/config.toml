@@ -1,3 +1,7 @@
 # Machine-tuned build for now (Zen 5, AVX-512). Portable targets come later.
 [build]
 rustflags = ["-C", "target-cpu=native"]
+
+# Programs for Windows are for other machines (2013 and later, AVX2).
+[target.'cfg(windows)']
+rustflags = ["-C", "target-cpu=x86-64-v3"]

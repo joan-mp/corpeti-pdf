@@ -25,3 +25,12 @@ wayland-client = { version = "0.31", features = ["system"] }
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 smithay-clipboard = "0.7"
+
+[target.'cfg(windows)'.dependencies]
+arboard = { version = "3", default-features = false }
+rfd = { version = "0.15", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Console", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+# On Windows itself: puts the icon into the program.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

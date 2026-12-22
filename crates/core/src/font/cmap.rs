@@ -14,7 +14,16 @@ pub struct CMap {
     pub identity: bool,
 }
 
-const PREDEF_DIRS: &[&str] = &["/usr/share/poppler/cMap", "/usr/share/fonts/cmap", "/usr/share/ghostscript/Resource/CMap"];
+#[cfg(not(windows))]
+fn predef_dirs() -> &'static [&'static str] {
+    &["/usr/share/poppler/cMap", "/usr/share/fonts/cmap", "/usr/share/ghostscript/Resource/CMap"]
+}
+
+/// Windows has none: those of poppler-data, if they are beside the program.
+#[cfg(windows)]
+fn predef_dirs() -> Vec<String> {
+    super::fallback::beside_program("poppler\\cMap").into_iter().collect()
+}
 
 impl CMap {
     pub fn identity(vertical: bool) -> CMap {
@@ -31,7 +40,7 @@ impl CMap {
         if name.contains('/') || name.contains("..") {
             return None;
         }
-        for dir in PREDEF_DIRS {
+        for dir in predef_dirs() {
             let direct = format!("{dir}/{name}");
             if let Ok(d) = std::fs::read(&direct) {
                 return Some(CMap::parse(&d, 0));

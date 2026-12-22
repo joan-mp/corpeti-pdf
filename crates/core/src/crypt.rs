@@ -361,6 +361,13 @@ pub struct Encryptor {
     pub file_id: [u8; 16],
 }
 
+#[cfg(windows)]
+fn fill_random(dst: &mut [u8]) {
+    // Keys are made of it: rather none than one that can be guessed.
+    getrandom::fill(dst).expect("random numbers from Windows");
+}
+
+#[cfg(not(windows))]
 fn fill_random(dst: &mut [u8]) {
     #[cfg(unix)]
     {

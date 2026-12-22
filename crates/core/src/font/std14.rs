@@ -1,9 +1,11 @@
 //! Substitutes for non-embedded fonts, taken from the system's URW base35
-//! set (metric-compatible with the PDF standard 14).
+//! set (metric-compatible with the PDF standard 14). Windows has none of
+//! those, but the fonts the standard ones have the metrics of.
 
 use crate::hash::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(not(windows))]
 const DIRS: &[&str] = &["/usr/share/fonts/urw-base35", "/usr/share/fonts/type1/urw-base35", "/usr/share/fonts/opentype/urw-base35"];
 
 fn load(file: &str) -> Option<Arc<[u8]>> {
@@ -12,9 +14,65 @@ fn load(file: &str) -> Option<Arc<[u8]>> {
     if let Some(v) = c.lock().unwrap().get(file) {
         return v.clone();
     }
+    #[cfg(not(windows))]
     let data = DIRS.iter().find_map(|d| std::fs::read(format!("{d}/{file}")).ok()).map(Arc::from);
+    #[cfg(windows)]
+    let data = std::fs::read(format!("{}\\Fonts\\{}", std::env::var("SystemRoot").unwrap_or("C:\\Windows".into()), on_windows(file))).ok().map(Arc::from);
     c.lock().unwrap().insert(file.to_string(), data.clone());
     data
+}
+
+/// What Windows has in the place of a font of the URW set.
+#[cfg(any(windows, test))]
+fn on_windows(file: &str) -> &'static str {
+    match file {
+        "NimbusSans-Regular.otf" => "arial.ttf",
+        "NimbusSans-Bold.otf" => "arialbd.ttf",
+        "NimbusSans-Italic.otf" => "ariali.ttf",
+        "NimbusSans-BoldItalic.otf" => "arialbi.ttf",
+        "NimbusRoman-Regular.otf" => "times.ttf",
+        "NimbusRoman-Bold.otf" => "timesbd.ttf",
+        "NimbusRoman-Italic.otf" => "timesi.ttf",
+        "NimbusRoman-BoldItalic.otf" => "timesbi.ttf",
+        "NimbusMonoPS-Regular.otf" => "cour.ttf",
+        "NimbusMonoPS-Bold.otf" => "courbd.ttf",
+        "NimbusMonoPS-Italic.otf" => "couri.ttf",
+        "NimbusMonoPS-BoldItalic.otf" => "courbi.ttf",
+        "StandardSymbolsPS.otf" => "symbol.ttf",
+        // Has the dingbats of Unicode: see `dingbat`.
+        "D050000L.otf" => "seguisym.ttf",
+        _ => "arial.ttf",
+    }
+}
+
+/// The Unicode character of a code of ZapfDingbats, for substitutes that do
+/// not know its glyphs by name. Forms draw their check marks with these.
+pub fn dingbat(code: u32) -> Option<u32> {
+    Some(match code {
+        0x20 => 0x20,
+        0x25 => 0x260E,
+        0x2A => 0x261B,
+        0x2B => 0x261E,
+        0x48 => 0x2605,
+        0x6C => 0x25CF,
+        0x6E => 0x25A0,
+        0x73 => 0x25B2,
+        0x74 => 0x25BC,
+        0x75 => 0x25C6,
+        0x77 => 0x25D7,
+        0x21..=0x7E => code + 0x26E0,
+        0xA8 => 0x2663,
+        0xA9 => 0x2666,
+        0xAA => 0x2665,
+        0xAB => 0x2660,
+        0xAC..=0xB5 => code - 0xAC + 0x2460,
+        0xD5 => 0x2192,
+        0xD6 => 0x2194,
+        0xD7 => 0x2195,
+        0xF0 => return None,
+        0xA1..=0xFE => code + 0x26C0,
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -79,4 +137,27 @@ pub fn substitute(base: &str, flags: u32, heavy: bool) -> Option<Substitute> {
         },
     };
     Some(Substitute { data: load(file)?, family })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_font_has_one_of_windows() {
+        let mut seen = std::collections::HashSet::new();
+        for f in ["Sans", "Roman", "MonoPS"] {
+            for s in ["Regular", "Bold", "Italic", "BoldItalic"] {
+                assert!(seen.insert(on_windows(&format!("Nimbus{f}-{s}.otf"))), "{f} {s}");
+            }
+        }
+        assert!(seen.insert(on_windows("StandardSymbolsPS.otf")) && seen.insert(on_windows("D050000L.otf")));
+    }
+
+    #[test]
+    fn dingbats_in_unicode() {
+        let of = |c: char| dingbat(c as u32).and_then(char::from_u32);
+        assert_eq!((of('4'), of('8'), of('l'), of('n'), of('u'), of('H')), (Some('✔'), Some('✘'), Some('●'), Some('■'), Some('◆'), Some('★')));
+        assert_eq!((dingbat(0xB6), dingbat(0xD4), dingbat(0xFE), dingbat(0x7F), dingbat(0xF0)), (Some(0x2776), Some(0x2794), Some(0x27BE), None, None));
+    }
 }

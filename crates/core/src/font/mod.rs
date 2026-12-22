@@ -96,6 +96,8 @@ struct SfntCodes {
     symbolic: bool,
     explicit: bool,
     is_cff: bool,
+    /// It stands in for ZapfDingbats.
+    dingbats: bool,
 }
 
 /// One decoded character.
@@ -344,7 +346,7 @@ impl Font {
             Program::Sfnt(d) => {
                 if let Ok(face) = ttf_parser::Face::parse(d, 0) {
                     let is_cff = face.tables().cff.is_some();
-                    f.sfnt = Some(SfntCodes { symbolic, explicit: has_explicit, is_cff });
+                    f.sfnt = Some(SfntCodes { symbolic, explicit: has_explicit, is_cff, dingbats: subst == Some(std14::Family::Dingbats) });
                     f.code_gid.fill_with(|| AtomicU32::new(LATER));
                 }
             }
@@ -789,7 +791,7 @@ impl Font {
 
 /// Glyph lookup for TrueType / OpenType simple fonts.
 fn sfnt_glyph(face: &ttf_parser::Face, code: u32, name: Option<&str>, how: &SfntCodes) -> u32 {
-    let SfntCodes { symbolic, explicit, is_cff } = *how;
+    let SfntCodes { symbolic, explicit, is_cff, dingbats } = *how;
     let cmap = face.tables().cmap;
     let lookup = |pid: ttf_parser::PlatformId, eid: u16, c: u32| -> Option<u32> {
         let cm = cmap?;
@@ -810,6 +812,13 @@ fn sfnt_glyph(face: &ttf_parser::Face, code: u32, name: Option<&str>, how: &Sfnt
         if is_cff {
             if let Some(g) = face.glyph_index_by_name(n) {
                 return g.0 as u32;
+            }
+        }
+        if dingbats {
+            // Named a1 and so on, which only a font for them knows.
+            let at = encodings::ZAPF_DINGBATS.iter().position(|z| *z == Some(n)).map_or(code, |p| p as u32);
+            if let Some(g) = std14::dingbat(at).and_then(|u| lookup(Windows, 1, u).or_else(|| lookup(Windows, 10, u)).or_else(|| lookup(Unicode, 3, u))) {
+                return g;
             }
         }
         if !symbolic || explicit {

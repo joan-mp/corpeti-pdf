@@ -3,6 +3,9 @@
 //! corpeti-pdf [FILE]
 //! corpeti-pdf --snapshot OUT.ppm WIDTHxHEIGHT@SCALE [FILE] [ACTION...]
 
+// No console beside the window.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod annot_ui;
 mod app;
 mod djvu;
@@ -18,6 +21,7 @@ mod md_pdf;
 mod paint;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 mod pinch;
+mod platform;
 mod pool;
 mod recent;
 mod tools_ui;
@@ -181,10 +185,21 @@ impl Shell {
     }
 
     #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "android"))))]
-    fn keep(&mut self, _: String, _: bool) {}
+    fn keep(&mut self, _text: String, _primary: bool) {
+        // Text that is only selected stays out of the one clipboard there is.
+        #[cfg(windows)]
+        if !_primary {
+            platform::copy(_text);
+        }
+    }
 
     #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "android"))))]
-    fn paste(&mut self) -> Option<String> { None }
+    fn paste(&mut self) -> Option<String> {
+        #[cfg(windows)]
+        return platform::paste();
+        #[cfg(not(windows))]
+        None
+    }
 
     #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "android"))))]
     fn open_clipboard(&mut self) {}
@@ -227,6 +242,13 @@ impl ApplicationHandler<Event> for Shell {
         {
             a = winit::platform::wayland::WindowAttributesExtWayland::with_name(a, "corpeti-pdf", "corpeti-pdf");
             a = winit::platform::x11::WindowAttributesExtX11::with_name(a, "corpeti-pdf", "corpeti-pdf");
+        }
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::{CornerPreference, IconExtWindows, WindowAttributesExtWindows};
+            // The icon that build.rs puts into the program.
+            let icon = |px: u32| winit::window::Icon::from_resource(1, Some(winit::dpi::PhysicalSize::new(px, px))).ok();
+            a = a.with_window_icon(icon(32)).with_taskbar_icon(icon(256)).with_undecorated_shadow(true).with_corner_preference(CornerPreference::Round);
         }
         let window = match el.create_window(a) {
             Ok(w) => Rc::new(w),
@@ -327,6 +349,8 @@ static ALLOC: corpeti_core::alloc::Large = corpeti_core::alloc::Large;
 
 fn main() {
     corpeti_core::alloc::start();
+    #[cfg(windows)]
+    platform::attach_console();
     let start = Instant::now();
     let mut args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     match args.first().map(|s| s.as_str()) {
@@ -357,7 +381,7 @@ fn main() {
     }
     // The document opens while the window does.
     if let Some(f) = args.first() {
-        let f = f.strip_prefix("file://").unwrap_or(f);
+        let f = platform::local_path(f);
         app.open(Path::new(f), "");
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]

@@ -110,7 +110,7 @@ fn resolve_key(src: &str, base_dir: Option<&Path>) -> String {
     if s.starts_with("http://") || s.starts_with("https://") || s.starts_with("data:") {
         return s.to_string();
     }
-    let p = s.strip_prefix("file://").unwrap_or(s);
+    let p = crate::platform::local_path(s);
     let path = Path::new(p);
     if path.is_absolute() {
         p.to_string()
@@ -122,10 +122,7 @@ fn resolve_key(src: &str, base_dir: Option<&Path>) -> String {
 }
 
 fn disk_cache_path(url: &str) -> PathBuf {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .unwrap_or_else(std::env::temp_dir);
+    let base = crate::platform::cache_dir().unwrap_or_else(std::env::temp_dir);
     let dir = base.join("corpeti").join("md-img");
     let _ = std::fs::create_dir_all(&dir);
     let h = url.bytes().fold(0xcbf29ce484222325u64, |a, b| (a ^ b as u64).wrapping_mul(0x100000001b3));
@@ -150,7 +147,7 @@ fn fetch_bytes(src: &str, base_dir: Option<&Path>) -> Option<Vec<u8>> {
                 }
             }
         }
-        let out = std::process::Command::new("curl")
+        let out = crate::platform::helper("curl")
             .args([
                 "-fsSL",
                 "--max-time",
@@ -170,7 +167,7 @@ fn fetch_bytes(src: &str, base_dir: Option<&Path>) -> Option<Vec<u8>> {
         }
         return None;
     }
-    let clean = s.strip_prefix("file://").unwrap_or(s);
+    let clean = crate::platform::local_path(s);
     // Strip optional ?query or #fragment on local paths
     let clean = clean.split(['?', '#']).next().unwrap_or(clean);
     let path = Path::new(clean);

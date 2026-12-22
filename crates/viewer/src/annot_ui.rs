@@ -2003,10 +2003,7 @@ pub fn draw_sign_pad(
 // ------------------------------------------------------------ Signature Vault (Disk)
 
 fn sig_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .unwrap_or_else(std::env::temp_dir);
+    let base = crate::platform::data_dir().unwrap_or_else(std::env::temp_dir);
     let dir = base.join("corpeti").join("signatures");
     let _ = std::fs::create_dir_all(&dir);
     dir

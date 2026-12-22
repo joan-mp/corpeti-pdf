@@ -13,6 +13,7 @@ use crate::md_media::ImageStore;
 use crate::md_pdf;
 use crate::paint::*;
 use crate::pinch::Pinch;
+use crate::platform::{self, Pick};
 use crate::pool::{
     classify_dest_name, classify_link_text, extract_ref_hint, Boxes, Key as Part, PageEntry, PageSource, Pool,
     PreviewReq, RefKind, Shot, Thumb,
@@ -685,37 +686,15 @@ impl App {
             .and_then(|p| p.parent().map(Path::to_path_buf));
         let suggested = md.name();
         std::thread::spawn(move || {
-            let mut c = std::process::Command::new("zenity");
-            c.args([
-                "--file-selection",
-                "--save",
-                "--confirm-overwrite",
-                "--title=Save Markdown",
-                "--file-filter=Markdown documents | *.md *.markdown *.mdown *.mkd",
-                "--file-filter=All files | *",
-            ]);
-            if let Some(d) = dir {
-                c.arg(format!("--filename={}/{suggested}", d.display()));
-            } else {
-                c.arg(format!("--filename={suggested}"));
-            }
-            let Ok(o) = c.stderr(std::process::Stdio::null()).output() else { return };
-            let path = o.stdout.strip_suffix(b"\n").unwrap_or(&o.stdout);
-            if o.status.success() && !path.is_empty() {
-                tell(Event::SaveChosen(PathBuf::from(String::from_utf8_lossy(path).into_owned())));
+            if let Some(path) = platform::choose_one(Pick::Save, "Save Markdown", &["Markdown documents | *.md *.markdown *.mdown *.mkd", "All files | *"], dir.as_deref(), Some(&suggested)) {
+                tell(Event::SaveChosen(path));
             }
         });
     }
 
     fn write_markdown_to(&mut self, path: PathBuf) {
         let Some(md) = &mut self.md else { return };
-        let tmp = path.with_extension("corpeti.tmp");
-        let res = std::fs::write(&tmp, md.editor.text.as_bytes())
-            .and_then(|_| std::fs::rename(&tmp, &path))
-            .or_else(|_| {
-                let _ = std::fs::remove_file(&tmp);
-                std::fs::write(&path, md.editor.text.as_bytes())
-            });
+        let res = platform::write_file(&path, md.editor.text.as_bytes());
         match res {
             Ok(()) => {
                 md.path = Some(path);
@@ -1412,20 +1391,9 @@ impl App {
         }
         let tell = self.tell.clone();
         std::thread::spawn(move || {
-            let mut c = std::process::Command::new("zenity");
-            c.args([
-                "--file-selection",
-                "--save",
-                "--confirm-overwrite",
-                if is_djvu { "--title=Export PDF" } else { "--title=Save PDF As" },
-                "--file-filter=PDF documents | *.pdf *.PDF",
-                "--file-filter=All files | *",
-            ]);
-            c.arg(format!("--filename={}", suggested.display()));
-            let Ok(o) = c.stderr(std::process::Stdio::null()).output() else { return };
-            let path = o.stdout.strip_suffix(b"\n").unwrap_or(&o.stdout);
-            if o.status.success() && !path.is_empty() {
-                tell(Event::SaveChosen(PathBuf::from(String::from_utf8_lossy(path).into_owned())));
+            let title = if is_djvu { "Export PDF" } else { "Save PDF As" };
+            if let Some(path) = platform::choose_save(title, &["PDF documents | *.pdf *.PDF", "All files | *"], &suggested) {
+                tell(Event::SaveChosen(path));
             }
         });
     }
@@ -1476,13 +1444,7 @@ impl App {
             }
         };
         let out_sz = bytes.len() as u64;
-        let tmp = path.with_extension("corpeti.tmp");
-        let res = std::fs::write(&tmp, &bytes)
-            .and_then(|_| std::fs::rename(&tmp, &path))
-            .or_else(|_| {
-                let _ = std::fs::remove_file(&tmp);
-                std::fs::write(&path, &bytes)
-            });
+        let res = platform::write_file(&path, &bytes);
         match res {
             Ok(()) => {
                 let reopened = match &open_pw {
@@ -1561,28 +1523,9 @@ impl App {
             .as_ref()
             .and_then(|b| b.path.parent().map(Path::to_path_buf));
         std::thread::spawn(move || {
-            let mut c = std::process::Command::new("zenity");
-            c.args([
-                "--file-selection",
-                "--multiple",
-                "--separator=\n",
-                "--title=Insert / Merge PDF(s)",
-                "--file-filter=PDF documents | *.pdf *.PDF *.Pdf",
-                "--file-filter=All files | *",
-            ]);
-            if let Some(d) = dir {
-                c.arg(format!("--filename={}/", d.display()));
-            }
-            let Ok(o) = c.stderr(std::process::Stdio::null()).output() else { return };
-            if o.status.success() {
-                let paths: Vec<PathBuf> = String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .map(PathBuf::from)
-                    .collect();
-                if !paths.is_empty() {
-                    tell(Event::InsertChosen(paths));
-                }
+            let paths = platform::choose(Pick::Several, "Insert / Merge PDF(s)", &["PDF documents | *.pdf *.PDF *.Pdf", "All files | *"], dir.as_deref(), None);
+            if !paths.is_empty() {
+                tell(Event::InsertChosen(paths));
             }
         });
     }
@@ -1614,41 +1557,17 @@ impl App {
         let base_dir = b.path.parent().map(Path::to_path_buf);
         let stem = b.path.file_stem().and_then(|s| s.to_str()).unwrap_or("document").to_string();
         std::thread::spawn(move || {
-            let mut c = std::process::Command::new("zenity");
-            if kind == SplitKind::Range {
-                c.args([
-                    "--file-selection",
-                    "--save",
-                    "--confirm-overwrite",
-                    "--title=Export Extracted Pages",
-                    "--file-filter=PDF documents | *.pdf *.PDF",
-                ]);
-                let fname = match &base_dir {
-                    Some(d) => format!("{}/{stem}_extract.pdf", d.display()),
-                    None => format!("{stem}_extract.pdf"),
-                };
-                c.arg(format!("--filename={fname}"));
-            } else {
-                c.args([
-                    "--file-selection",
-                    "--directory",
-                    if kind == SplitKind::Burst {
-                        "--title=Choose Output Folder for Burst Pages"
-                    } else {
-                        "--title=Choose Output Folder for Chapters"
-                    },
-                ]);
-                if let Some(d) = &base_dir {
-                    c.arg(format!("--filename={}/", d.display()));
-                }
-            }
-            let Ok(o) = c.stderr(std::process::Stdio::null()).output() else { return };
-            let path = o.stdout.strip_suffix(b"\n").unwrap_or(&o.stdout);
-            if o.status.success() && !path.is_empty() {
+            let dir = base_dir.as_deref();
+            let chosen = match kind {
+                SplitKind::Range => platform::choose_one(Pick::Save, "Export Extracted Pages", &["PDF documents | *.pdf *.PDF"], dir, Some(&format!("{stem}_extract.pdf"))),
+                SplitKind::Burst => platform::choose_one(Pick::Folder, "Choose Output Folder for Burst Pages", &[], dir, None),
+                SplitKind::Chapters => platform::choose_one(Pick::Folder, "Choose Output Folder for Chapters", &[], dir, None),
+            };
+            if let Some(path) = chosen {
                 tell(Event::SplitChosen {
                     kind,
                     range,
-                    dest: PathBuf::from(String::from_utf8_lossy(path).into_owned()),
+                    dest: path,
                 });
             }
         });
@@ -1669,7 +1588,7 @@ impl App {
                             .iter()
                             .filter_map(|&i| Some(PageSpec::rotated(pages[i].doc.clone()?, pages[i].page, pages[i].rotate_delta)))
                             .collect();
-                        match build_pdf(&specs).and_then(|bytes| std::fs::write(&dest, &bytes).map_err(Error::from)) {
+                        match build_pdf(&specs).and_then(|bytes| platform::export(&dest, &bytes).map_err(Error::from)) {
                             Ok(()) => format!("Exported {} pages → {}", specs.len(), name(&dest)),
                             Err(e) => format!("Export failed: {e}"),
                         }
@@ -1684,7 +1603,7 @@ impl App {
                         let Some(ed) = e.doc.clone() else { continue };
                         let out_p = dest.join(format!("{stem}_p{:0width$}.pdf", i + 1));
                         match build_pdf(&[PageSpec::rotated(ed, e.page, e.rotate_delta)])
-                            .and_then(|bytes| std::fs::write(&out_p, &bytes).map_err(Error::from))
+                            .and_then(|bytes| platform::export(&out_p, &bytes).map_err(Error::from))
                         {
                             Ok(()) => ok += 1,
                             Err(e) => {
@@ -1705,7 +1624,7 @@ impl App {
                     for (idx, (title, idxs)) in chunks.iter().enumerate() {
                         let specs: Vec<PageSpec> = idxs.iter().map(|&p| PageSpec::new(doc.clone(), p)).collect();
                         let out_p = dest.join(format!("{:02}_{title}.pdf", idx + 1));
-                        match build_pdf(&specs).and_then(|bytes| std::fs::write(&out_p, &bytes).map_err(Error::from)) {
+                        match build_pdf(&specs).and_then(|bytes| platform::export(&out_p, &bytes).map_err(Error::from)) {
                             Ok(()) => ok += 1,
                             Err(e) => {
                                 err = Some(e.to_string());
@@ -1763,23 +1682,15 @@ impl App {
             .or_else(|| self.recent.list.first().map(|s| s.path.clone()))
             .and_then(|p| p.parent().map(Path::to_path_buf));
         std::thread::spawn(move || {
-            let mut c = std::process::Command::new("zenity");
-            c.args([
-                "--file-selection",
-                "--title=Open Document",
-                "--file-filter=PDF, DjVu & Markdown | *.pdf *.PDF *.Pdf *.djvu *.DJVU *.djv *.md *.MD *.markdown *.mdown *.mkd",
-                "--file-filter=PDF documents | *.pdf *.PDF *.Pdf",
-                "--file-filter=DjVu documents | *.djvu *.DJVU *.djv",
-                "--file-filter=Markdown documents | *.md *.MD *.markdown *.mdown *.mkd",
-                "--file-filter=All files | *",
-            ]);
-            if let Some(d) = dir {
-                c.arg(format!("--filename={}/", d.display()));
-            }
-            let Ok(o) = c.stderr(std::process::Stdio::null()).output() else { return };
-            let path = o.stdout.strip_suffix(b"\n").unwrap_or(&o.stdout);
-            if o.status.success() && !path.is_empty() {
-                tell(Event::Chosen(PathBuf::from(String::from_utf8_lossy(path).into_owned())));
+            let filters = [
+                "PDF, DjVu & Markdown | *.pdf *.PDF *.Pdf *.djvu *.DJVU *.djv *.md *.MD *.markdown *.mdown *.mkd",
+                "PDF documents | *.pdf *.PDF *.Pdf",
+                "DjVu documents | *.djvu *.DJVU *.djv",
+                "Markdown documents | *.md *.MD *.markdown *.mdown *.mkd",
+                "All files | *",
+            ];
+            if let Some(path) = platform::choose_one(Pick::Open, "Open Document", &filters, dir.as_deref(), None) {
+                tell(Event::Chosen(path));
             }
         });
     }
@@ -6166,8 +6077,8 @@ impl App {
                 p.label("DJVU", pill, 9.8, ACCENT);
             }
             let dir = s.path.parent().map_or(String::new(), |d| d.display().to_string());
-            let dir = match std::env::var("HOME") {
-                Ok(home) if dir.starts_with(&home) => format!("~{}", &dir[home.len()..]),
+            let dir = match platform::home() {
+                Some(home) if dir.starts_with(&home) => format!("~{}", &dir[home.len()..]),
                 _ => dir,
             };
             let t = self.fonts.elide(&dir, 12.0, a.w - 24.0);
@@ -6399,17 +6310,8 @@ impl App {
     fn choose_signature_file(&self) {
         let tell = self.tell.clone();
         std::thread::spawn(move || {
-            let mut c = std::process::Command::new("zenity");
-            c.args([
-                "--file-selection",
-                "--title=Import Signature Image",
-                "--file-filter=Signature images (PNG, SVG) | *.png *.PNG *.svg *.SVG",
-                "--file-filter=All files | *",
-            ]);
-            let Ok(o) = c.stderr(std::process::Stdio::null()).output() else { return };
-            let path = o.stdout.strip_suffix(b"\n").unwrap_or(&o.stdout);
-            if o.status.success() && !path.is_empty() {
-                tell(Event::SigFileChosen(PathBuf::from(String::from_utf8_lossy(path).into_owned())));
+            if let Some(path) = platform::choose_one(Pick::Open, "Import Signature Image", &["Signature images (PNG, SVG) | *.png *.PNG *.svg *.SVG", "All files | *"], None, None) {
+                tell(Event::SigFileChosen(path));
             }
         });
     }
@@ -8296,20 +8198,8 @@ impl App {
         let tell = self.tell.clone();
         let dir = self.book.as_ref().and_then(|b| b.path.parent().map(Path::to_path_buf));
         std::thread::spawn(move || {
-            let mut c = std::process::Command::new("zenity");
-            c.args([
-                "--file-selection",
-                "--title=Compare with PDF",
-                "--file-filter=PDF documents | *.pdf *.PDF",
-                "--file-filter=All files | *",
-            ]);
-            if let Some(d) = dir {
-                c.arg(format!("--filename={}/", d.display()));
-            }
-            let Ok(o) = c.stderr(std::process::Stdio::null()).output() else { return };
-            let path = o.stdout.strip_suffix(b"\n").unwrap_or(&o.stdout);
-            if o.status.success() && !path.is_empty() {
-                tell(Event::DiffChosen(PathBuf::from(String::from_utf8_lossy(path).into_owned())));
+            if let Some(path) = platform::choose_one(Pick::Open, "Compare with PDF", &["PDF documents | *.pdf *.PDF", "All files | *"], dir.as_deref(), None) {
+                tell(Event::DiffChosen(path));
             }
         });
     }
@@ -8529,21 +8419,9 @@ impl App {
         let suggested = base_path.with_file_name(format!("{stem}.{ext}"));
         let tell = self.tell.clone();
         std::thread::spawn(move || {
-            let mut c = std::process::Command::new("zenity");
-            c.args([
-                "--file-selection",
-                "--save",
-                "--confirm-overwrite",
-                &format!("--title={title}"),
-                &format!("--file-filter={filter}"),
-                "--file-filter=All files | *",
-            ]);
-            c.arg(format!("--filename={}", suggested.display()));
-            let Ok(o) = c.stderr(std::process::Stdio::null()).output() else { return };
-            let path = o.stdout.strip_suffix(b"\n").unwrap_or(&o.stdout);
-            if o.status.success() && !path.is_empty() {
+            if let Some(path) = platform::choose_save(title, &[filter, "All files | *"], &suggested) {
                 tell(Event::ToolSaveChosen {
-                    path: PathBuf::from(String::from_utf8_lossy(path).into_owned()),
+                    path,
                     action,
                 });
             }
@@ -8612,7 +8490,7 @@ impl App {
                 let open_details = md.open_details.clone();
                 let fonts = self.fonts;
                 match md_pdf::export_markdown_to_pdf(&src, fonts, Some(&images), base_dir.as_deref(), &open_details) {
-                    Ok((bytes, pages)) => match std::fs::write(&path, &bytes) {
+                    Ok((bytes, pages)) => match platform::export(&path, &bytes) {
                         Ok(()) => self.show_toast(format!(
                             "Exported {} ({pages} {}, {:.1} KB)",
                             name(&path),
@@ -8626,7 +8504,7 @@ impl App {
             }
             ToolSaveAction::PdfToMdSave => {
                 let md_text = self.extract_current_book_to_md();
-                match std::fs::write(&path, md_text) {
+                match platform::export(&path, md_text.as_bytes()) {
                     Ok(()) => self.show_toast(format!("Saved Markdown to {}", name(&path))),
                     Err(e) => self.mode = Mode::Message { title: format!("Can’t save {}", name(&path)), text: e.to_string() },
                 }
@@ -8844,9 +8722,7 @@ fn browse(uri: &str) {
     if !["http", "https", "mailto"].contains(&kind.as_str()) {
         return;
     }
-    if let Ok(mut c) = std::process::Command::new("xdg-open").arg(uri).spawn() {
-        std::thread::spawn(move || c.wait());
-    }
+    platform::open_uri(uri);
 }
 
 /// Put what there is of a picture where it goes, as it is.

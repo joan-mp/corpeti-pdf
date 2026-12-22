@@ -74,7 +74,7 @@ pub fn parse_clipboard_pages(text: &str) -> Option<PathBuf> {
         let p = PathBuf::from(rest.trim());
         return p.is_file().then_some(p);
     }
-    let stripped = t.strip_prefix("file://").unwrap_or(t);
+    let stripped = crate::platform::local_path(t);
     if !stripped.contains('\n') {
         let p = PathBuf::from(stripped);
         let is_pdf = p

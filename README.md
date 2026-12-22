@@ -29,6 +29,16 @@ cargo build --release -p corpeti-viewer   # GUI: target/release/corpeti-pdf
 cargo build --release -p corpeti          # CLI: target/release/corpeti
 ```
 
+### Windows (untested)
+
+The code compiles for Windows, but nobody has run it there yet. With Rust and the Visual Studio C++ build tools:
+
+```powershell
+cargo build --release -p corpeti-viewer   # target\release\corpeti-pdf.exe
+```
+
+It needs a processor with AVX2. Known gaps: no DjVu, no installer or file associations, and touchpad pinch and flings are not tuned. PDFs with Chinese, Japanese or Korean text whose fonts are not embedded need the `cMap` and `cidToUnicode` folders of [poppler-data](https://poppler.freedesktop.org/) in a folder `poppler` beside the program.
+
 ## Shortcuts
 
 | Action | Shortcut |

@@ -116,6 +116,12 @@ pub(super) fn codes_are_unicode(cmap: &[u8]) -> bool {
     cmap.starts_with(b"Uni") && (cmap.windows(4).any(|w| w == b"UCS2") || cmap.windows(5).any(|w| w == b"UTF16"))
 }
 
+/// A folder where the program is.
+#[cfg(windows)]
+pub(super) fn beside_program(folder: &str) -> Option<String> {
+    Some(std::env::current_exe().ok()?.parent()?.join(folder).to_str()?.to_string())
+}
+
 /// CID to Unicode for an Adobe collection, from the system's tables.
 pub(super) fn collection(ordering: &[u8]) -> Option<Arc<Vec<u32>>> {
     static TABLES: Mutex<Vec<(&'static str, Option<Arc<Vec<u32>>>)>> = Mutex::new(Vec::new());
@@ -124,7 +130,11 @@ pub(super) fn collection(ordering: &[u8]) -> Option<Arc<Vec<u32>>> {
     if let Some((_, v)) = t.iter().find(|e| e.0 == name) {
         return v.clone();
     }
-    let v = ["/usr/share/poppler/cidToUnicode", "/usr/local/share/poppler/cidToUnicode"]
+    #[cfg(not(windows))]
+    let dirs = ["/usr/share/poppler/cidToUnicode", "/usr/local/share/poppler/cidToUnicode"];
+    #[cfg(windows)]
+    let dirs = beside_program("poppler\\cidToUnicode");
+    let v = dirs
         .iter()
         .find_map(|d| std::fs::read_to_string(format!("{d}/Adobe-{name}")).ok())
         .map(|s| Arc::new(s.lines().map(|l| u32::from_str_radix(l.trim(), 16).unwrap_or(0)).collect()));

@@ -28,7 +28,7 @@ const MOST: usize = 100;
 impl Recent {
     /// Read the list kept by this user.
     pub fn load() -> Recent {
-        let dir = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/state")));
+        let dir = crate::platform::state_dir();
         let file = dir.map(|d| d.join("corpeti-pdf/recent"));
         let text = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
         Recent { file, ..parse(&text) }

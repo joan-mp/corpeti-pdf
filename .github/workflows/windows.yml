@@ -1,0 +1,26 @@
+name: Windows
+
+on:
+  push:
+    branches: [windows-support]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --locked -p corpeti -p corpeti-viewer
+      - uses: actions/upload-artifact@v4
+        with:
+          name: corpeti-pdf-windows
+          path: |
+            target/release/corpeti-pdf.exe
+            target/release/corpeti.exe
+      # After the upload: a failing test should not keep anybody from trying it.
+      - run: cargo test --profile fast --locked -p corpeti-core -p corpeti-viewer
