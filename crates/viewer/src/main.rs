@@ -14,11 +14,13 @@ mod math;
 mod math_syms;
 mod md_highlight;
 mod md_media;
+mod md_pdf;
 mod paint;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 mod pinch;
 mod pool;
 mod recent;
+mod tools_ui;
 mod view;
 
 #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "android"))))]
@@ -456,6 +458,10 @@ fn snapshot(args: &[String]) {
                 app.key(&Key::Character("n".into()), None);
                 app.ctrl = false;
             }
+            "tools" => app.open_tools_tab(v),
+            "redact" => app.enter_redact_mode(),
+            "diff" => app.open_diff_path(Path::new(v)),
+            "diff_mode" => app.set_diff_mode(v),
             "end" => app.key(&Key::Named(NamedKey::End), None),
             "wait" => std::thread::sleep(Duration::from_millis(v.parse().unwrap_or(0))),
             "go" => {

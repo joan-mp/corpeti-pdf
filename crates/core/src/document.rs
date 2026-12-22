@@ -235,6 +235,10 @@ impl Document {
         Self::from_source(Source::Vec(data), "")
     }
 
+    pub fn from_bytes_with(data: Vec<u8>, password: &str) -> Result<Arc<Document>> {
+        Self::from_source(Source::Vec(data), password)
+    }
+
     fn from_source(src: Source, password: &str) -> Result<Arc<Document>> {
         let src = Arc::new(src);
         let data = src.bytes();

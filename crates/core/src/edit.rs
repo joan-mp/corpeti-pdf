@@ -4,15 +4,43 @@
 use crate::annot::{
     apply_form_update, build_annotation_object, build_flattened_signature, Annotation, BuiltStream, FormUpdate,
 };
+use crate::crypt::{EncryptConfig, Encryptor};
 use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::geom::Rect;
 use crate::hash::HashMap;
 use crate::nav::{self, Target};
 use crate::object::{Dict, Name, ObjRef, Object, Stream};
+use crate::security::{is_dct_stream, strip_jpeg_metadata};
+use crate::stamp::{build_header_footer_ops, build_watermark_ops, HeaderFooterConfig, WatermarkConfig};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::Arc;
+
+/// Advanced save/export options: encryption, metadata scrubbing, stream optimization,
+/// object deduplication, image downsampling, watermarks, and headers/footers.
+#[derive(Clone, Debug, Default)]
+pub struct WriteOptions {
+    pub encrypt: Option<EncryptConfig>,
+    pub strip_metadata: bool,
+    pub strip_exif: bool,
+    pub recompress_streams: bool,
+    pub dedup_objects: bool,
+    /// Optional maximum effective image dimension target (e.g. `Some(150)` DPI -> cap ~1600 px).
+    pub downsample_dpi: Option<u32>,
+    pub watermark: Option<WatermarkConfig>,
+    pub header_footer: Option<HeaderFooterConfig>,
+}
+
+/// Statistics produced by `write_pages_with_options` / `build_pdf_with_options`.
+#[derive(Clone, Debug, Default)]
+pub struct OptimizeStats {
+    pub output_bytes: usize,
+    pub objects_deduped: usize,
+    pub streams_recompressed: usize,
+    pub images_downsampled: usize,
+    pub exif_stripped: usize,
+}
 
 /// One output page to write into a new PDF document.
 #[derive(Clone)]
@@ -51,9 +79,22 @@ impl PageSpec {
 /// without quality loss, and inherited page attributes (`/MediaBox`, `/CropBox`,
 /// `/Resources`, `/Rotate`) are materialized on each output page.
 pub fn write_pages(specs: &[PageSpec], out: &mut Vec<u8>) -> Result<()> {
+    let _ = write_pages_with_options(specs, &WriteOptions::default(), out)?;
+    Ok(())
+}
+
+/// Assemble `specs` into a self-contained PDF 1.7 byte buffer applying optional encryption,
+/// metadata scrubbing, stream recompression, object deduplication, image downsampling,
+/// watermarks, and headers/footers.
+pub fn write_pages_with_options(
+    specs: &[PageSpec],
+    opts: &WriteOptions,
+    out: &mut Vec<u8>,
+) -> Result<OptimizeStats> {
     if specs.is_empty() {
         return Err(Error::Syntax("cannot write a PDF with zero pages"));
     }
+    let mut stats = OptimizeStats::default();
 
     // Reserve:
     //   1 0 R -> /Catalog
@@ -173,8 +214,26 @@ pub fn write_pages(specs: &[PageSpec], out: &mut Vec<u8>) -> Result<()> {
             new_dict.insert("Annots", ann);
         }
 
-        // If any signatures were flattened onto this page, wrap existing contents in q ... Q
-        // and append a trailing content stream + XObject resources.
+        // Optional Watermark & Header/Footer vector overlays for this page
+        let mut need_wm_gs = false;
+        let mut need_wm_font = false;
+        let mut need_hf_font = false;
+        if let Some(wm) = &opts.watermark {
+            if let Some(ops) = build_watermark_ops(wm, page.crop_box, i) {
+                flat_ops.push_str(&ops);
+                need_wm_gs = true;
+                need_wm_font = true;
+            }
+        }
+        if let Some(hf) = &opts.header_footer {
+            if let Some(ops) = build_header_footer_ops(hf, page.crop_box, i, specs.len()) {
+                flat_ops.push_str(&ops);
+                need_hf_font = true;
+            }
+        }
+
+        // If any signatures, watermarks, or headers/footers were stamped onto this page,
+        // wrap existing contents in q ... Q and append a trailing content stream + resources.
         if !flat_ops.is_empty() {
             let wrap_q_num = copier.alloc();
             let wrap_q_bytes = b"q\n".to_vec();
@@ -200,26 +259,30 @@ pub fn write_pages(specs: &[PageSpec], out: &mut Vec<u8>) -> Result<()> {
             new_contents.push(Object::Ref(ObjRef::new(sig_num, 0)));
             new_dict.insert("Contents", Object::Array(Arc::new(new_contents)));
 
-            if !flat_xobjs.is_empty() {
+            if !flat_xobjs.is_empty() || need_wm_gs || need_wm_font || need_hf_font {
                 let mut res_dict = match new_dict.get("Resources").cloned() {
                     Some(Object::Dict(d)) => (*d).clone(),
                     Some(Object::Ref(r)) => {
                         // Look up the original page's resources directly so we don't mutate shared ones
-                        page.resources.as_ref().map(|d| {
-                            let mut nd = Dict::new();
-                            for (k, v) in d.iter() {
-                                nd.push(k.clone(), copier.remap_obj(&spec.doc, sid, v, 0));
-                            }
-                            nd
-                        }).unwrap_or_default()
-                        .also_drop(r)
+                        page.resources
+                            .as_ref()
+                            .map(|d| {
+                                let mut nd = Dict::new();
+                                for (k, v) in d.iter() {
+                                    nd.push(k.clone(), copier.remap_obj(&spec.doc, sid, v, 0));
+                                }
+                                nd
+                            })
+                            .unwrap_or_default()
+                            .also_drop(r)
                     }
                     _ => Dict::new(),
                 };
-                let mut xobj_dict = match res_dict.get("XObject").cloned() {
-                    Some(Object::Dict(d)) => (*d).clone(),
-                    _ => {
-                        page.resources
+                if !flat_xobjs.is_empty() {
+                    let mut xobj_dict = match res_dict.get("XObject").cloned() {
+                        Some(Object::Dict(d)) => (*d).clone(),
+                        _ => page
+                            .resources
                             .as_ref()
                             .and_then(|res| res.get("XObject"))
                             .map(|o| spec.doc.resolve(o))
@@ -231,13 +294,73 @@ pub fn write_pages(specs: &[PageSpec], out: &mut Vec<u8>) -> Result<()> {
                                 }
                                 nd
                             })
-                            .unwrap_or_default()
+                            .unwrap_or_default(),
+                    };
+                    for (xname, xref) in flat_xobjs {
+                        xobj_dict.insert(xname.as_str(), Object::Ref(xref));
                     }
-                };
-                for (xname, xref) in flat_xobjs {
-                    xobj_dict.insert(xname.as_str(), Object::Ref(xref));
+                    res_dict.insert("XObject", Object::Dict(Arc::new(xobj_dict)));
                 }
-                res_dict.insert("XObject", Object::Dict(Arc::new(xobj_dict)));
+                if need_wm_font || need_hf_font {
+                    let mut font_dict = match res_dict.get("Font").cloned() {
+                        Some(Object::Dict(d)) => (*d).clone(),
+                        _ => page
+                            .resources
+                            .as_ref()
+                            .and_then(|res| res.get("Font"))
+                            .map(|o| spec.doc.resolve(o))
+                            .and_then(|o| o.as_dict().cloned())
+                            .map(|d| {
+                                let mut nd = Dict::new();
+                                for (k, v) in d.iter() {
+                                    nd.push(k.clone(), copier.remap_obj(&spec.doc, sid, v, 0));
+                                }
+                                nd
+                            })
+                            .unwrap_or_default(),
+                    };
+                    let mk_base14 = |base: &[u8]| {
+                        let mut fd = Dict::new();
+                        fd.insert("Type", Object::Name(Name::new(b"Font")));
+                        fd.insert("Subtype", Object::Name(Name::new(b"Type1")));
+                        fd.insert("BaseFont", Object::Name(Name::new(base)));
+                        fd.insert("Encoding", Object::Name(Name::new(b"WinAnsiEncoding")));
+                        Object::Dict(Arc::new(fd))
+                    };
+                    if need_wm_font {
+                        font_dict.insert("F_CRP_WM", mk_base14(b"Helvetica-Bold"));
+                    }
+                    if need_hf_font {
+                        font_dict.insert("F_CRP_HF", mk_base14(b"Helvetica"));
+                    }
+                    res_dict.insert("Font", Object::Dict(Arc::new(font_dict)));
+                }
+                if need_wm_gs {
+                    let mut gs_dict = match res_dict.get("ExtGState").cloned() {
+                        Some(Object::Dict(d)) => (*d).clone(),
+                        _ => page
+                            .resources
+                            .as_ref()
+                            .and_then(|res| res.get("ExtGState"))
+                            .map(|o| spec.doc.resolve(o))
+                            .and_then(|o| o.as_dict().cloned())
+                            .map(|d| {
+                                let mut nd = Dict::new();
+                                for (k, v) in d.iter() {
+                                    nd.push(k.clone(), copier.remap_obj(&spec.doc, sid, v, 0));
+                                }
+                                nd
+                            })
+                            .unwrap_or_default(),
+                    };
+                    let op = opts.watermark.as_ref().map_or(0.18, |w| w.opacity.clamp(0.03, 1.0));
+                    let mut gs = Dict::new();
+                    gs.insert("Type", Object::Name(Name::new(b"ExtGState")));
+                    gs.insert("ca", Object::Real(op));
+                    gs.insert("CA", Object::Real(op));
+                    gs_dict.insert("GS_CRP_WM", Object::Dict(Arc::new(gs)));
+                    res_dict.insert("ExtGState", Object::Dict(Arc::new(gs_dict)));
+                }
                 new_dict.insert("Resources", Object::Dict(Arc::new(res_dict)));
             }
         }
@@ -248,18 +371,66 @@ pub fn write_pages(specs: &[PageSpec], out: &mut Vec<u8>) -> Result<()> {
     // so merged or extracted layered maps retain interactive PDF layers.
     let oc_props = collect_oc_properties(specs, &mut copier);
 
-    // Drain the transitive closure of all referenced indirect objects.
+    // Drain the transitive closure of all referenced indirect objects (with optional optimization).
     let mut extra_objs: Vec<(u32, Object, Option<Vec<u8>>)> = Vec::new();
     while let Some((src_doc, sid, old_num, new_num)) = copier.queue.pop_front() {
         let obj = src_doc.get(ObjRef::new(old_num, 0));
         match obj {
             Object::Stream(ref stm) => {
-                let raw = src_doc.stream_raw(stm).into_owned();
+                // 1) Optional oversized raster image downsampling
+                let mut replaced = false;
+                if let Some(dpi) = opts.downsample_dpi {
+                    if stm.dict.name("Subtype") == Some(b"Image") {
+                        if let Some((nd, nb)) = try_downsample_image(&src_doc, stm, dpi) {
+                            extra_objs.push((new_num, Object::Dict(Arc::new(nd)), Some(nb)));
+                            stats.images_downsampled += 1;
+                            replaced = true;
+                        }
+                    }
+                }
+                if replaced {
+                    continue;
+                }
+
+                let mut raw = src_doc.stream_raw(stm).into_owned();
                 let mut d = clean_stream_dict(&src_doc, stm, raw.len());
+
+                // 2) Lossless JPEG EXIF / XMP / IPTC / COM stripping
+                if (opts.strip_exif || opts.strip_metadata)
+                    && stm.dict.name("Subtype") == Some(b"Image")
+                    && is_dct_stream(&src_doc, &stm.dict)
+                {
+                    if let Some(stripped) = strip_jpeg_metadata(&raw) {
+                        raw = stripped;
+                        d.insert("Length", Object::Int(raw.len() as i64));
+                        stats.exif_stripped += 1;
+                    }
+                }
+
+                // 3) Maximum Flate stream recompression (skip JPEG/JPX/JBIG2/CCITT image streams)
+                if opts.recompress_streams && should_recompress_stream(&src_doc, &stm.dict) {
+                    if let Ok(decoded) = src_doc.decode_stream(stm) {
+                        if let Ok(recomp) = flate_best(&decoded) {
+                            if recomp.len() + 4 < raw.len() {
+                                raw = recomp;
+                                d.retain(|k| {
+                                    let kb = k.as_bytes();
+                                    kb != b"Filter" && kb != b"DecodeParms" && kb != b"DP"
+                                });
+                                d.insert("Filter", Object::Name(Name::new(b"FlateDecode")));
+                                d.insert("Length", Object::Int(raw.len() as i64));
+                                stats.streams_recompressed += 1;
+                            }
+                        }
+                    }
+                }
+
                 let mut remapped = Dict::new();
                 for (k, v) in d.iter() {
                     if k.as_bytes() == b"Length" {
                         remapped.push(k.clone(), v.clone());
+                    } else if opts.strip_metadata && k.as_bytes() == b"Metadata" {
+                        continue;
                     } else {
                         remapped.push(k.clone(), copier.remap_obj(&src_doc, sid, v, 0));
                     }
@@ -272,6 +443,37 @@ pub fn write_pages(specs: &[PageSpec], out: &mut Vec<u8>) -> Result<()> {
                 extra_objs.push((new_num, mapped, None));
             }
         }
+    }
+
+    // Optional content-hash object deduplication (merges identical fonts/images/XObjects/streams).
+    if opts.dedup_objects && extra_objs.len() > 1 {
+        let mut by_hash: HashMap<u64, u32> = HashMap::default();
+        let mut aliases: HashMap<u32, u32> = HashMap::default();
+        let mut kept = Vec::with_capacity(extra_objs.len());
+        for (num, obj, stream_bytes) in extra_objs {
+            let h = hash_indirect_obj(&obj, stream_bytes.as_deref());
+            if let Some(&canon) = by_hash.get(&h) {
+                aliases.insert(num, canon);
+                stats.objects_deduped += 1;
+            } else {
+                by_hash.insert(h, num);
+                kept.push((num, obj, stream_bytes));
+            }
+        }
+        if !aliases.is_empty() {
+            for (_, obj) in &mut page_objs {
+                *obj = rewrite_refs(obj, &aliases);
+            }
+            for bs in &mut built_streams {
+                if let Object::Dict(d) = rewrite_refs(&Object::Dict(Arc::new(bs.dict.clone())), &aliases) {
+                    bs.dict = (*d).clone();
+                }
+            }
+            for (_, obj, _) in &mut kept {
+                *obj = rewrite_refs(obj, &aliases);
+            }
+        }
+        extra_objs = kept;
     }
 
     // Build /Catalog (1 0 R) and /Pages (2 0 R).
@@ -310,6 +512,10 @@ pub fn write_pages(specs: &[PageSpec], out: &mut Vec<u8>) -> Result<()> {
     pages_dict.insert("Kids", Object::Array(Arc::new(kids)));
     pages_dict.insert("Count", Object::Int(specs.len() as i64));
 
+    // Optional AES-256 (R6) encryption object
+    let encryptor = opts.encrypt.as_ref().map(Encryptor::new_aes256_r6);
+    let encrypt_num = encryptor.as_ref().map(|_| copier.alloc());
+
     let total_objs = copier.next_num as usize;
     let mut offsets: Vec<usize> = vec![0; total_objs];
 
@@ -317,16 +523,39 @@ pub fn write_pages(specs: &[PageSpec], out: &mut Vec<u8>) -> Result<()> {
     out.clear();
     out.extend_from_slice(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n");
 
-    write_indirect(out, &mut offsets, 1, &Object::Dict(Arc::new(catalog)), None);
-    write_indirect(out, &mut offsets, 2, &Object::Dict(Arc::new(pages_dict)), None);
+    let emit_obj = |out: &mut Vec<u8>, offsets: &mut [usize], num: u32, obj: &Object, stream: Option<&[u8]>| {
+        if let Some(enc) = &encryptor {
+            let mut enc_obj = enc.encrypt_object(obj);
+            if let Some(raw) = stream {
+                let ct = enc.encrypt_bytes(raw);
+                if let Object::Dict(d) = &mut enc_obj {
+                    let mut nd = (**d).clone();
+                    nd.insert("Length", Object::Int(ct.len() as i64));
+                    *d = Arc::new(nd);
+                }
+                write_indirect(out, offsets, num, &enc_obj, Some(&ct));
+            } else {
+                write_indirect(out, offsets, num, &enc_obj, None);
+            }
+        } else {
+            write_indirect(out, offsets, num, obj, stream);
+        }
+    };
+
+    emit_obj(out, &mut offsets, 1, &Object::Dict(Arc::new(catalog)), None);
+    emit_obj(out, &mut offsets, 2, &Object::Dict(Arc::new(pages_dict)), None);
     for (num, obj) in &page_objs {
-        write_indirect(out, &mut offsets, *num, obj, None);
+        emit_obj(out, &mut offsets, *num, obj, None);
     }
     for bs in &built_streams {
-        write_indirect(out, &mut offsets, bs.num, &Object::Dict(Arc::new(bs.dict.clone())), Some(&bs.data));
+        emit_obj(out, &mut offsets, bs.num, &Object::Dict(Arc::new(bs.dict.clone())), Some(&bs.data));
     }
     for (num, obj, stream_bytes) in &extra_objs {
-        write_indirect(out, &mut offsets, *num, obj, stream_bytes.as_deref());
+        emit_obj(out, &mut offsets, *num, obj, stream_bytes.as_deref());
+    }
+    // /Encrypt dictionary itself MUST NOT be encrypted!
+    if let (Some(enc), Some(enum_id)) = (&encryptor, encrypt_num) {
+        write_indirect(out, &mut offsets, enum_id, &Object::Dict(Arc::new(enc.encrypt_dict())), None);
     }
 
     // Cross-reference table & trailer
@@ -347,12 +576,21 @@ pub fn write_pages(specs: &[PageSpec], out: &mut Vec<u8>) -> Result<()> {
     }
     let mut tr = String::new();
     let _ = writeln!(tr, "trailer");
-    let _ = writeln!(tr, "<< /Size {total_objs} /Root 1 0 R >>");
+    if let (Some(enc), Some(enum_id)) = (&encryptor, encrypt_num) {
+        let mut hex = String::with_capacity(32);
+        for b in enc.file_id {
+            let _ = write!(hex, "{b:02X}");
+        }
+        let _ = writeln!(tr, "<< /Size {total_objs} /Root 1 0 R /Encrypt {enum_id} 0 R /ID [<{hex}> <{hex}>] >>");
+    } else {
+        let _ = writeln!(tr, "<< /Size {total_objs} /Root 1 0 R >>");
+    }
     let _ = writeln!(tr, "startxref");
     let _ = writeln!(tr, "{xref_offset}");
     let _ = writeln!(tr, "%%EOF");
     out.extend_from_slice(tr.as_bytes());
-    Ok(())
+    stats.output_bytes = out.len();
+    Ok(stats)
 }
 
 /// Convenience helper: assemble `specs` and return the PDF bytes.
@@ -360,6 +598,13 @@ pub fn build_pdf(specs: &[PageSpec]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     write_pages(specs, &mut out)?;
     Ok(out)
+}
+
+/// Convenience helper: assemble `specs` with `WriteOptions` and return `(pdf_bytes, stats)`.
+pub fn build_pdf_with_options(specs: &[PageSpec], opts: &WriteOptions) -> Result<(Vec<u8>, OptimizeStats)> {
+    let mut out = Vec::new();
+    let stats = write_pages_with_options(specs, opts, &mut out)?;
+    Ok((out, stats))
 }
 
 /// Parse a 1-based page range specification like `"1-3, 7, 10-12"`, `"5-1"`,
@@ -910,6 +1155,158 @@ fn write_string(out: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
+fn flate_best(data: &[u8]) -> std::io::Result<Vec<u8>> {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(data)?;
+    enc.finish()
+}
+
+fn should_recompress_stream(doc: &Document, dict: &Dict) -> bool {
+    if dict.name("Subtype") == Some(b"Image") {
+        // Leave JPEG/JPX/JBIG2/CCITT image encodings intact unless explicitly downsampled.
+        if let Some(f) = dict.get("Filter").map(|o| doc.resolve(o)) {
+            let is_img_codec = |o: &Object| {
+                matches!(
+                    o.as_name(),
+                    Some(b"DCTDecode" | b"DCT" | b"JPXDecode" | b"JBIG2Decode" | b"CCITTFaxDecode" | b"CCF")
+                )
+            };
+            match &f {
+                Object::Array(a) if a.iter().any(|x| is_img_codec(&doc.resolve(x))) => return false,
+                other if is_img_codec(other) => return false,
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+/// Box-filter downsample oversized 8-bit DeviceRGB / DeviceGray raster Image XObjects when their
+/// long dimension exceeds the target pixel cap for `dpi` (e.g. 150 DPI -> 1650 px on an 11" page).
+fn try_downsample_image(doc: &Document, stm: &Stream, dpi: u32) -> Option<(Dict, Vec<u8>)> {
+    if stm.dict.contains("SMask") || stm.dict.contains("Mask") || stm.dict.contains("ImageMask") {
+        return None;
+    }
+    let w = doc.resolve(stm.dict.get("Width")?).as_i64()? as usize;
+    let h = doc.resolve(stm.dict.get("Height")?).as_i64()? as usize;
+    let bpc = stm.dict.get("BitsPerComponent").map(|o| doc.resolve(o)).and_then(|o| o.as_i64()).unwrap_or(8);
+    if bpc != 8 || w < 64 || h < 64 {
+        return None;
+    }
+    let max_px = (dpi.clamp(72, 300) as usize) * 11; // ~1650 px at 150 DPI, ~1100 px at 100 DPI
+    let long_side = w.max(h);
+    if long_side <= max_px {
+        return None;
+    }
+    let cs_name = doc.resolve(stm.dict.get("ColorSpace")?).as_name()?.to_vec();
+    let comps: usize = match cs_name.as_slice() {
+        b"DeviceRGB" | b"RGB" => 3,
+        b"DeviceGray" | b"G" => 1,
+        _ => return None,
+    };
+    let raw_orig_len = doc.stream_raw(stm).len();
+
+    // Decode pixels (supports raw/Flate and DCTDecode JPEG)
+    let pixels: Vec<u8> = if is_dct_stream(doc, &stm.dict) {
+        let raw = doc.stream_raw(stm);
+        let opts = zune_core::options::DecoderOptions::default()
+            .jpeg_set_out_colorspace(if comps == 1 {
+                zune_core::colorspace::ColorSpace::Luma
+            } else {
+                zune_core::colorspace::ColorSpace::RGB
+            });
+        let mut dec = zune_jpeg::JpegDecoder::new_with_options(zune_core::bytestream::ZCursor::new(raw.as_ref()), opts);
+        dec.decode().ok()?
+    } else {
+        doc.decode_stream(stm).ok()?
+    };
+    if pixels.len() < w * h * comps {
+        return None;
+    }
+
+    let nw = ((w * max_px) / long_side).max(16);
+    let nh = ((h * max_px) / long_side).max(16);
+    let mut down = vec![0u8; nw * nh * comps];
+    for ny in 0..nh {
+        let y0 = ny * h / nh;
+        let y1 = ((ny + 1) * h / nh).max(y0 + 1).min(h);
+        for nx in 0..nw {
+            let x0 = nx * w / nw;
+            let x1 = ((nx + 1) * w / nw).max(x0 + 1).min(w);
+            let cnt = ((y1 - y0) * (x1 - x0)) as u32;
+            let mut acc = [0u32; 3];
+            for sy in y0..y1 {
+                let row = sy * w * comps;
+                for sx in x0..x1 {
+                    let off = row + sx * comps;
+                    for c in 0..comps {
+                        acc[c] += pixels[off + c] as u32;
+                    }
+                }
+            }
+            let dst = (ny * nw + nx) * comps;
+            for c in 0..comps {
+                down[dst + c] = ((acc[c] + cnt / 2) / cnt) as u8;
+            }
+        }
+    }
+
+    let comp = flate_best(&down).ok()?;
+    if comp.len() + 64 >= raw_orig_len {
+        return None;
+    }
+
+    let mut d = Dict::new();
+    d.insert("Type", Object::Name(Name::new(b"XObject")));
+    d.insert("Subtype", Object::Name(Name::new(b"Image")));
+    d.insert("Width", Object::Int(nw as i64));
+    d.insert("Height", Object::Int(nh as i64));
+    d.insert("ColorSpace", Object::Name(Name::new(&cs_name)));
+    d.insert("BitsPerComponent", Object::Int(8));
+    d.insert("Filter", Object::Name(Name::new(b"FlateDecode")));
+    d.insert("Length", Object::Int(comp.len() as i64));
+    Some((d, comp))
+}
+
+fn hash_indirect_obj(obj: &Object, stream: Option<&[u8]>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut buf = Vec::with_capacity(256);
+    write_obj(&mut buf, obj);
+    buf.hash(&mut h);
+    if let Some(s) = stream {
+        1u8.hash(&mut h);
+        s.hash(&mut h);
+    } else {
+        0u8.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn rewrite_refs(obj: &Object, aliases: &HashMap<u32, u32>) -> Object {
+    match obj {
+        Object::Ref(r) => {
+            if let Some(&canon) = aliases.get(&r.num) {
+                Object::Ref(ObjRef::new(canon, 0))
+            } else {
+                Object::Ref(*r)
+            }
+        }
+        Object::Array(a) => Object::Array(Arc::new(a.iter().map(|v| rewrite_refs(v, aliases)).collect())),
+        Object::Dict(d) => {
+            let mut out = Dict::new();
+            for (k, v) in d.iter() {
+                out.push(k.clone(), rewrite_refs(v, aliases));
+            }
+            Object::Dict(Arc::new(out))
+        }
+        other => other.clone(),
+    }
+}
+
 /// Build an in-memory 1-page PDF `Document` wrapping a raw 24-bit RGB image at `(w_pt, h_pt)`.
 /// Used to export annotated/edited DjVu pages into standard PDF documents cleanly.
 pub fn pdf_from_rgb_image(
@@ -919,6 +1316,20 @@ pub fn pdf_from_rgb_image(
     img_h: u32,
     rgb: &[u8],
 ) -> Result<Arc<Document>> {
+    pdf_from_rgb_image_with_overlay(w_pt, h_pt, img_w, img_h, rgb, "", &[])
+}
+
+/// Build an in-memory 1-page PDF `Document` wrapping a Flate-compressed RGB image plus optional
+/// invisible searchable PDF text operators (`3 Tr`) and clickable URI `/Link` annotations.
+pub fn pdf_from_rgb_image_with_overlay(
+    w_pt: f64,
+    h_pt: f64,
+    img_w: u32,
+    img_h: u32,
+    rgb: &[u8],
+    invisible_text_ops: &str,
+    uri_links: &[(f64, f64, f64, f64, String)],
+) -> Result<Arc<Document>> {
     use flate2::write::ZlibEncoder;
     use flate2::Compression;
     use std::io::Write;
@@ -927,19 +1338,36 @@ pub fn pdf_from_rgb_image(
     enc.write_all(rgb)?;
     let comp = enc.finish()?;
 
-    let content = format!("q {w_pt:.3} 0 0 {h_pt:.3} 0 0 cm /Im0 Do Q");
-    let mut out = Vec::with_capacity(comp.len() + 1024);
+    let mut content = format!("q {w_pt:.3} 0 0 {h_pt:.3} 0 0 cm /Im0 Do Q\n");
+    if !invisible_text_ops.is_empty() {
+        content.push_str("q 3 Tr\n");
+        content.push_str(invisible_text_ops);
+        content.push_str("Q\n");
+    }
+
+    let n_links = uri_links.len();
+    let total_objs = 7 + n_links;
+    let mut out = Vec::with_capacity(comp.len() + content.len() + 1024);
     out.extend_from_slice(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n");
-    let mut offs = vec![0usize; 6];
+    let mut offs = vec![0usize; total_objs];
 
     offs[1] = out.len();
     out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
     offs[2] = out.len();
     out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n");
+
+    let mut annots_str = String::new();
+    if n_links > 0 {
+        annots_str.push_str(" /Annots [");
+        for i in 0..n_links {
+            let _ = write!(annots_str, "{} 0 R ", 7 + i);
+        }
+        annots_str.push(']');
+    }
     offs[3] = out.len();
     out.extend_from_slice(
         format!(
-            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w_pt:.3} {h_pt:.3}] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>\nendobj\n"
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w_pt:.3} {h_pt:.3}] /Resources << /XObject << /Im0 5 0 R >> /Font << /F1 6 0 R >> >> /Contents 4 0 R{annots_str} >>\nendobj\n"
         )
         .as_bytes(),
     );
@@ -957,13 +1385,32 @@ pub fn pdf_from_rgb_image(
     );
     out.extend_from_slice(&comp);
     out.extend_from_slice(b"\nendstream\nendobj\n");
+    offs[6] = out.len();
+    out.extend_from_slice(
+        b"6 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n",
+    );
+
+    for (idx, (x0, y0, x1, y1, uri)) in uri_links.iter().enumerate() {
+        let onum = 7 + idx;
+        offs[onum] = out.len();
+        let mut lit = Vec::with_capacity(uri.len() + 2);
+        write_string(&mut lit, uri.as_bytes());
+        out.extend_from_slice(
+            format!(
+                "{onum} 0 obj\n<< /Type /Annot /Subtype /Link /Border [0 0 0] /Rect [{x0:.2} {y0:.2} {x1:.2} {y1:.2}] /A << /S /URI /URI "
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&lit);
+        out.extend_from_slice(b" >> >>\nendobj\n");
+    }
 
     let xref = out.len();
-    out.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+    out.extend_from_slice(format!("xref\n0 {total_objs}\n0000000000 65535 f \n").as_bytes());
     for &o in &offs[1..] {
         out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
     }
-    out.extend_from_slice(format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+    out.extend_from_slice(format!("trailer\n<< /Size {total_objs} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
     Document::from_bytes(out)
 }
 
@@ -1142,5 +1589,50 @@ mod tests {
         let pix = renderer.render(&rp, 600, 800, &crate::render::Cancel::default()).unwrap();
         let non_white = pix.pixmap.data().chunks_exact(4).filter(|p| p[0] != 255 || p[1] != 255 || p[2] != 255).count();
         assert!(non_white > 1500, "expected annotations + filled forms + flattened signature to render visibly, got {non_white} pixels");
+    }
+
+    #[test]
+    fn aes256_encrypt_unlock_optimize_and_stamp_roundtrip() {
+        let doc = sample_pdf(&[(500.0, 700.0, "Hello Confidential"), (500.0, 700.0, "Second Page")]);
+        let specs = vec![PageSpec::new(doc.clone(), 0), PageSpec::new(doc.clone(), 1)];
+
+        // 1) Encrypt with AES-256 R6 + Watermark + Page Numbers + Stream Recompression + Dedup
+        let opts = WriteOptions {
+            encrypt: Some(EncryptConfig {
+                user_password: "open-me".into(),
+                owner_password: "owner-pw".into(),
+                perms: crate::crypt::Permissions::default(),
+            }),
+            strip_metadata: true,
+            strip_exif: true,
+            recompress_streams: true,
+            dedup_objects: true,
+            downsample_dpi: None,
+            watermark: Some(WatermarkConfig { text: "DRAFT".into(), ..Default::default() }),
+            header_footer: Some(HeaderFooterConfig::default()),
+        };
+        let (enc_bytes, stats) = build_pdf_with_options(&specs, &opts).expect("build encrypted");
+        assert!(stats.output_bytes > 200);
+
+        // Wrong password fails; right password opens & extracts stamped text!
+        assert!(Document::from_bytes_with(enc_bytes.clone(), "wrong").is_err());
+        let opened = Document::from_bytes_with(enc_bytes, "open-me").expect("decrypt with user pw");
+        assert!(!opened.needs_password());
+        assert!(opened.is_encrypted());
+        assert_eq!(opened.pages.count(), 2);
+
+        let r = crate::render::Renderer::new(opened.clone());
+        let p0 = opened.pages.page(&opened, 0).unwrap();
+        let txt = r.text(&p0, &crate::render::Cancel::default()).unwrap();
+        assert!(txt.text.contains("Hello Confidential"), "original text preserved: {:?}", txt.text);
+        assert!(txt.text.contains("DRAFT"), "watermark stamped: {:?}", txt.text);
+        assert!(txt.text.contains("Page 1 of 2"), "footer page number stamped: {:?}", txt.text);
+
+        // 2) Unlock: save unencrypted copy
+        let unlocked_specs = vec![PageSpec::new(opened.clone(), 0), PageSpec::new(opened.clone(), 1)];
+        let plain = build_pdf(&unlocked_specs).expect("unlock save");
+        let plain_doc = Document::from_bytes(plain).expect("open unlocked without password");
+        assert!(!plain_doc.is_encrypted());
+        assert_eq!(plain_doc.pages.count(), 2);
     }
 }

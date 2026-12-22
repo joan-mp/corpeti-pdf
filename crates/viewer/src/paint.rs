@@ -297,6 +297,7 @@ pub enum Icon {
     Insert,
     Split,
     Annotate,
+    Tools,
     Spread,
     SplitPane,
 }
@@ -605,6 +606,14 @@ impl<'a> Painter<'a> {
                 // Sleek angled pen / markup nib
                 poly(&[(-5.2, 5.2), (-2.0, 4.4), (5.2, -2.8), (2.8, -5.2), (-4.4, 2.0)], true);
                 poly(&[(1.0, -3.4), (3.4, -1.0)], false);
+            }
+            Icon::Tools => {
+                // Crisp 3-slider Document Studio glyph
+                for &(y, knob_x) in &[(-4.5f32, -2.2f32), (0.0, 2.4), (4.5, -1.0)] {
+                    poly(&[(-6.2, y), (knob_x - 2.0, y)], false);
+                    poly(&[(knob_x + 2.0, y), (6.2, y)], false);
+                    poly(&[(knob_x - 1.8, y - 1.8), (knob_x + 1.8, y - 1.8), (knob_x + 1.8, y + 1.8), (knob_x - 1.8, y + 1.8)], true);
+                }
             }
             Icon::Spread => {
                 // Two open facing book pages

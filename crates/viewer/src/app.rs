@@ -10,6 +10,7 @@ use crate::fling::{reach, Fling};
 use crate::ipc;
 use crate::markdown::{self, Block, FindHit, MdLayout};
 use crate::md_media::ImageStore;
+use crate::md_pdf;
 use crate::paint::*;
 use crate::pinch::Pinch;
 use crate::pool::{
@@ -17,12 +18,23 @@ use crate::pool::{
     PreviewReq, RefKind, Shot, Thumb,
 };
 use crate::recent::{Recent, Seen};
+use crate::tools_ui::{
+    self, DiffBarHit, DiffState, DiffViewMode, RedactBarHit, RedactState, StudioField, StudioHit, StudioState,
+    StudioTab, SUB_BAR_H,
+};
 use crate::view::{Fit, Placed, Spot, Spread, View};
 use corpeti_core::annot::{existing_notes, form_fields, Annotation, FormKind, FormUpdate, FormValue};
-use corpeti_core::edit::{build_pdf, format_page_ranges, parse_page_ranges, split_by_outline, PageSpec};
+use corpeti_core::crypt::{EncryptConfig, Permissions};
+use corpeti_core::diff::{diff_documents_text, DiffSummary};
+use corpeti_core::edit::{
+    build_pdf, build_pdf_with_options, format_page_ranges, parse_page_ranges, split_by_outline, PageSpec, WriteOptions,
+};
+use corpeti_core::geom::Rect as PdfRect;
 use corpeti_core::nav::{self, Link, OutlineItem, Target};
 use corpeti_core::object::ObjRef;
+use corpeti_core::pdf2md::extract_pdf_to_markdown;
 use corpeti_core::render::{list_layers, page_matrix, Cancel, LayerItem};
+use corpeti_core::security::{inspect_metadata, redact_page_to_pdf_doc, RedactionRect};
 use corpeti_core::{Document, Error};
 use parking_lot::RwLock;
 use rayon::prelude::*;
@@ -33,6 +45,18 @@ use std::time::{Duration, Instant};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, ResizeDirection};
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ToolSaveAction {
+    Redact,
+    Scrub,
+    Encrypt,
+    Unlock,
+    Optimize,
+    Stamp,
+    MdToPdf,
+    PdfToMdSave,
+}
+
 pub enum Event {
     /// Something was drawn in the background.
     Wake,
@@ -40,6 +64,9 @@ pub enum Event {
     OpenedMd { seq: u64, path: PathBuf, result: Result<String, String> },
     OpenedDjvu { seq: u64, path: PathBuf, result: Result<(Arc<DjvuDoc>, Vec<DjvuOutline>), String> },
     SigFileChosen(PathBuf),
+    ToolSaveChosen { path: PathBuf, action: ToolSaveAction },
+    DiffChosen(PathBuf),
+    DiffReady { path: PathBuf, result: Result<(Arc<Document>, DiffSummary), String> },
     Outline { seq: u64, items: Vec<OutlineItem> },
     /// What is below an entry of it.
     Below { seq: u64, id: ObjRef, items: Vec<OutlineItem> },
@@ -93,6 +120,7 @@ enum Button {
     MdEdit,
     Save,
     Annotate,
+    Tools,
     Spread,
     SplitPdf,
     Find,
@@ -168,6 +196,8 @@ enum Drag {
     Thumb { pages: Vec<usize>, start: (f32, f32), moved: bool, drop_slot: usize },
     /// Dragging an annotation (highlight, ink, arrow, shape, move, resize) on a PDF page.
     Annot,
+    /// Dragging a permanent redaction rectangle on a PDF page.
+    Redact,
     /// Drawing a signature stroke inside the Sign PDF modal pad.
     SignPad,
     /// Dragging the split-document divider in PDF Split view.
@@ -395,6 +425,7 @@ struct BarLook {
     md_view: Option<MdView>,
     md_dirty: bool,
     annot_open: bool,
+    tools_open: bool,
     spread: Spread,
     split_pdf: bool,
 }
@@ -458,6 +489,12 @@ pub struct App {
     toast: Option<(String, Instant)>,
     /// Floating cross-reference hover preview state for internal PDF links.
     xref_hover: Option<XrefHover>,
+    /// Corpeti Document Studio modal (Redact, Privacy & AES-256, Optimize, Stamps, Convert & Diff).
+    studio: StudioState,
+    /// Staged true permanent redactions & interactive Redact Mode state.
+    redact: RedactState,
+    /// Interactive Visual & Text PDF Diff view state.
+    diff: Option<DiffState>,
     missing: Option<Instant>,
     last_tick: Option<Instant>,
     bar_cache: Option<(BarLook, tiny_skia::Pixmap)>,
@@ -524,6 +561,9 @@ impl App {
             hovered_file: None,
             toast: None,
             xref_hover: None,
+            studio: StudioState::default(),
+            redact: RedactState::default(),
+            diff: None,
             missing: None,
             last_tick: None,
             bar_cache: None,
@@ -595,6 +635,9 @@ impl App {
         self.seq += 1;
         self.opening = None;
         self.book = None;
+        self.studio.open = false;
+        self.redact = RedactState::default();
+        self.diff = None;
         self.mode = Mode::Read;
         let view = if self.logical().0 >= 720.0 { MdView::Split } else { MdView::Edit };
         self.md = Some(MdDoc::new(None, String::new(), view, self.tell.clone()));
@@ -607,6 +650,9 @@ impl App {
         self.remember();
         self.halt();
         self.book = None;
+        self.studio.open = false;
+        self.redact = RedactState::default();
+        self.diff = None;
         let mut doc = MdDoc::new(Some(path.clone()), text, MdView::Read, self.tell.clone());
         if let Some(s) = self.recent.get(&path) {
             doc.zoom = (s.scale as f32).clamp(0.6, 2.5);
@@ -700,6 +746,25 @@ impl App {
                 }
             }
             Event::SplitChosen { kind, range, dest } => self.execute_split(kind, &range, dest),
+            Event::ToolSaveChosen { path, action } => self.execute_tool_save(path, action),
+            Event::DiffChosen(path) => self.open_diff_path(&path),
+            Event::DiffReady { path, result } => match result {
+                Ok((other_doc, summary)) => {
+                    self.studio.open = false;
+                    self.redact.active = false;
+                    if let Some(b) = &mut self.book {
+                        b.annot.open = false;
+                    }
+                    self.diff = Some(DiffState::new(path, other_doc, summary));
+                    self.toast = None;
+                    self.bar_cache = None;
+                    self.side_cache = None;
+                    self.layout();
+                }
+                Err(msg) => {
+                    self.mode = Mode::Message { title: format!("Can’t compare {}", name(&path)), text: msg };
+                }
+            },
             Event::Toast(msg) => self.show_toast(msg),
             Event::SigFileChosen(path) => {
                 if let Some(img) = annot_ui::import_signature_file(&path, self.fonts) {
@@ -726,7 +791,12 @@ impl App {
                 }
             }
             Event::Pasted(text) => {
-                if self.mode == Mode::Find {
+                if self.studio.open {
+                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    if let Some(s) = self.studio.focused_string_mut() {
+                        s.push_str(&clean);
+                    }
+                } else if self.mode == Mode::Find {
                     let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                     if self.book.is_some() {
                         let cur = self.book.as_ref().and_then(|b| b.find.as_ref()).map_or(String::new(), |f| f.text.clone());
@@ -834,6 +904,9 @@ impl App {
         let has_layers = layers.iter().any(|l| l.id.is_some());
         let pool = Pool::new(doc.clone(), Box::new(move || tell(Event::Wake)));
         self.xref_hover = None;
+        self.studio.open = false;
+        self.redact = RedactState::default();
+        self.diff = None;
         self.book = Some(Book {
             path,
             doc: Some(doc),
@@ -882,6 +955,9 @@ impl App {
         self.halt();
         self.md = None;
         self.xref_hover = None;
+        self.studio.open = false;
+        self.redact = RedactState::default();
+        self.diff = None;
         let tell = self.tell.clone();
         let pages: Vec<PageEntry> = (0..djvu.page_count())
             .map(|page| PageEntry::djvu(djvu.clone(), 0, page, 0))
@@ -1615,7 +1691,13 @@ impl App {
 
     fn header(&self) -> f32 {
         let base = self.bar_height();
-        if self.book.as_ref().is_some_and(|b| b.annot.open) { base + ANNOT_BAR } else { base }
+        if self.diff.is_some() || self.redact.active {
+            base + SUB_BAR_H
+        } else if self.book.as_ref().is_some_and(|b| b.annot.open) {
+            base + ANNOT_BAR
+        } else {
+            base
+        }
     }
 
     fn has_outline(&self) -> bool {
@@ -1934,7 +2016,10 @@ impl App {
                 if w > 640.0 {
                     right(Button::Spread, 34.0, 2.0);
                     right(Button::SplitPdf, 34.0, 2.0);
-                    right(Button::Annotate, 34.0, 4.0);
+                    right(Button::Annotate, 34.0, 2.0);
+                    right(Button::Tools, 34.0, 4.0);
+                } else if w > 540.0 {
+                    right(Button::Tools, 34.0, 4.0);
                 }
                 right(Button::Find, 36.0, 0.0);
             }
@@ -1943,6 +2028,7 @@ impl App {
             right(Button::Percent, 54.0, 0.0);
             right(Button::ZoomOut, 32.0, 6.0);
             right(Button::Fit, 36.0, 2.0);
+            right(Button::Tools, 34.0, 2.0);
             right(Button::Find, 36.0, 0.0);
         }
         out
@@ -2055,6 +2141,18 @@ impl App {
 
     pub fn wheel(&mut self, dx: f64, dy: f64, touchpad: bool, ended: bool) {
         self.dirty = true;
+        if self.studio.open {
+            return;
+        }
+        if let Some(diff) = &mut self.diff {
+            if diff.view_mode == DiffViewMode::TextDiff {
+                let delta = if touchpad { -dy / self.k as f64 } else { -dy * 42.0 };
+                diff.text_scroll = (diff.text_scroll + delta as f32).max(0.0);
+            } else if !touchpad && dy.abs() > 0.1 {
+                diff.step_page(if dy < 0.0 { 1 } else { -1 });
+            }
+            return;
+        }
         let k = self.k as f64;
         // Steps of a wheel, or pixels.
         let (px, py) = if touchpad { (dx, dy) } else { (dx * 64.0 * k, dy * 64.0 * k) };
@@ -2891,6 +2989,56 @@ impl App {
                 None => CursorIcon::Default,
             };
         }
+        if self.studio.open {
+            let (w, h) = self.logical();
+            let hit = tools_ui::studio_hit(
+                w,
+                h,
+                &self.studio,
+                self.book.is_some(),
+                self.book.as_ref().is_some_and(|b| b.doc.is_some()),
+                self.md.is_some(),
+                x,
+                y,
+            );
+            return match hit {
+                StudioHit::Focus(_) => CursorIcon::Text,
+                StudioHit::Outside | StudioHit::Inside => CursorIcon::Default,
+                _ => CursorIcon::Pointer,
+            };
+        }
+        if self.diff.is_some() {
+            let (w, _) = self.logical();
+            if let Some(d) = &self.diff {
+                if tools_ui::diff_bar_hit(w, self.bar_height(), d, x, y).is_some() {
+                    return CursorIcon::Pointer;
+                }
+            }
+            return CursorIcon::Default;
+        }
+        if self.redact.active {
+            let (w, _) = self.logical();
+            let bar_y = self.bar_height();
+            if y >= bar_y && y < bar_y + SUB_BAR_H {
+                return if tools_ui::redact_bar_hit(
+                    w,
+                    bar_y,
+                    self.redact.total_count(),
+                    self.selected().is_some(),
+                    x,
+                    y,
+                )
+                .is_some()
+                {
+                    CursorIcon::Pointer
+                } else {
+                    CursorIcon::Default
+                };
+            }
+            if y >= self.header() && x >= self.side() {
+                return CursorIcon::Crosshair;
+            }
+        }
         if self.book.as_ref().is_some_and(|b| b.annot.open) {
             let (w, _) = self.logical();
             if annot_ui::toolbar_hit(w, self.bar_height(), x, y).is_some() {
@@ -2954,7 +3102,7 @@ impl App {
     }
 
     fn modal(&self) -> bool {
-        matches!(self.mode, Mode::Password { .. } | Mode::Message { .. } | Mode::Split { .. })
+        self.studio.open || matches!(self.mode, Mode::Password { .. } | Mode::Message { .. } | Mode::Split { .. })
     }
 
     /// The pointer moved to a place in pixels, or left.
@@ -3021,6 +3169,17 @@ impl App {
         }
         if matches!(self.drag, Drag::Annot) {
             self.annot_drag_to(x, y);
+            return;
+        }
+        if matches!(self.drag, Drag::Redact) {
+            if let Some((page, _, _, _, _, (ux, uy))) = self.pdf_hit_page(x, y) {
+                if let Some((dp, _x0, _y0, x1, y1)) = &mut self.redact.draft {
+                    if *dp == page {
+                        *x1 = ux;
+                        *y1 = uy;
+                    }
+                }
+            }
             return;
         }
         match &mut self.drag {
@@ -3103,7 +3262,7 @@ impl App {
                 }
                 self.show_bar();
             }
-            Drag::Thumb { .. } | Drag::Annot | Drag::SignPad | Drag::SplitDivider => {}
+            Drag::Thumb { .. } | Drag::Annot | Drag::Redact | Drag::SignPad | Drag::SplitDivider => {}
         }
     }
 
@@ -3172,6 +3331,24 @@ impl App {
                 self.annot_finish_drag();
                 return;
             }
+            if matches!(drag, Drag::Redact) {
+                if let Some((page, x0, y0, x1, y1)) = self.redact.draft.take() {
+                    let rx0 = x0.min(x1);
+                    let ry0 = y0.min(y1);
+                    let rx1 = x0.max(x1);
+                    let ry1 = y0.max(y1);
+                    if (rx1 - rx0) >= 4.0 && (ry1 - ry0) >= 4.0 {
+                        let list = self.redact.boxes.entry(page).or_default();
+                        list.push(RedactionRect {
+                            rect: PdfRect::new(rx0, ry0, rx1, ry1),
+                            color: [0.0, 0.0, 0.0],
+                            label: None,
+                        });
+                        self.redact.selected = Some((page, list.len() - 1));
+                    }
+                }
+                return;
+            }
             let Some((x, y)) = self.pointer else { return };
             if drag == Drag::Select {
                 self.copy(true);
@@ -3228,6 +3405,13 @@ impl App {
         if let Some(b) = &self.book {
             b.pool.want_preview(None);
         }
+        // Document Studio modal intercepts clicks before everything else
+        if self.studio.open {
+            if !middle {
+                self.handle_studio_click(x, y);
+            }
+            return;
+        }
         // Signature Pad modal intercepts clicks before everything else
         if self.book.as_ref().is_some_and(|b| b.annot.sign_pad.is_some()) {
             self.sign_pad_press(x, y);
@@ -3249,6 +3433,36 @@ impl App {
         self.last_press = Some((now, x, y, times));
         if self.header_shown() && y < HEADER {
             return self.asks.push(if times == 2 { Ask::Maximize } else { Ask::Move });
+        }
+        // Interactive Diff sub-bar intercepts clicks right below header
+        if !middle && self.diff.is_some() {
+            let (w, _) = self.logical();
+            let bar_y = self.bar_height();
+            if y >= bar_y && y < bar_y + SUB_BAR_H {
+                if let Some(hit) = self.diff.as_ref().and_then(|d| tools_ui::diff_bar_hit(w, bar_y, d, x, y)) {
+                    self.handle_diff_bar_click(hit);
+                }
+                return;
+            }
+            return;
+        }
+        // Interactive Redact Mode sub-bar intercepts clicks right below header
+        if !middle && self.redact.active {
+            let (w, _) = self.logical();
+            let bar_y = self.bar_height();
+            if y >= bar_y && y < bar_y + SUB_BAR_H {
+                if let Some(hit) = tools_ui::redact_bar_hit(
+                    w,
+                    bar_y,
+                    self.redact.total_count(),
+                    self.selected().is_some(),
+                    x,
+                    y,
+                ) {
+                    self.handle_redact_bar_click(hit);
+                }
+                return;
+            }
         }
         // Top-bar embedded Annotation strip intercepts clicks right below the 44px header
         if !middle && self.book.as_ref().is_some_and(|b| b.annot.open) {
@@ -3624,6 +3838,24 @@ impl App {
             if self.try_click_choice_dropdown(x, y) {
                 return;
             }
+            // Interactive Redact Mode page clicks & drag-to-mark
+            if self.redact.active {
+                if let Some((page, _, _, _, _, (ux, uy))) = self.pdf_hit_page(x, y) {
+                    // Check if clicking an existing redaction mark to select it
+                    if let Some(list) = self.redact.boxes.get(&page) {
+                        if let Some(idx) = list.iter().rposition(|r| {
+                            ux >= r.rect.x0 - 3.0 && ux <= r.rect.x1 + 3.0 && uy >= r.rect.y0 - 3.0 && uy <= r.rect.y1 + 3.0
+                        }) {
+                            self.redact.selected = Some((page, idx));
+                            return;
+                        }
+                    }
+                    self.redact.selected = None;
+                    self.redact.draft = Some((page, ux, uy, ux, uy));
+                    self.drag = Drag::Redact;
+                    return;
+                }
+            }
             // Interactive PDF Annotations, Signatures, Notes & AcroForm widgets
             if self.try_annot_or_form_press(x, y) {
                 return;
@@ -3711,6 +3943,8 @@ impl App {
                 }
             }
             Button::Annotate => {
+                self.redact.active = false;
+                self.diff = None;
                 let toggled = if let Some(b) = &mut self.book {
                     b.annot.open = !b.annot.open;
                     if !b.annot.open {
@@ -3729,6 +3963,7 @@ impl App {
                     self.layout();
                 }
             }
+            Button::Tools => self.toggle_studio(),
             Button::Spread => self.cycle_spread(),
             Button::SplitPdf => self.toggle_pdf_split(),
             Button::Find => {
@@ -3772,6 +4007,43 @@ impl App {
         self.motion.fling = Fling::default();
         let named = if let Key::Named(n) = key { Some(*n) } else { None };
         let typed = text.filter(|_| !self.ctrl && !self.alt).unwrap_or("");
+        if self.studio.open {
+            self.handle_studio_key(key, named, typed);
+            return;
+        }
+        if self.diff.is_some() {
+            if self.handle_diff_key(key, named) {
+                return;
+            }
+        }
+        if self.redact.active && !self.ctrl && !self.alt {
+            if named == Some(NamedKey::Escape) {
+                if self.redact.draft.is_some() {
+                    self.redact.draft = None;
+                    self.drag = Drag::None;
+                } else {
+                    self.redact.active = false;
+                    self.bar_cache = None;
+                    self.side_cache = None;
+                    self.layout();
+                }
+                return;
+            }
+            if matches!(named, Some(NamedKey::Delete | NamedKey::Backspace)) {
+                if let Some((page, idx)) = self.redact.selected.take() {
+                    if let Some(list) = self.redact.boxes.get_mut(&page) {
+                        if idx < list.len() {
+                            list.remove(idx);
+                            if list.is_empty() {
+                                self.redact.boxes.remove(&page);
+                            }
+                            self.show_toast("Removed redaction mark");
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         match &mut self.mode {
             Mode::Page(t) => match named {
                 Some(NamedKey::Escape) => return self.mode = Mode::Read,
@@ -3886,6 +4158,13 @@ impl App {
                 "s" if self.book.is_some() => return self.save_pdf(self.shift),
                 "a" if self.shift && self.book.is_some() => {
                     return self.click(Button::Annotate);
+                }
+                "t" if self.shift && (self.book.is_some() || self.md.is_some()) => {
+                    return self.toggle_studio();
+                }
+                "e" if self.shift && self.md.is_some() => {
+                    self.prompt_tool_save(ToolSaveAction::MdToPdf);
+                    return;
                 }
                 "2" if self.shift && self.book.is_some() => return self.cycle_spread(),
                 "\\" if self.book.is_some() => return self.toggle_pdf_split(),
@@ -4574,7 +4853,19 @@ impl App {
         let mut f = Frame { px, w: self.w, h: self.h };
         let a = self.area();
         f.fill([a[0], a[1], a[2], a[3]], pack(CANVAS));
-        if self.md.is_some() {
+        if self.diff.is_some() {
+            let area = Area::new(
+                a[0] as f32 / self.k,
+                a[1] as f32 / self.k,
+                a[2] as f32 / self.k,
+                a[3] as f32 / self.k,
+            );
+            let doc_a = self.book.as_ref().and_then(|b| b.doc.clone());
+            let title_a = self.book.as_ref().map_or_else(|| "Document.pdf".into(), |b| name(&b.path));
+            if let (Some(diff), Some(doc_a)) = (&mut self.diff, doc_a) {
+                tools_ui::draw_diff_view(&mut f, self.fonts, self.k, area, diff, &doc_a, &title_a);
+            }
+        } else if self.md.is_some() {
             self.draw_markdown(&mut f);
         } else {
             self.draw_pages(&mut f, now);
@@ -4738,7 +5029,9 @@ impl App {
                     | AnnotDraft::ResizeRect { page, .. } => *page == p.page,
                 });
                 let has_forms = b.annot.form_fields.get(&p.page).is_some_and(|v| !v.is_empty());
-                if has_anns || has_draft || has_forms {
+                let has_redacts = self.redact.boxes.get(&p.page).is_some_and(|v| !v.is_empty())
+                    || self.redact.draft.is_some_and(|d| d.0 == p.page);
+                if has_anns || has_draft || has_forms || has_redacts {
                     if let Some((crop_box, rot)) = b.pages.get(p.page).and_then(|e| e.page_box_and_rot()) {
                         let clip_area = Area::new(
                             on[0] as f32 / k,
@@ -4788,6 +5081,22 @@ impl App {
                                 b.annot.tool,
                                 b.annot.color(),
                                 b.annot.stroke_width,
+                            );
+                        }
+                        if has_redacts {
+                            let boxes = self.redact.boxes.get(&p.page).map_or(&[][..], Vec::as_slice);
+                            let sel_r = self.redact.selected.filter(|(sp, _)| *sp == p.page).map(|(_, i)| i);
+                            let draft_r = self.redact.draft.filter(|d| d.0 == p.page).map(|d| [d.1, d.2, d.3, d.4]);
+                            tools_ui::draw_page_redactions(
+                                &mut painter,
+                                p,
+                                crop_box,
+                                rot,
+                                *a,
+                                k,
+                                boxes,
+                                sel_r,
+                                draft_r,
                             );
                         }
                         f.over(&painter.pix, on[0], on[1]);
@@ -4992,6 +5301,7 @@ impl App {
             md_view,
             md_dirty,
             annot_open: self.book.as_ref().is_some_and(|b| b.annot.open),
+            tools_open: self.studio.open || self.redact.active || self.diff.is_some(),
             spread: self.book.as_ref().map_or(Spread::Single, |b| b.active_view().spread),
             split_pdf: self.book.as_ref().is_some_and(|b| b.split_view.is_some()),
         };
@@ -5020,6 +5330,7 @@ impl App {
                 let lit = hover == Some(b);
                 let on = (b == Button::Outline && look.sidebar)
                     || (b == Button::Annotate && look.annot_open)
+                    || (b == Button::Tools && look.tools_open)
                     || (b == Button::Spread && look.spread != Spread::Single)
                     || (b == Button::SplitPdf && look.split_pdf);
                 if b == Button::PageField {
@@ -5069,6 +5380,7 @@ impl App {
                     Button::Open => Icon::Folder,
                     Button::Save => Icon::Save,
                     Button::Annotate => Icon::Annotate,
+                    Button::Tools => Icon::Tools,
                     Button::Spread => Icon::Spread,
                     Button::SplitPdf => Icon::SplitPane,
                     Button::Fit => Icon::Fit,
@@ -5135,6 +5447,8 @@ impl App {
             Button::MdEdit => "Edit Markdown  Ctrl+E",
             Button::Save => "Save  Ctrl+S",
             Button::Annotate => "Annotate, Forms & Sign  Ctrl+Shift+A",
+            Button::Tools if self.md.is_some() => "Export PDF & Tools  Ctrl+Shift+T",
+            Button::Tools => "Document Studio  Ctrl+Shift+T",
             Button::Spread if self.book.as_ref().is_some_and(|b| b.active_view().spread == Spread::TwoUp) => "Book Cover Spread  Ctrl+Shift+2",
             Button::Spread if self.book.as_ref().is_some_and(|b| b.active_view().spread == Spread::BookCover) => "Single Page  Ctrl+Shift+2",
             Button::Spread => "Two-Page Spread  Ctrl+Shift+2",
@@ -5657,13 +5971,16 @@ impl App {
         self.draw_xref_preview(f, now);
         // Interactive Annotation overlays: Note popups, Choice dropdown, Floating Toolbar & Signature Pad modal
         self.draw_annot_overlays(f);
-        // Calm bottom-center auto-fading toast
+        // Interactive Diff & Redact sub-bars + Corpeti Document Studio modal
+        self.draw_tools_overlays(f);
+        // Calm bottom-center auto-fading toast (lifted cleanly above Diff Overlay legend pill)
         if let Some((msg, until)) = self.toast.clone() {
             if now < until {
                 self.wait(until);
                 let cw = (self.fonts.width(&msg, 12.8) + 28.0).min((w - 32.0).max(120.0));
                 let tx = self.side() + ((w - self.side()) - cw) * 0.5;
-                self.card(f, Area::new(tx.max(8.0), h - 46.0, cw, 32.0), |p, a| p.label(&msg, a, 12.8, TEXT));
+                let ty = if self.diff.is_some() { h - 82.0 } else { h - 46.0 };
+                self.card(f, Area::new(tx.max(8.0), ty, cw, 32.0), |p, a| p.label(&msg, a, 12.8, TEXT));
             } else {
                 self.toast = None;
             }
@@ -6990,6 +7307,773 @@ impl App {
             }
         }
     }
+
+    // ----------------------------------- Document Studio, Redact & PDF Diff
+
+    fn toggle_studio(&mut self) {
+        if self.book.is_none() && self.md.is_none() {
+            return;
+        }
+        if self.studio.open {
+            self.studio.open = false;
+            self.studio.focus = None;
+            self.bar_cache = None;
+            return;
+        }
+        self.refresh_studio_metadata();
+        if self.md.is_some() {
+            self.studio.tab = StudioTab::Convert;
+        } else if self.redact.active {
+            self.studio.tab = StudioTab::Redact;
+        }
+        self.studio.open = true;
+        self.studio.focus = None;
+        self.bar_cache = None;
+    }
+
+    fn refresh_studio_metadata(&mut self) {
+        if let Some(b) = &self.book {
+            self.studio.file_size = std::fs::metadata(&b.path).map_or(0, |m| m.len());
+            if let Some(doc) = &b.doc {
+                self.studio.meta = Some(inspect_metadata(doc));
+                self.studio.is_encrypted = doc.is_encrypted();
+            } else {
+                self.studio.meta = None;
+                self.studio.is_encrypted = false;
+            }
+        } else {
+            self.studio.meta = None;
+            self.studio.is_encrypted = false;
+            self.studio.file_size = 0;
+        }
+    }
+
+    /// Snapshot helper: open Document Studio directly on a named tab (`redact`, `security`, `optimize`, `stamp`, `convert`).
+    pub fn open_tools_tab(&mut self, tab: &str) {
+        if self.book.is_none() && self.md.is_none() {
+            return;
+        }
+        self.refresh_studio_metadata();
+        self.studio.tab = match tab {
+            "redact" => StudioTab::Redact,
+            "security" | "privacy" => StudioTab::Security,
+            "optimize" | "compress" => StudioTab::Optimize,
+            "stamp" | "watermark" => StudioTab::Stamp,
+            "convert" | "diff" => StudioTab::Convert,
+            _ if self.md.is_some() => StudioTab::Convert,
+            _ => StudioTab::Security,
+        };
+        self.studio.open = true;
+        self.studio.focus = None;
+        self.bar_cache = None;
+        self.dirty = true;
+    }
+
+    /// Enter Interactive Redact Mode (and close Studio/Annotate/Diff bars).
+    pub fn enter_redact_mode(&mut self) {
+        let Some(b) = &mut self.book else { return };
+        b.annot.open = false;
+        self.diff = None;
+        self.studio.open = false;
+        self.redact.active = true;
+        self.bar_cache = None;
+        self.side_cache = None;
+        self.layout();
+        self.dirty = true;
+        self.show_toast("Redact Mode — drag boxes over content to permanently remove");
+    }
+
+    /// Compare the currently open PDF against `other_path` in background.
+    pub fn open_diff_path(&mut self, other_path: &Path) {
+        let Some(doc_a) = self.book.as_ref().and_then(|b| b.doc.clone()) else {
+            self.show_toast("Diff is only available for PDF documents");
+            return;
+        };
+        let path = std::path::absolute(other_path).unwrap_or_else(|_| other_path.to_path_buf());
+        let tell = self.tell.clone();
+        self.show_toast(format!("Comparing with {}…", name(&path)));
+        std::thread::Builder::new()
+            .name("pdf-diff".into())
+            .stack_size(32 << 20)
+            .spawn(move || {
+                let res = Document::open(&path)
+                    .map_err(|e| format!("Could not open {}: {e}", name(&path)))
+                    .map(|doc_b| {
+                        let summary = diff_documents_text(&doc_a, &doc_b, &Cancel::default());
+                        (doc_b, summary)
+                    });
+                tell(Event::DiffReady { path, result: res });
+            })
+            .ok();
+    }
+
+    /// Snapshot helper: switch active PDF Diff view mode (`overlay`, `side`, `text`).
+    pub fn set_diff_mode(&mut self, mode: &str) {
+        if let Some(d) = &mut self.diff {
+            d.view_mode = match mode {
+                "side" | "side-by-side" => DiffViewMode::SideBySide,
+                "text" => DiffViewMode::TextDiff,
+                _ => DiffViewMode::Overlay,
+            };
+            d.text_scroll = 0.0;
+            self.dirty = true;
+        }
+    }
+
+    fn draw_tools_overlays(&mut self, f: &mut Frame) {
+        let (w, h) = self.logical();
+        let k = self.k;
+        let pointer = self.pointer;
+
+        if let Some(diff) = &self.diff {
+            let bar_y = self.bar_height();
+            let strip = Area::new(0.0, bar_y, w, SUB_BAR_H);
+            let mut p = Painter::new(strip, k, self.fonts);
+            tools_ui::draw_diff_bar(&mut p, w, bar_y, diff, pointer);
+            f.over(&p.pix, 0, (bar_y * k).round() as i32);
+        } else if self.redact.active {
+            let bar_y = self.bar_height();
+            let strip = Area::new(0.0, bar_y, w, SUB_BAR_H);
+            let mut p = Painter::new(strip, k, self.fonts);
+            tools_ui::draw_redact_bar(
+                &mut p,
+                w,
+                bar_y,
+                self.redact.total_count(),
+                self.redact.page_count(),
+                self.selected().is_some(),
+                pointer,
+            );
+            f.over(&p.pix, 0, (bar_y * k).round() as i32);
+        }
+
+        if self.studio.open {
+            let has_book = self.book.is_some();
+            let is_pdf = self.book.as_ref().is_some_and(|b| b.doc.is_some());
+            let has_md = self.md.is_some();
+            let md_est_pages = self
+                .md
+                .as_ref()
+                .map_or(1, |m| ((m.editor.line_count() / 42) + 1).max(1));
+            let total_pages = self.book.as_ref().map_or(0, |b| b.pages.len());
+            let doc_title = if let Some(b) = &self.book {
+                name(&b.path)
+            } else if let Some(m) = &self.md {
+                m.name()
+            } else {
+                "Document".into()
+            };
+            let full = Area::new(0.0, 0.0, w, h);
+            let mut p = Painter::new(full, k, self.fonts);
+            tools_ui::draw_studio(
+                &mut p,
+                w,
+                h,
+                &self.studio,
+                has_book,
+                is_pdf,
+                has_md,
+                md_est_pages,
+                self.redact.total_count(),
+                self.redact.page_count(),
+                total_pages,
+                &doc_title,
+                pointer,
+            );
+            f.over(&p.pix, 0, 0);
+        }
+    }
+
+    fn handle_studio_click(&mut self, x: f32, y: f32) {
+        let (w, h) = self.logical();
+        let has_book = self.book.is_some();
+        let is_pdf = self.book.as_ref().is_some_and(|b| b.doc.is_some());
+        let has_md = self.md.is_some();
+        let hit = tools_ui::studio_hit(w, h, &self.studio, has_book, is_pdf, has_md, x, y);
+        match hit {
+            StudioHit::Outside | StudioHit::Close => {
+                self.studio.open = false;
+                self.studio.focus = None;
+                self.bar_cache = None;
+            }
+            StudioHit::Inside => {
+                self.studio.focus = None;
+            }
+            StudioHit::Tab(t) => {
+                self.studio.tab = t;
+                self.studio.focus = None;
+            }
+            StudioHit::Focus(field) => {
+                self.studio.focus = Some(field);
+            }
+            StudioHit::StartRedactMode => self.enter_redact_mode(),
+            StudioHit::ApplyRedactions => {
+                if self.redact.total_count() > 0 {
+                    self.prompt_tool_save(ToolSaveAction::Redact);
+                }
+            }
+            StudioHit::ClearRedactions => {
+                self.redact.boxes.clear();
+                self.redact.selected = None;
+                self.show_toast("Cleared staged redactions");
+            }
+            StudioHit::ScrubMetadata => self.prompt_tool_save(ToolSaveAction::Scrub),
+            StudioHit::ToggleShowPw => self.studio.show_pw = !self.studio.show_pw,
+            StudioHit::TogglePerm(i) => match i {
+                0 => self.studio.perm_print = !self.studio.perm_print,
+                1 => self.studio.perm_copy = !self.studio.perm_copy,
+                2 => self.studio.perm_modify = !self.studio.perm_modify,
+                3 => self.studio.perm_annotate = !self.studio.perm_annotate,
+                _ => {}
+            },
+            StudioHit::EncryptSave => {
+                if !self.studio.user_pw.is_empty() || !self.studio.owner_pw.is_empty() {
+                    self.prompt_tool_save(ToolSaveAction::Encrypt);
+                }
+            }
+            StudioHit::UnlockSave => self.prompt_tool_save(ToolSaveAction::Unlock),
+            StudioHit::OptPreset(p) => self.studio.apply_preset(p),
+            StudioHit::ToggleOptRecompress => self.studio.opt_recompress = !self.studio.opt_recompress,
+            StudioHit::ToggleOptDedup => self.studio.opt_dedup = !self.studio.opt_dedup,
+            StudioHit::ToggleOptStripMeta => self.studio.opt_strip_meta = !self.studio.opt_strip_meta,
+            StudioHit::CycleOptDpi => {
+                self.studio.opt_downsample_dpi = match self.studio.opt_downsample_dpi {
+                    None => Some(150),
+                    Some(150) => Some(110),
+                    _ => None,
+                };
+            }
+            StudioHit::OptimizeSave => self.prompt_tool_save(ToolSaveAction::Optimize),
+            StudioHit::WmAngle(i) => self.studio.wm_angle_idx = i.min(2),
+            StudioHit::WmOpacity(i) => self.studio.wm_opacity_idx = i.min(2),
+            StudioHit::WmColor(i) => self.studio.wm_color_idx = i.min(3),
+            StudioHit::HfPreset(tok) => {
+                let target = if self.studio.focus == Some(StudioField::HeaderText) {
+                    &mut self.studio.hf_header
+                } else {
+                    &mut self.studio.hf_footer
+                };
+                *target = tok.to_string();
+            }
+            StudioHit::StampSave => {
+                if self.studio.watermark_config().is_some() || self.studio.header_footer_config("").is_some() {
+                    self.prompt_tool_save(ToolSaveAction::Stamp);
+                }
+            }
+            StudioHit::ExportMdToPdf => self.prompt_tool_save(ToolSaveAction::MdToPdf),
+            StudioHit::PdfToMdOpen => self.convert_pdf_to_markdown_open(),
+            StudioHit::PdfToMdSave => self.prompt_tool_save(ToolSaveAction::PdfToMdSave),
+            StudioHit::ComparePdf => self.choose_diff_pdf(),
+        }
+    }
+
+    fn handle_studio_key(&mut self, key: &Key, named: Option<NamedKey>, typed: &str) {
+        if named == Some(NamedKey::Escape) {
+            self.studio.open = false;
+            self.studio.focus = None;
+            self.bar_cache = None;
+            return;
+        }
+        if self.ctrl && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("v")) {
+            if self.studio.focus.is_some() {
+                self.asks.push(Ask::Paste);
+            }
+            return;
+        }
+        if named == Some(NamedKey::Tab) {
+            self.studio.focus = match (self.studio.tab, self.studio.focus) {
+                (StudioTab::Security, Some(StudioField::UserPw)) => Some(StudioField::OwnerPw),
+                (StudioTab::Security, _) => Some(StudioField::UserPw),
+                (StudioTab::Stamp, Some(StudioField::WatermarkText)) => Some(StudioField::HeaderText),
+                (StudioTab::Stamp, Some(StudioField::HeaderText)) => Some(StudioField::FooterText),
+                (StudioTab::Stamp, _) => Some(StudioField::WatermarkText),
+                _ => None,
+            };
+            return;
+        }
+        if let Some(buf) = self.studio.focused_string_mut() {
+            match named {
+                Some(NamedKey::Backspace) => {
+                    if self.ctrl {
+                        buf.clear();
+                    } else {
+                        let _ = buf.pop();
+                    }
+                }
+                _ if !typed.is_empty() && !typed.chars().any(|c| c.is_control()) => {
+                    buf.push_str(typed);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn handle_redact_bar_click(&mut self, hit: RedactBarHit) {
+        match hit {
+            RedactBarHit::RedactSelection => self.stage_selection_as_redaction(),
+            RedactBarHit::ApplySave => {
+                if self.redact.total_count() > 0 {
+                    self.prompt_tool_save(ToolSaveAction::Redact);
+                }
+            }
+            RedactBarHit::Clear => {
+                self.redact.boxes.clear();
+                self.redact.selected = None;
+                self.show_toast("Cleared all redactions");
+            }
+            RedactBarHit::Done => {
+                self.redact.active = false;
+                self.redact.draft = None;
+                self.bar_cache = None;
+                self.side_cache = None;
+                self.layout();
+            }
+        }
+    }
+
+    fn stage_selection_as_redaction(&mut self) {
+        let Some((from, to)) = self.selected() else { return };
+        let mut added = 0usize;
+        if let Some(b) = &mut self.book {
+            for page in from.0..=to.0 {
+                let Some(text) = b.pool.text(page) else { continue };
+                let Some((crop_box, rot)) = b.pages.get(page).and_then(|e| e.page_box_and_rot()) else {
+                    continue;
+                };
+                let s = if page == from.0 { from.1 } else { 0 };
+                let e = if page == to.0 { to.1.min(text.chars.len()) } else { text.chars.len() };
+                if s >= e {
+                    continue;
+                }
+                let page_rot = rot.rem_euclid(360);
+                let (pw, ph) = b.pages[page].size_pt();
+                let list = self.redact.boxes.entry(page).or_default();
+                for r in text.boxes(s..e) {
+                    // Convert screen-oriented page boxes (origin top-left) to PDF user-space crop_box coords
+                    let u0 = r[0] as f64 / pw.max(1.0);
+                    let v0 = r[1] as f64 / ph.max(1.0);
+                    let u1 = r[2] as f64 / pw.max(1.0);
+                    let v1 = r[3] as f64 / ph.max(1.0);
+                    let map = |nx: f64, ny: f64| -> (f64, f64) {
+                        let (cu, cv) = match page_rot {
+                            90 => (1.0 - ny, 1.0 - nx),
+                            180 => (1.0 - nx, ny),
+                            270 => (ny, nx),
+                            _ => (nx, 1.0 - ny),
+                        };
+                        (crop_box.x0 + cu * crop_box.width(), crop_box.y0 + cv * crop_box.height())
+                    };
+                    let (ax, ay) = map(u0, v0);
+                    let (bx, by) = map(u1, v1);
+                    list.push(RedactionRect {
+                        rect: PdfRect::new(ax.min(bx) - 1.5, ay.min(by) - 1.5, ax.max(bx) + 1.5, ay.max(by) + 1.5),
+                        color: [0.0, 0.0, 0.0],
+                        label: None,
+                    });
+                    added += 1;
+                }
+            }
+            b.select = None;
+        }
+        if added > 0 {
+            self.show_toast(format!("Staged {added} redaction {}", if added == 1 { "box" } else { "boxes" }));
+        }
+    }
+
+    fn handle_diff_bar_click(&mut self, hit: DiffBarHit) {
+        match hit {
+            DiffBarHit::Mode(m) => {
+                if let Some(d) = &mut self.diff {
+                    d.view_mode = m;
+                    d.text_scroll = 0.0;
+                }
+            }
+            DiffBarHit::PrevPage => {
+                if let Some(d) = &mut self.diff {
+                    d.step_page(-1);
+                }
+            }
+            DiffBarHit::NextPage => {
+                if let Some(d) = &mut self.diff {
+                    d.step_page(1);
+                }
+            }
+            DiffBarHit::PrevChange => {
+                if let Some(d) = &mut self.diff {
+                    d.jump_change(false);
+                }
+            }
+            DiffBarHit::NextChange => {
+                if let Some(d) = &mut self.diff {
+                    d.jump_change(true);
+                }
+            }
+            DiffBarHit::Close => {
+                self.diff = None;
+                self.bar_cache = None;
+                self.side_cache = None;
+                self.layout();
+            }
+        }
+    }
+
+    fn handle_diff_key(&mut self, key: &Key, named: Option<NamedKey>) -> bool {
+        let Some(d) = &mut self.diff else { return false };
+        match named {
+            Some(NamedKey::Escape) => {
+                self.diff = None;
+                self.bar_cache = None;
+                self.side_cache = None;
+                self.layout();
+                return true;
+            }
+            Some(NamedKey::ArrowLeft | NamedKey::PageUp) => {
+                d.step_page(-1);
+                return true;
+            }
+            Some(NamedKey::ArrowRight | NamedKey::PageDown | NamedKey::Space) => {
+                d.step_page(1);
+                return true;
+            }
+            Some(NamedKey::ArrowUp) if d.view_mode == DiffViewMode::TextDiff => {
+                d.text_scroll = (d.text_scroll - 44.0).max(0.0);
+                return true;
+            }
+            Some(NamedKey::ArrowDown) if d.view_mode == DiffViewMode::TextDiff => {
+                d.text_scroll += 44.0;
+                return true;
+            }
+            _ => {}
+        }
+        if !self.ctrl && !self.alt {
+            if let Key::Character(c) = key {
+                match c.as_str() {
+                    "1" => {
+                        d.view_mode = DiffViewMode::Overlay;
+                        return true;
+                    }
+                    "2" => {
+                        d.view_mode = DiffViewMode::SideBySide;
+                        return true;
+                    }
+                    "3" => {
+                        d.view_mode = DiffViewMode::TextDiff;
+                        return true;
+                    }
+                    "n" | "N" => {
+                        d.jump_change(true);
+                        return true;
+                    }
+                    "p" | "P" => {
+                        d.jump_change(false);
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    fn choose_diff_pdf(&mut self) {
+        let tell = self.tell.clone();
+        let dir = self.book.as_ref().and_then(|b| b.path.parent().map(Path::to_path_buf));
+        std::thread::spawn(move || {
+            let mut c = std::process::Command::new("zenity");
+            c.args([
+                "--file-selection",
+                "--title=Compare with PDF",
+                "--file-filter=PDF documents | *.pdf *.PDF",
+                "--file-filter=All files | *",
+            ]);
+            if let Some(d) = dir {
+                c.arg(format!("--filename={}/", d.display()));
+            }
+            let Ok(o) = c.stderr(std::process::Stdio::null()).output() else { return };
+            let path = o.stdout.strip_suffix(b"\n").unwrap_or(&o.stdout);
+            if o.status.success() && !path.is_empty() {
+                tell(Event::DiffChosen(PathBuf::from(String::from_utf8_lossy(path).into_owned())));
+            }
+        });
+    }
+
+    fn prompt_tool_save(&mut self, action: ToolSaveAction) {
+        let (title, suffix, ext, filter) = match action {
+            ToolSaveAction::Redact => ("Save Permanently Redacted PDF", "_redacted", "pdf", "PDF documents | *.pdf *.PDF"),
+            ToolSaveAction::Scrub => ("Save Metadata-Scrubbed PDF", "_scrubbed", "pdf", "PDF documents | *.pdf *.PDF"),
+            ToolSaveAction::Encrypt => ("Save Encrypted PDF (AES-256)", "_protected", "pdf", "PDF documents | *.pdf *.PDF"),
+            ToolSaveAction::Unlock => ("Save Unlocked PDF Copy", "_unlocked", "pdf", "PDF documents | *.pdf *.PDF"),
+            ToolSaveAction::Optimize => ("Save Optimized PDF", "_optimized", "pdf", "PDF documents | *.pdf *.PDF"),
+            ToolSaveAction::Stamp => ("Save Stamped PDF", "_stamped", "pdf", "PDF documents | *.pdf *.PDF"),
+            ToolSaveAction::MdToPdf => ("Export Markdown + LaTeX to PDF", "", "pdf", "PDF documents | *.pdf *.PDF"),
+            ToolSaveAction::PdfToMdSave => ("Export PDF to Markdown", "", "md", "Markdown documents | *.md *.markdown"),
+        };
+        let base_path = self
+            .book
+            .as_ref()
+            .map(|b| b.path.clone())
+            .or_else(|| self.md.as_ref().and_then(|m| m.path.clone()))
+            .unwrap_or_else(|| PathBuf::from("document.pdf"));
+        let stem = base_path.file_stem().and_then(|s| s.to_str()).unwrap_or("document");
+        let suggested = base_path.with_file_name(format!("{stem}{suffix}.{ext}"));
+        let tell = self.tell.clone();
+        std::thread::spawn(move || {
+            let mut c = std::process::Command::new("zenity");
+            c.args([
+                "--file-selection",
+                "--save",
+                "--confirm-overwrite",
+                &format!("--title={title}"),
+                &format!("--file-filter={filter}"),
+                "--file-filter=All files | *",
+            ]);
+            c.arg(format!("--filename={}", suggested.display()));
+            let Ok(o) = c.stderr(std::process::Stdio::null()).output() else { return };
+            let path = o.stdout.strip_suffix(b"\n").unwrap_or(&o.stdout);
+            if o.status.success() && !path.is_empty() {
+                tell(Event::ToolSaveChosen {
+                    path: PathBuf::from(String::from_utf8_lossy(path).into_owned()),
+                    action,
+                });
+            }
+        });
+    }
+
+    fn collect_book_specs(&mut self, apply_redactions: bool) -> Result<Vec<PageSpec>, String> {
+        if let Some(b) = &mut self.book {
+            b.annot.commit_note_edit();
+            b.annot.commit_form_edit();
+        }
+        let Some(b) = &self.book else {
+            return Err("No PDF or DjVu document open".into());
+        };
+        let mut specs = Vec::with_capacity(b.pages.len());
+        for (vpage, e) in b.pages.iter().enumerate() {
+            let base_doc = match &e.source {
+                PageSource::Pdf(doc) => (doc.clone(), e.page),
+                PageSource::Djvu(dj) => {
+                    let Some(pdf) = dj.page_as_pdf_doc(e.page) else {
+                        continue;
+                    };
+                    (pdf, 0)
+                }
+            };
+            let mut spec = if apply_redactions {
+                if let Some(rects) = self.redact.boxes.get(&vpage).filter(|v| !v.is_empty()) {
+                    let red_doc = redact_page_to_pdf_doc(&base_doc.0, base_doc.1, e.rotate_delta, rects)
+                        .map_err(|err| format!("Redacting page {}: {err}", vpage + 1))?;
+                    PageSpec::new(red_doc, 0)
+                } else {
+                    PageSpec::rotated(base_doc.0, base_doc.1, e.rotate_delta)
+                }
+            } else {
+                PageSpec::rotated(base_doc.0, base_doc.1, e.rotate_delta)
+            };
+            if !apply_redactions || self.redact.boxes.get(&vpage).is_none_or(Vec::is_empty) {
+                if let Some(anns) = b.annot.per_page.get(&vpage) {
+                    spec.annotations = anns.clone();
+                }
+                for (&(fp, aidx), val) in &b.annot.form_values {
+                    if fp == vpage {
+                        spec.form_updates.push(FormUpdate { annot_index: aidx, value: val.clone() });
+                    }
+                }
+            }
+            specs.push(spec);
+        }
+        if specs.is_empty() {
+            return Err("Document has no pages".into());
+        }
+        Ok(specs)
+    }
+
+    fn execute_tool_save(&mut self, path: PathBuf, action: ToolSaveAction) {
+        self.studio.open = false;
+        self.studio.focus = None;
+        self.bar_cache = None;
+
+        match action {
+            ToolSaveAction::MdToPdf => {
+                let Some(md) = &self.md else { return };
+                let src = md.editor.text.clone();
+                let base_dir = md.path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+                let images = md.images.clone();
+                let open_details = md.open_details.clone();
+                let fonts = self.fonts;
+                match md_pdf::export_markdown_to_pdf(&src, fonts, Some(&images), base_dir.as_deref(), &open_details) {
+                    Ok((bytes, pages)) => match std::fs::write(&path, &bytes) {
+                        Ok(()) => self.show_toast(format!(
+                            "Exported {} ({pages} {}, {:.1} KB)",
+                            name(&path),
+                            if pages == 1 { "page" } else { "pages" },
+                            bytes.len() as f64 / 1024.0
+                        )),
+                        Err(e) => self.mode = Mode::Message { title: format!("Can’t save {}", name(&path)), text: e.to_string() },
+                    },
+                    Err(e) => self.mode = Mode::Message { title: "Export failed".into(), text: e },
+                }
+                return;
+            }
+            ToolSaveAction::PdfToMdSave => {
+                let md_text = self.extract_current_book_to_md();
+                match std::fs::write(&path, md_text) {
+                    Ok(()) => self.show_toast(format!("Saved Markdown to {}", name(&path))),
+                    Err(e) => self.mode = Mode::Message { title: format!("Can’t save {}", name(&path)), text: e.to_string() },
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        let src_size = self.book.as_ref().and_then(|b| std::fs::metadata(&b.path).ok()).map_or(0, |m| m.len());
+        let doc_title = self.book.as_ref().map_or_else(|| "Document".into(), |b| name(&b.path));
+        let specs = match self.collect_book_specs(action == ToolSaveAction::Redact) {
+            Ok(s) => s,
+            Err(text) => {
+                self.mode = Mode::Message { title: "Export failed".into(), text };
+                return;
+            }
+        };
+
+        let mut opts = WriteOptions::default();
+        match action {
+            ToolSaveAction::Redact => {
+                opts.strip_metadata = true;
+                opts.strip_exif = true;
+            }
+            ToolSaveAction::Scrub => {
+                opts.strip_metadata = true;
+                opts.strip_exif = true;
+                opts.recompress_streams = true;
+            }
+            ToolSaveAction::Encrypt => {
+                let perms = Permissions {
+                    print: self.studio.perm_print,
+                    modify: self.studio.perm_modify,
+                    copy: self.studio.perm_copy,
+                    annotate: self.studio.perm_annotate,
+                };
+                opts.encrypt = Some(EncryptConfig {
+                    user_password: self.studio.user_pw.clone(),
+                    owner_password: self.studio.owner_pw.clone(),
+                    perms,
+                });
+            }
+            ToolSaveAction::Unlock => {
+                // Plain unencrypted write (opts.encrypt = None)
+            }
+            ToolSaveAction::Optimize => {
+                opts.recompress_streams = self.studio.opt_recompress;
+                opts.dedup_objects = self.studio.opt_dedup;
+                opts.strip_metadata = self.studio.opt_strip_meta;
+                opts.strip_exif = self.studio.opt_strip_meta;
+                opts.downsample_dpi = self.studio.opt_downsample_dpi;
+            }
+            ToolSaveAction::Stamp => {
+                opts.watermark = self.studio.watermark_config();
+                opts.header_footer = self.studio.header_footer_config(&doc_title);
+            }
+            ToolSaveAction::MdToPdf | ToolSaveAction::PdfToMdSave => unreachable!(),
+        }
+
+        match build_pdf_with_options(&specs, &opts) {
+            Ok((bytes, stats)) => {
+                if let Err(e) = std::fs::write(&path, &bytes) {
+                    self.mode = Mode::Message { title: format!("Can’t save {}", name(&path)), text: e.to_string() };
+                    return;
+                }
+                match action {
+                    ToolSaveAction::Redact => {
+                        let n = self.redact.total_count();
+                        self.redact = RedactState::default();
+                        self.side_cache = None;
+                        self.layout();
+                        self.show_toast(format!("Permanently redacted {n} regions → {}", name(&path)));
+                    }
+                    ToolSaveAction::Scrub => {
+                        self.show_toast(format!(
+                            "Scrubbed metadata ({} EXIF stripped) → {}",
+                            stats.exif_stripped,
+                            name(&path)
+                        ));
+                    }
+                    ToolSaveAction::Encrypt => {
+                        self.studio.user_pw.clear();
+                        self.studio.owner_pw.clear();
+                        self.show_toast(format!("Encrypted (AES-256 R6) → {}", name(&path)));
+                    }
+                    ToolSaveAction::Unlock => {
+                        self.show_toast(format!("Saved unlocked copy → {}", name(&path)));
+                    }
+                    ToolSaveAction::Optimize => {
+                        let out_sz = bytes.len() as u64;
+                        if src_size > 0 && out_sz < src_size {
+                            let pct = ((src_size - out_sz) as f64 * 100.0) / src_size as f64;
+                            self.show_toast(format!(
+                                "Optimized: {:.1} KB → {:.1} KB (-{pct:.0}%, {} deduped)",
+                                src_size as f64 / 1024.0,
+                                out_sz as f64 / 1024.0,
+                                stats.objects_deduped
+                            ));
+                        } else {
+                            self.show_toast(format!(
+                                "Optimized {} ({:.1} KB, {} deduped)",
+                                name(&path),
+                                out_sz as f64 / 1024.0,
+                                stats.objects_deduped
+                            ));
+                        }
+                    }
+                    ToolSaveAction::Stamp => {
+                        self.show_toast(format!("Stamped {} pages → {}", specs.len(), name(&path)));
+                    }
+                    _ => {}
+                }
+            }
+            Err(e) => {
+                self.mode = Mode::Message { title: format!("Can’t save {}", name(&path)), text: e.to_string() };
+            }
+        }
+    }
+
+    fn extract_current_book_to_md(&self) -> String {
+        let Some(b) = &self.book else { return String::new() };
+        if let Some(doc) = &b.doc {
+            return extract_pdf_to_markdown(doc, &Cancel::default());
+        }
+        // Fallback for DjVu documents: extract text per page
+        let mut out = String::new();
+        for (i, entry) in b.pages.iter().enumerate() {
+            if let PageSource::Djvu(dj) = &entry.source {
+                let t = dj.page_text(entry.page);
+                if i > 0 {
+                    out.push_str("\n\n---\n\n");
+                }
+                out.push_str(&t.text);
+            }
+        }
+        out
+    }
+
+    fn convert_pdf_to_markdown_open(&mut self) {
+        let md_text = self.extract_current_book_to_md();
+        let suggested_path = self.book.as_ref().map(|b| b.path.with_extension("md"));
+        self.remember();
+        self.halt();
+        self.studio.open = false;
+        self.redact = RedactState::default();
+        self.diff = None;
+        self.book = None;
+        let view = if self.logical().0 >= 760.0 { MdView::Split } else { MdView::Read };
+        let mut md = MdDoc::new(suggested_path, md_text, view, self.tell.clone());
+        md.editor.dirty = true;
+        self.md = Some(md);
+        self.side_scroll = 0.0;
+        self.side_tab = SideTab::Outline;
+        self.bar_cache = None;
+        self.side_cache = None;
+        self.show_toast("Extracted to Markdown — Ctrl+S to save");
+    }
 }
 
 fn make_plan_sizer(plan: Arc<RwLock<Vec<PageEntry>>>) -> Box<dyn Fn(usize) -> (f64, f64)> {
@@ -7742,5 +8826,64 @@ mod tests {
             2,
             "secondary pane must stay on Page 2"
         );
+    }
+
+    #[test]
+    fn studio_redact_and_diff_workflows() {
+        let pdf_a = b"%PDF-1.7\n\
+            1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+            2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj\n\
+            3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n\
+            4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n\
+            5 0 obj << /Length 44 >> stream\nBT /F1 18 Tf 72 700 Td (Secret Token 123) Tj ET\nendstream endobj\n";
+        let pdf_b = b"%PDF-1.7\n\
+            1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+            2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj\n\
+            3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n\
+            4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n\
+            5 0 obj << /Length 44 >> stream\nBT /F1 18 Tf 72 700 Td (Public Token 999) Tj ET\nendstream endobj\n";
+        let doc_a = Document::from_bytes(pdf_a.to_vec()).unwrap();
+        let doc_b = Document::from_bytes(pdf_b.to_vec()).unwrap();
+
+        let mut app = App::new(Arc::new(|_| {}));
+        app.resize(1200, 800, 1.0);
+        app.show(PathBuf::from("a.pdf"), doc_a.clone());
+
+        // 1) Open Document Studio via Ctrl+Shift+T, switch tabs, and close with Esc
+        app.set_modifiers(true, false, true);
+        app.key(&Key::Character("t".into()), None);
+        app.set_modifiers(false, false, false);
+        assert!(app.studio.open);
+        app.open_tools_tab("stamp");
+        assert_eq!(app.studio.tab, StudioTab::Stamp);
+        app.key(&Key::Named(NamedKey::Escape), None);
+        assert!(!app.studio.open);
+
+        // 2) Enter Redact Mode, drag a redaction box, delete it with Delete, then re-stage and exit
+        app.enter_redact_mode();
+        assert!(app.redact.active);
+        app.point(Some((450.0, 220.0)));
+        app.press(true, false);
+        app.point(Some((680.0, 290.0)));
+        app.press(false, false);
+        assert_eq!(app.redact.total_count(), 1);
+        app.key(&Key::Named(NamedKey::Delete), None);
+        assert_eq!(app.redact.total_count(), 0);
+        app.key(&Key::Named(NamedKey::Escape), None);
+        assert!(!app.redact.active);
+
+        // 3) Launch Diff View, switch Overlay -> SideBySide -> TextDiff, and draw without panic
+        let summary = diff_documents_text(&doc_a, &doc_b, &Cancel::default());
+        assert_eq!(summary.changed_pages, vec![0]);
+        app.event(Event::DiffReady { path: PathBuf::from("b.pdf"), result: Ok((doc_b, summary)) });
+        assert!(app.diff.is_some());
+        let mut px = vec![0u32; 1200 * 800];
+        app.draw(&mut px);
+        app.set_diff_mode("side");
+        app.draw(&mut px);
+        app.set_diff_mode("text");
+        app.draw(&mut px);
+        app.key(&Key::Named(NamedKey::Escape), None);
+        assert!(app.diff.is_none());
     }
 }

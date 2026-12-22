@@ -1,5 +1,12 @@
-use corpeti_core::edit::{build_pdf, parse_page_ranges, split_by_outline, PageSpec};
+use corpeti_core::crypt::{EncryptConfig, Permissions};
+use corpeti_core::diff::diff_documents_text;
+use corpeti_core::edit::{
+    build_pdf, build_pdf_with_options, parse_page_ranges, split_by_outline, PageSpec, WriteOptions,
+};
+use corpeti_core::pdf2md::extract_pdf_to_markdown;
 use corpeti_core::render::{Cancel, Renderer};
+use corpeti_core::security::inspect_metadata;
+use corpeti_core::stamp::{HeaderFooterConfig, WatermarkConfig};
 use corpeti_core::Document;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -244,8 +251,15 @@ fn main() {
         }
         Some("merge") if args.len() >= 4 => cmd_merge(&args[2..]),
         Some("split") if args.len() >= 3 => cmd_split(&args[2..]),
+        Some("protect") if args.len() >= 4 => cmd_protect(&args[2..]),
+        Some("unlock") if args.len() >= 4 => cmd_unlock(&args[2..]),
+        Some("scrub") if args.len() >= 4 => cmd_scrub(&args[2..]),
+        Some("compress") if args.len() >= 4 => cmd_compress(&args[2..]),
+        Some("stamp") if args.len() >= 4 => cmd_stamp(&args[2..]),
+        Some("pdf2md") if args.len() >= 3 => cmd_pdf2md(&args[2..]),
+        Some("diff") if args.len() >= 4 => cmd_diff(&args[2..]),
         _ => eprintln!(
-            "usage: corpeti info FILE... | text FILE PAGE | render FILE PAGE OUT.ppm [SIDE] |\n       corpeti merge OUT.pdf IN1.pdf[:RANGES] IN2.pdf[:RANGES]... |\n       corpeti split FILE.pdf (--pages RANGES -o OUT.pdf | --burst [-o DIR] | --chapters [-o DIR]) |\n       corpeti arena FILE SIDE PREFIX PAGE..."
+            "usage: corpeti info FILE... | text FILE PAGE | render FILE PAGE OUT.ppm [SIDE] |\n       corpeti merge OUT.pdf IN1.pdf[:RANGES] IN2.pdf[:RANGES]... |\n       corpeti split FILE.pdf (--pages RANGES -o OUT.pdf | --burst [-o DIR] | --chapters [-o DIR]) |\n       corpeti protect IN.pdf OUT.pdf --user-pass PW [--owner-pass PW] [--no-print] [--no-copy] [--no-modify] |\n       corpeti unlock IN.pdf OUT.pdf --password PW |\n       corpeti scrub IN.pdf OUT.pdf |\n       corpeti compress IN.pdf OUT.pdf [--dpi 150] [--no-dedup] [--keep-metadata] |\n       corpeti stamp IN.pdf OUT.pdf [--watermark TEXT] [--opacity 0.18] [--angle 45] [--footer 'Page {{page}} of {{total}}'] |\n       corpeti pdf2md IN.pdf [OUT.md] |\n       corpeti diff A.pdf B.pdf |\n       corpeti arena FILE SIDE PREFIX PAGE..."
         ),
     }
 }
@@ -434,5 +448,316 @@ fn cmd_split(args: &[String]) {
     } else {
         eprintln!("corpeti split: specify --pages RANGES, --burst, or --chapters");
         std::process::exit(1);
+    }
+}
+
+fn all_specs(doc: &std::sync::Arc<Document>) -> Vec<PageSpec> {
+    (0..doc.pages.count()).map(|p| PageSpec::new(doc.clone(), p)).collect()
+}
+
+fn cmd_protect(args: &[String]) {
+    let (inp, out) = (&args[0], &args[1]);
+    let mut user_pw = String::new();
+    let mut owner_pw = String::new();
+    let mut perms = Permissions::default();
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--user-pass" | "-u" if i + 1 < args.len() => {
+                user_pw = args[i + 1].clone();
+                i += 2;
+            }
+            "--owner-pass" | "-o" if i + 1 < args.len() => {
+                owner_pw = args[i + 1].clone();
+                i += 2;
+            }
+            "--no-print" => {
+                perms.print = false;
+                i += 1;
+            }
+            "--no-copy" => {
+                perms.copy = false;
+                i += 1;
+            }
+            "--no-modify" => {
+                perms.modify = false;
+                i += 1;
+            }
+            "--no-annotate" => {
+                perms.annotate = false;
+                i += 1;
+            }
+            other => {
+                eprintln!("corpeti protect: unknown flag {other}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if user_pw.is_empty() && owner_pw.is_empty() {
+        eprintln!("corpeti protect: specify --user-pass PW and/or --owner-pass PW");
+        std::process::exit(1);
+    }
+    let t = Instant::now();
+    let doc = Document::open(inp).unwrap_or_else(|e| {
+        eprintln!("corpeti protect: {inp}: {e}");
+        std::process::exit(1);
+    });
+    let opts = WriteOptions {
+        encrypt: Some(EncryptConfig { user_password: user_pw, owner_password: owner_pw, perms }),
+        ..Default::default()
+    };
+    let (bytes, _) = build_pdf_with_options(&all_specs(&doc), &opts).unwrap_or_else(|e| {
+        eprintln!("corpeti protect: {e}");
+        std::process::exit(1);
+    });
+    std::fs::write(out, &bytes).unwrap_or_else(|e| {
+        eprintln!("corpeti protect: {out}: {e}");
+        std::process::exit(1);
+    });
+    println!(
+        "encrypted {} pages with AES-256 (R6) -> {out} ({:.1} KB in {:.1} ms)",
+        doc.pages.count(),
+        bytes.len() as f64 / 1024.0,
+        t.elapsed().as_secs_f64() * 1e3
+    );
+}
+
+fn cmd_unlock(args: &[String]) {
+    let (inp, out) = (&args[0], &args[1]);
+    let mut pw = String::new();
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--password" | "-p" if i + 1 < args.len() => {
+                pw = args[i + 1].clone();
+                i += 2;
+            }
+            other => {
+                eprintln!("corpeti unlock: unknown flag {other}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let t = Instant::now();
+    let doc = Document::open_with(inp, &pw).unwrap_or_else(|e| {
+        eprintln!("corpeti unlock: {inp}: {e}");
+        std::process::exit(1);
+    });
+    let bytes = build_pdf(&all_specs(&doc)).unwrap_or_else(|e| {
+        eprintln!("corpeti unlock: {e}");
+        std::process::exit(1);
+    });
+    std::fs::write(out, &bytes).unwrap_or_else(|e| {
+        eprintln!("corpeti unlock: {out}: {e}");
+        std::process::exit(1);
+    });
+    println!(
+        "unlocked {} pages -> {out} ({:.1} KB in {:.1} ms)",
+        doc.pages.count(),
+        bytes.len() as f64 / 1024.0,
+        t.elapsed().as_secs_f64() * 1e3
+    );
+}
+
+fn cmd_scrub(args: &[String]) {
+    let (inp, out) = (&args[0], &args[1]);
+    let t = Instant::now();
+    let doc = Document::open(inp).unwrap_or_else(|e| {
+        eprintln!("corpeti scrub: {inp}: {e}");
+        std::process::exit(1);
+    });
+    let rep = inspect_metadata(&doc);
+    let opts = WriteOptions { strip_metadata: true, strip_exif: true, ..Default::default() };
+    let (bytes, stats) = build_pdf_with_options(&all_specs(&doc), &opts).unwrap_or_else(|e| {
+        eprintln!("corpeti scrub: {e}");
+        std::process::exit(1);
+    });
+    std::fs::write(out, &bytes).unwrap_or_else(|e| {
+        eprintln!("corpeti scrub: {out}: {e}");
+        std::process::exit(1);
+    });
+    println!(
+        "scrubbed {} /Info fields, {} B XMP, {} EXIF JPEGs -> {out} ({:.1} KB in {:.1} ms)",
+        rep.info.len(),
+        rep.xmp_bytes,
+        stats.exif_stripped,
+        bytes.len() as f64 / 1024.0,
+        t.elapsed().as_secs_f64() * 1e3
+    );
+}
+
+fn cmd_compress(args: &[String]) {
+    let (inp, out) = (&args[0], &args[1]);
+    let mut opts = WriteOptions {
+        recompress_streams: true,
+        dedup_objects: true,
+        strip_metadata: true,
+        strip_exif: true,
+        downsample_dpi: None,
+        ..Default::default()
+    };
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dpi" if i + 1 < args.len() => {
+                opts.downsample_dpi = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--no-dedup" => {
+                opts.dedup_objects = false;
+                i += 1;
+            }
+            "--keep-metadata" => {
+                opts.strip_metadata = false;
+                opts.strip_exif = false;
+                i += 1;
+            }
+            other => {
+                eprintln!("corpeti compress: unknown flag {other}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let t = Instant::now();
+    let in_len = std::fs::metadata(inp).map_or(0, |m| m.len() as usize);
+    let doc = Document::open(inp).unwrap_or_else(|e| {
+        eprintln!("corpeti compress: {inp}: {e}");
+        std::process::exit(1);
+    });
+    let (bytes, stats) = build_pdf_with_options(&all_specs(&doc), &opts).unwrap_or_else(|e| {
+        eprintln!("corpeti compress: {e}");
+        std::process::exit(1);
+    });
+    std::fs::write(out, &bytes).unwrap_or_else(|e| {
+        eprintln!("corpeti compress: {out}: {e}");
+        std::process::exit(1);
+    });
+    let pct = if in_len > 0 { 100.0 * (1.0 - bytes.len() as f64 / in_len as f64) } else { 0.0 };
+    println!(
+        "compressed {:.1} KB -> {:.1} KB ({pct:+.1}%) [dedup: {}, recompressed: {}, downsampled: {}, exif: {}] in {:.1} ms",
+        in_len as f64 / 1024.0,
+        bytes.len() as f64 / 1024.0,
+        stats.objects_deduped,
+        stats.streams_recompressed,
+        stats.images_downsampled,
+        stats.exif_stripped,
+        t.elapsed().as_secs_f64() * 1e3
+    );
+}
+
+fn cmd_stamp(args: &[String]) {
+    let (inp, out) = (&args[0], &args[1]);
+    let mut wm: Option<WatermarkConfig> = None;
+    let mut hf = HeaderFooterConfig { footer_center: String::new(), ..Default::default() };
+    let mut opacity = 0.18f64;
+    let mut angle = 45.0f64;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--watermark" | "-w" if i + 1 < args.len() => {
+                wm = Some(WatermarkConfig { text: args[i + 1].clone(), ..Default::default() });
+                i += 2;
+            }
+            "--opacity" if i + 1 < args.len() => {
+                opacity = args[i + 1].parse().unwrap_or(0.18);
+                i += 2;
+            }
+            "--angle" if i + 1 < args.len() => {
+                angle = args[i + 1].parse().unwrap_or(45.0);
+                i += 2;
+            }
+            "--footer" if i + 1 < args.len() => {
+                hf.footer_center = args[i + 1].clone();
+                i += 2;
+            }
+            "--header" if i + 1 < args.len() => {
+                hf.header_center = args[i + 1].clone();
+                i += 2;
+            }
+            other => {
+                eprintln!("corpeti stamp: unknown flag {other}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some(w) = &mut wm {
+        w.opacity = opacity;
+        w.angle_deg = angle;
+    }
+    let t = Instant::now();
+    let doc = Document::open(inp).unwrap_or_else(|e| {
+        eprintln!("corpeti stamp: {inp}: {e}");
+        std::process::exit(1);
+    });
+    let opts = WriteOptions {
+        watermark: wm,
+        header_footer: (!hf.is_empty()).then_some(hf),
+        ..Default::default()
+    };
+    let (bytes, _) = build_pdf_with_options(&all_specs(&doc), &opts).unwrap_or_else(|e| {
+        eprintln!("corpeti stamp: {e}");
+        std::process::exit(1);
+    });
+    std::fs::write(out, &bytes).unwrap_or_else(|e| {
+        eprintln!("corpeti stamp: {out}: {e}");
+        std::process::exit(1);
+    });
+    println!(
+        "stamped {} pages -> {out} ({:.1} KB in {:.1} ms)",
+        doc.pages.count(),
+        bytes.len() as f64 / 1024.0,
+        t.elapsed().as_secs_f64() * 1e3
+    );
+}
+
+fn cmd_pdf2md(args: &[String]) {
+    let inp = &args[0];
+    let t = Instant::now();
+    let doc = Document::open(inp).unwrap_or_else(|e| {
+        eprintln!("corpeti pdf2md: {inp}: {e}");
+        std::process::exit(1);
+    });
+    let md = extract_pdf_to_markdown(&doc, &Cancel::default());
+    if let Some(out) = args.get(1) {
+        std::fs::write(out, &md).unwrap_or_else(|e| {
+            eprintln!("corpeti pdf2md: {out}: {e}");
+            std::process::exit(1);
+        });
+        println!("extracted {} pages -> {out} ({} bytes in {:.1} ms)", doc.pages.count(), md.len(), t.elapsed().as_secs_f64() * 1e3);
+    } else {
+        let _ = std::io::stdout().write_all(md.as_bytes());
+    }
+}
+
+fn cmd_diff(args: &[String]) {
+    let (a, b) = (&args[0], &args[1]);
+    let t = Instant::now();
+    let doc_a = Document::open(a).unwrap_or_else(|e| {
+        eprintln!("corpeti diff: {a}: {e}");
+        std::process::exit(1);
+    });
+    let doc_b = Document::open(b).unwrap_or_else(|e| {
+        eprintln!("corpeti diff: {b}: {e}");
+        std::process::exit(1);
+    });
+    let sum = diff_documents_text(&doc_a, &doc_b, &Cancel::default());
+    println!(
+        "{} of {} pages differ (+{} / -{} lines) in {:.1} ms",
+        sum.changed_pages.len(),
+        sum.total_pages,
+        sum.total_added,
+        sum.total_removed,
+        t.elapsed().as_secs_f64() * 1e3
+    );
+    for &p in &sum.changed_pages {
+        let pd = &sum.per_page[p];
+        println!("--- Page {} (+{} / -{}) ---", p + 1, pd.added, pd.removed);
+        for l in &pd.lines {
+            match l {
+                corpeti_core::diff::DiffLine::Removed(s) => println!("- {s}"),
+                corpeti_core::diff::DiffLine::Added(s) => println!("+ {s}"),
+                corpeti_core::diff::DiffLine::Same(_) => {}
+            }
+        }
     }
 }

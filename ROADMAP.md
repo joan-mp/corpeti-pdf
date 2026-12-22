@@ -41,20 +41,20 @@ A living checklist for Corpeti PDF & Markdown — designed to keep the UI calm a
 
 ## 3. Privacy, Redaction & Security *(Acrobat Pro / iLovePDF Pro)*
 
-- [ ] **True Permanent Redaction**: permanently remove underlying text glyphs, vector paths, and raster pixels under redacted regions (not just a black box overlay)
-- [ ] **Metadata Inspector & Scrubber**: inspect and strip Author, Producer, XMP history, and embedded image EXIF/GPS metadata
-- [ ] **Protect PDF**: encrypt with AES-256 (R6) password and permission flags (`corpeti protect`)
-- [ ] **Unlock PDF**: save an unencrypted copy of a password-protected PDF once unlocked
+- [x] **True Permanent Redaction**: permanently remove underlying text glyphs, vector paths, and raster pixels under redacted regions (not just a black box overlay)
+- [x] **Metadata Inspector & Scrubber**: inspect and strip Author, Producer, XMP history, and embedded image EXIF/GPS metadata
+- [x] **Protect PDF**: encrypt with AES-256 (R6) password and permission flags (`corpeti protect`)
+- [x] **Unlock PDF**: save an unencrypted copy of a password-protected PDF once unlocked (`corpeti unlock`)
 
 ---
 
 ## 4. Optimization, Watermarks & Conversion
 
-- [ ] **Compress / Optimize PDF**: recompress streams, deduplicate shared fonts/images/objects, and optionally downsample oversized raster scans (`corpeti compress`)
-- [ ] **Markdown → PDF Export**: export any Markdown + LaTeX document directly to a crisp vector PDF (reusing the native Markdown & math layout engine)
-- [ ] **PDF → Markdown Extraction**: reconstruct headings, bold/italic, paragraphs, and tables from a PDF into editable Markdown
-- [ ] **Watermarks, Page Numbers & Headers/Footers**: stamp custom text/opacity/angle watermarks or `"Page X of Y"` numbering across pages
-- [ ] **Visual & Text PDF Diff**: compare two PDF versions side-by-side or with pixel-overlay highlighting of added, removed, and moved content
+- [x] **Compress / Optimize PDF**: recompress streams, deduplicate shared fonts/images/objects, and optionally downsample oversized raster scans (`corpeti compress`)
+- [x] **Markdown → PDF Export**: export any Markdown + LaTeX document directly to a crisp searchable PDF (reusing the native Markdown & math layout engine)
+- [x] **PDF → Markdown Extraction**: reconstruct headings, bold/italic, paragraphs, and tables from a PDF into editable Markdown (`corpeti pdf2md` & Document Studio)
+- [x] **Watermarks, Page Numbers & Headers/Footers**: stamp custom text/opacity/angle watermarks or `"Page X of Y"` numbering across pages (`corpeti stamp` & live-preview Document Studio)
+- [x] **Visual & Text PDF Diff**: compare two PDF versions side-by-side or with pixel-overlay highlighting of added, removed, and moved content (`corpeti diff` & interactive Diff View)
 
 ---
 

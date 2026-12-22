@@ -1830,6 +1830,151 @@ impl MdLayout {
 
         f.over(&p.pix, (pane.x * k).round() as i32, (pane.y * k).round() as i32);
     }
+
+    /// Compute clean vertical page breaks that avoid slicing text lines, math formulas, or images in half.
+    pub fn compute_page_breaks(&self, page_h: f32) -> Vec<f32> {
+        let mut breaks = vec![0.0f32];
+        let mut y = 0.0f32;
+        while y + page_h < self.total_h - 4.0 {
+            let mut cut = y + page_h;
+            for cmd in &self.cmds {
+                if matches!(cmd, DrawCmd::Rect { .. } | DrawCmd::StrokeRect { .. }) {
+                    continue;
+                }
+                let (c0, c1) = cmd.y_bounds();
+                if c0 < cut && c1 > cut && c0 > y + page_h * 0.28 {
+                    cut = cut.min((c0 - 3.0).max(y + 40.0));
+                }
+            }
+            if cut <= y + 20.0 {
+                cut = y + page_h;
+            }
+            breaks.push(cut);
+            y = cut;
+        }
+        breaks.push(self.total_h);
+        breaks
+    }
+
+    /// Render a white-paper print slice `[y_start, y_start + clip.h]` onto `p` and return
+    /// `(invisible_pdf_text_ops, uri_links)` in PDF page user-space (origin bottom-left).
+    pub fn draw_print_slice(
+        &self,
+        p: &mut Painter,
+        clip: Area,
+        y_start: f32,
+        page_h: f32,
+    ) -> (String, Vec<(f64, f64, f64, f64, String)>) {
+        use std::fmt::Write as _;
+        let y_end = y_start + clip.h;
+        let map_c = crate::md_pdf::print_color;
+        let mut pdf_text = String::new();
+
+        for cmd in &self.cmds {
+            let (c0, c1) = cmd.y_bounds();
+            if c1 < y_start || c0 > y_end {
+                continue;
+            }
+            match cmd {
+                DrawCmd::Rect { area, radius, color, alpha } => {
+                    let top = area.y.max(y_start);
+                    let bot = (area.y + area.h).min(y_end);
+                    if bot > top {
+                        let a = Area::new(clip.x + area.x, clip.y + top - y_start, area.w, bot - top);
+                        p.rect(a, *radius, map_c(*color), *alpha);
+                    }
+                }
+                DrawCmd::StrokeRect { area, radius, width, color, alpha } => {
+                    let top = area.y.max(y_start);
+                    let bot = (area.y + area.h).min(y_end);
+                    if bot > top {
+                        let a = Area::new(clip.x + area.x, clip.y + top - y_start, area.w, bot - top);
+                        p.stroke_rect(a, *radius, *width, map_c(*color), *alpha);
+                    }
+                }
+                DrawCmd::Check { area, color } => {
+                    if area.y >= y_start - 1.0 && area.y + area.h <= y_end + 1.0 {
+                        let a = Area::new(clip.x + area.x, clip.y + area.y - y_start, area.w, area.h);
+                        p.check(a, map_c(*color));
+                    }
+                }
+                DrawCmd::Image { area, pix } => {
+                    let a = Area::new(clip.x + area.x, clip.y + area.y - y_start, area.w, area.h);
+                    p.draw_pixmap(pix, a);
+                }
+                DrawCmd::Badge { area, label, bg, fg } => {
+                    if area.y >= y_start - 1.0 && area.y + area.h <= y_end + 1.0 {
+                        draw_badge_pill(p, clip.x + area.x, clip.y + area.y - y_start, area.h, label, *bg, *fg);
+                    }
+                }
+                DrawCmd::Math { x, y_base, color, box_, .. } => {
+                    let sx = clip.x + *x;
+                    let sy = clip.y + *y_base - y_start;
+                    box_.draw(p, sx, sy, map_c(*color));
+                }
+                DrawCmd::Run(r) => {
+                    if c0 < y_start - 2.0 || c1 > y_end + 2.0 {
+                        continue;
+                    }
+                    let sx = clip.x + r.x;
+                    let sy = clip.y + r.y_base - y_start;
+                    let col = map_c(r.color);
+                    if r.kbd_bg {
+                        let ka = Area::new(sx - 4.0, sy - r.size * 0.86, r.w + 8.0, r.size * 1.20);
+                        p.rect(ka, 4.0, [240, 242, 246], 1.0);
+                        p.stroke_rect(ka, 4.0, 0.9, [196, 202, 212], 1.0);
+                    } else if r.code_bg {
+                        p.rect(Area::new(sx - 3.5, sy - r.size * 0.84, r.w + 7.0, r.size * 1.16), 4.0, [238, 241, 246], 1.0);
+                    } else if r.mark_bg {
+                        p.rect(Area::new(sx - 2.0, sy - r.size * 0.84, r.w + 4.0, r.size * 1.16), 3.0, [255, 240, 178], 1.0);
+                    }
+                    p.text_styled(r.style, &r.text, sx, sy, r.size, col);
+                    if r.underline {
+                        p.rect(Area::new(sx, sy + 2.0, r.w, 0.9), 0.0, col, 0.65);
+                    }
+                    if r.strike {
+                        p.rect(Area::new(sx, sy - r.size * 0.30, r.w, 1.0), 0.0, col, 0.80);
+                    }
+                    // Emit invisible searchable PDF text at the exact baseline
+                    let pdf_y = (page_h - sy) as f64;
+                    let mut esc = String::with_capacity(r.text.len() + 2);
+                    esc.push('(');
+                    for ch in r.text.chars() {
+                        match ch {
+                            '\\' => esc.push_str("\\\\"),
+                            '(' => esc.push_str("\\("),
+                            ')' => esc.push_str("\\)"),
+                            c if (c as u32) >= 0x20 && (c as u32) <= 0x7E => esc.push(c),
+                            _ => esc.push(' '),
+                        }
+                    }
+                    esc.push(')');
+                    let _ = writeln!(pdf_text, "BT /F1 {:.2} Tf 1 0 0 1 {:.2} {:.2} Tm {esc} Tj ET", r.size, sx, pdf_y);
+                }
+            }
+        }
+
+        // Collect clickable URI links falling within this page slice
+        let mut uri_links = Vec::new();
+        for l in &self.links {
+            if !l.target.starts_with("http://") && !l.target.starts_with("https://") && !l.target.starts_with("mailto:") {
+                continue;
+            }
+            if l.rect.y + l.rect.h < y_start || l.rect.y > y_end {
+                continue;
+            }
+            let x0 = (clip.x + l.rect.x) as f64;
+            let x1 = (clip.x + l.rect.x + l.rect.w) as f64;
+            let top = clip.y + (l.rect.y - y_start).max(0.0);
+            let bot = clip.y + (l.rect.y + l.rect.h - y_start).min(clip.h);
+            let y0 = (page_h - bot).max(0.0) as f64;
+            let y1 = (page_h - top).min(page_h) as f64;
+            if y1 > y0 && x1 > x0 {
+                uri_links.push((x0, y0, x1, y1, l.target.clone()));
+            }
+        }
+        (pdf_text, uri_links)
+    }
 }
 
 struct Builder<'a> {
