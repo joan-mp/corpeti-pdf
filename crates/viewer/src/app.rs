@@ -13,7 +13,8 @@ use crate::md_media::ImageStore;
 use crate::paint::*;
 use crate::pinch::Pinch;
 use crate::pool::{
-    classify_dest_name, classify_link_text, Boxes, Key as Part, PageEntry, Pool, PreviewReq, RefKind, Shot, Thumb,
+    classify_dest_name, classify_link_text, Boxes, Key as Part, PageEntry, PageSource, Pool, PreviewReq, RefKind, Shot,
+    Thumb,
 };
 use crate::recent::{Recent, Seen};
 use crate::view::{Fit, Placed, Spot, Spread, View};
@@ -1250,20 +1251,26 @@ impl App {
 
     pub fn save_pdf(&mut self, save_as: bool) {
         let Some(b) = &self.book else { return };
-        if !save_as && b.dirty {
+        let is_djvu = b.doc.is_none();
+        if !save_as && !is_djvu && b.dirty {
             let path = b.path.clone();
             self.write_pdf_to(path);
             return;
         }
         let tell = self.tell.clone();
-        let suggested = b.path.clone();
+        let suggested = if is_djvu {
+            let stem = b.path.file_stem().and_then(|s| s.to_str()).unwrap_or("document");
+            b.path.with_file_name(format!("{stem}_annotated.pdf"))
+        } else {
+            b.path.clone()
+        };
         std::thread::spawn(move || {
             let mut c = std::process::Command::new("zenity");
             c.args([
                 "--file-selection",
                 "--save",
                 "--confirm-overwrite",
-                "--title=Save PDF",
+                if is_djvu { "--title=Export Annotated PDF" } else { "--title=Save PDF" },
                 "--file-filter=PDF documents | *.pdf *.PDF",
                 "--file-filter=All files | *",
             ]);
@@ -1282,16 +1289,15 @@ impl App {
             b.annot.commit_form_edit();
         }
         let Some(b) = &self.book else { return };
-        if b.doc.is_none() {
-            self.show_toast("DjVu documents are read-only");
-            return;
-        }
         let specs: Vec<PageSpec> = b
             .pages
             .iter()
             .enumerate()
             .filter_map(|(vpage, e)| {
-                let mut spec = PageSpec::rotated(e.doc.clone()?, e.page, e.rotate_delta);
+                let mut spec = match &e.source {
+                    PageSource::Pdf(doc) => PageSpec::rotated(doc.clone(), e.page, e.rotate_delta),
+                    PageSource::Djvu(dj) => PageSpec::rotated(dj.page_as_pdf_doc(e.page)?, 0, e.rotate_delta),
+                };
                 if let Some(anns) = b.annot.per_page.get(&vpage) {
                     spec.annotations = anns.clone();
                 }
@@ -1303,6 +1309,10 @@ impl App {
                 Some(spec)
             })
             .collect();
+        if specs.is_empty() {
+            self.show_toast("Nothing to save");
+            return;
+        }
         let bytes = match build_pdf(&specs) {
             Ok(bytes) => bytes,
             Err(e) => {
@@ -1914,7 +1924,7 @@ impl App {
         right(Button::Close, 36.0, 2.0);
         right(Button::Maximize, 36.0, 2.0);
         right(Button::Minimize, 36.0, 14.0);
-        if let Some(b) = &self.book {
+        if self.book.is_some() {
             if w > 470.0 {
                 right(Button::ZoomIn, 32.0, 0.0);
                 right(Button::Percent, 54.0, 0.0);
@@ -1923,9 +1933,7 @@ impl App {
                 if w > 640.0 {
                     right(Button::Spread, 34.0, 2.0);
                     right(Button::SplitPdf, 34.0, 2.0);
-                    if b.doc.is_some() {
-                        right(Button::Annotate, 34.0, 4.0);
-                    }
+                    right(Button::Annotate, 34.0, 4.0);
                 }
                 right(Button::Find, 36.0, 0.0);
             }
@@ -3684,18 +3692,14 @@ impl App {
             }
             Button::Annotate => {
                 let toggled = if let Some(b) = &mut self.book {
-                    if b.doc.is_some() {
-                        b.annot.open = !b.annot.open;
-                        if !b.annot.open {
-                            b.annot.tool = AnnotTool::Select;
-                            b.annot.placing_sig = None;
-                            b.annot.commit_note_edit();
-                            b.annot.commit_form_edit();
-                        }
-                        true
-                    } else {
-                        false
+                    b.annot.open = !b.annot.open;
+                    if !b.annot.open {
+                        b.annot.tool = AnnotTool::Select;
+                        b.annot.placing_sig = None;
+                        b.annot.commit_note_edit();
+                        b.annot.commit_form_edit();
                     }
+                    true
                 } else {
                     false
                 };
@@ -3860,7 +3864,7 @@ impl App {
                 "f" => return self.open_find(),
                 "s" if self.md.is_some() => return self.save_markdown(self.shift),
                 "s" if self.book.is_some() => return self.save_pdf(self.shift),
-                "a" if self.shift && self.book.as_ref().is_some_and(|b| b.doc.is_some()) => {
+                "a" if self.shift && self.book.is_some() => {
                     return self.click(Button::Annotate);
                 }
                 "2" if self.shift && self.book.is_some() => return self.cycle_spread(),
@@ -4715,63 +4719,58 @@ impl App {
                 });
                 let has_forms = b.annot.form_fields.get(&p.page).is_some_and(|v| !v.is_empty());
                 if has_anns || has_draft || has_forms {
-                    if let Some(entry) = b.pages.get(p.page) {
-                        if let Some(doc) = &entry.doc {
-                            if let Ok(page_obj) = doc.pages.page(doc, entry.page) {
-                                let rot = (page_obj.rotate + entry.rotate_delta).rem_euclid(360);
-                                let clip_area = Area::new(
-                                    on[0] as f32 / k,
-                                    on[1] as f32 / k,
-                                    on[2] as f32 / k,
-                                    on[3] as f32 / k,
-                                );
-                                let mut painter = Painter::new(clip_area, k, fonts);
-                                if has_forms {
-                                    let fields = &b.annot.form_fields[&p.page];
-                                    annot_ui::draw_page_forms(
-                                        &mut painter,
-                                        p.page,
-                                        p,
-                                        page_obj.crop_box,
-                                        rot,
-                                        *a,
-                                        k,
-                                        fields,
-                                        &b.annot.form_values,
-                                        b.annot.active_form.as_ref(),
-                                        pointer,
-                                    );
-                                }
-                                if has_anns || has_draft {
-                                    let anns = b.annot.per_page.get(&p.page).map_or(&[][..], Vec::as_slice);
-                                    let sel_idx = b.annot.selected.filter(|(sp, _)| *sp == p.page).map(|(_, i)| i);
-                                    let edit_ft_idx = b
-                                        .annot
-                                        .note_edit
-                                        .as_ref()
-                                        .filter(|e| e.kind == NoteEditKind::FreeText && e.page == p.page)
-                                        .map(|e| e.index);
-                                    let page_draft = if has_draft { b.annot.draft.as_ref() } else { None };
-                                    annot_ui::draw_page_annotations(
-                                        &mut painter,
-                                        p,
-                                        page_obj.crop_box,
-                                        rot,
-                                        *a,
-                                        k,
-                                        (*scale as f32) / k,
-                                        anns,
-                                        sel_idx,
-                                        edit_ft_idx,
-                                        page_draft,
-                                        b.annot.tool,
-                                        b.annot.color(),
-                                        b.annot.stroke_width,
-                                    );
-                                }
-                                f.over(&painter.pix, on[0], on[1]);
-                            }
+                    if let Some((crop_box, rot)) = b.pages.get(p.page).and_then(|e| e.page_box_and_rot()) {
+                        let clip_area = Area::new(
+                            on[0] as f32 / k,
+                            on[1] as f32 / k,
+                            on[2] as f32 / k,
+                            on[3] as f32 / k,
+                        );
+                        let mut painter = Painter::new(clip_area, k, fonts);
+                        if has_forms {
+                            let fields = &b.annot.form_fields[&p.page];
+                            annot_ui::draw_page_forms(
+                                &mut painter,
+                                p.page,
+                                p,
+                                crop_box,
+                                rot,
+                                *a,
+                                k,
+                                fields,
+                                &b.annot.form_values,
+                                b.annot.active_form.as_ref(),
+                                pointer,
+                            );
                         }
+                        if has_anns || has_draft {
+                            let anns = b.annot.per_page.get(&p.page).map_or(&[][..], Vec::as_slice);
+                            let sel_idx = b.annot.selected.filter(|(sp, _)| *sp == p.page).map(|(_, i)| i);
+                            let edit_ft_idx = b
+                                .annot
+                                .note_edit
+                                .as_ref()
+                                .filter(|e| e.kind == NoteEditKind::FreeText && e.page == p.page)
+                                .map(|e| e.index);
+                            let page_draft = if has_draft { b.annot.draft.as_ref() } else { None };
+                            annot_ui::draw_page_annotations(
+                                &mut painter,
+                                p,
+                                crop_box,
+                                rot,
+                                *a,
+                                k,
+                                (*scale as f32) / k,
+                                anns,
+                                sel_idx,
+                                edit_ft_idx,
+                                page_draft,
+                                b.annot.tool,
+                                b.annot.color(),
+                                b.annot.stroke_width,
+                            );
+                        }
+                        f.over(&painter.pix, on[0], on[1]);
                     }
                 }
             }
@@ -5713,12 +5712,9 @@ impl App {
             return None;
         }
         let placed = vis.into_iter().find(|p| px >= p.x && py >= p.y && px < p.x + p.w && py < p.y + p.h)?;
-        let entry = b.pages.get(placed.page)?;
-        let doc = entry.doc.as_ref()?;
-        let page_obj = doc.pages.page(doc, entry.page).ok()?;
-        let rot = (page_obj.rotate + entry.rotate_delta).rem_euclid(360);
-        let pt = annot_ui::screen_to_page_pt(&placed, page_obj.crop_box, rot, pane, self.k, x, y);
-        Some((placed.page, placed, page_obj.crop_box, rot, pane, pt))
+        let (crop_box, rot) = b.pages.get(placed.page)?.page_box_and_rot()?;
+        let pt = annot_ui::screen_to_page_pt(&placed, crop_box, rot, pane, self.k, x, y);
+        Some((placed.page, placed, crop_box, rot, pane, pt))
     }
 
     fn pdf_page_screen_info(&self, target_page: usize) -> Option<(Placed, corpeti_core::geom::Rect, i32, [i32; 4])> {
@@ -5738,17 +5734,14 @@ impl App {
         }
         for (pane, vis) in candidates {
             if let Some(placed) = vis.into_iter().find(|p| p.page == target_page) {
-                let entry = b.pages.get(placed.page)?;
-                let doc = entry.doc.as_ref()?;
-                let page_obj = doc.pages.page(doc, entry.page).ok()?;
-                let rot = (page_obj.rotate + entry.rotate_delta).rem_euclid(360);
-                return Some((placed, page_obj.crop_box, rot, pane));
+                let (crop_box, rot) = b.pages.get(placed.page)?.page_box_and_rot()?;
+                return Some((placed, crop_box, rot, pane));
             }
         }
         None
     }
 
-    /// Apply Highlight / Underline / StrikeOut directly onto the currently selected PDF text.
+    /// Apply Highlight / Underline / StrikeOut directly onto the currently selected PDF/DjVu text.
     /// Returns `true` if text was selected and marked up.
     fn apply_selection_markup(&mut self, tool: AnnotTool) -> bool {
         let Some((from, to)) = self.selected() else { return false };
@@ -5758,17 +5751,18 @@ impl App {
         let mut last_created = None;
         b.annot.push_undo();
         for page in from.0..=to.0 {
-            let (Some(ptxt), Some(entry)) = (b.pool.text(page), b.pages.get(page)) else { continue };
-            let Some(doc) = &entry.doc else { continue };
-            let Ok(page_obj) = doc.pages.page(doc, entry.page) else { continue };
-            let rot = (page_obj.rotate + entry.rotate_delta).rem_euclid(360);
+            let (Some(ptxt), Some((crop_box, rot))) =
+                (b.pool.text(page), b.pages.get(page).and_then(|e| e.page_box_and_rot()))
+            else {
+                continue;
+            };
             let a = if page == from.0 { from.1 } else { 0 };
             let z = if page == to.0 { to.1.min(ptxt.chars.len()) } else { ptxt.chars.len() };
             if a >= z {
                 continue;
             }
             let boxes = ptxt.boxes(a..z);
-            let quads = annot_ui::text_boxes_to_quads(&boxes, page_obj.crop_box, rot);
+            let quads = annot_ui::text_boxes_to_quads(&boxes, crop_box, rot);
             if quads.is_empty() {
                 continue;
             }
@@ -6107,7 +6101,7 @@ impl App {
     }
 
     fn try_annot_or_form_press(&mut self, x: f32, y: f32) -> bool {
-        if self.book.as_ref().is_none_or(|b| b.doc.is_none()) {
+        if self.book.as_ref().is_none_or(|b| b.pages.is_empty()) {
             return false;
         }
         // Commit any open inline note/form edit first
@@ -6493,48 +6487,44 @@ impl App {
                         start.1.max(end.1),
                     );
                     if r.width() > 3.0 || r.height() > 3.0 {
-                        // Snap to real PDF PageText glyph quads inside the drag region when available
+                        // Snap to real PDF/DjVu PageText glyph quads inside the drag region when available
                         let mut quads = Vec::new();
-                        if let (Some(ptxt), Some(entry)) = (b.pool.text(page), b.pages.get(page)) {
-                            if let Some(doc) = &entry.doc {
-                                if let Ok(page_obj) = doc.pages.page(doc, entry.page) {
-                                    let rot = (page_obj.rotate + entry.rotate_delta).rem_euclid(360);
-                                    let crop = page_obj.crop_box;
-                                    let (pw, ph) = if rot.rem_euclid(180) == 90 {
-                                        (crop.height(), crop.width())
-                                    } else {
-                                        (crop.width(), crop.height())
-                                    };
-                                    let to_disp = |ux: f64, uy: f64| -> (f32, f32) {
-                                        let u = (ux - crop.x0) / crop.width().max(1e-3);
-                                        let v = (uy - crop.y0) / crop.height().max(1e-3);
-                                        let (nx, ny) = match rot.rem_euclid(360) {
-                                            90 => (1.0 - v, 1.0 - u),
-                                            180 => (1.0 - u, v),
-                                            270 => (v, u),
-                                            _ => (u, 1.0 - v),
-                                        };
-                                        ((nx * pw) as f32, (ny * ph) as f32)
-                                    };
-                                    let (p0x, p0y) = to_disp(r.x0, r.y0);
-                                    let (p1x, p1y) = to_disp(r.x1, r.y1);
-                                    let (dl, dt, dr, db) = (p0x.min(p1x), p0y.min(p1y), p0x.max(p1x), p0y.max(p1y));
-                                    let mut first = None;
-                                    let mut last = None;
-                                    for (i, ch) in ptxt.chars.iter().enumerate() {
-                                        let [cl, ct, cr, cb] = ch.rect;
-                                        if cr >= dl && cl <= dr && cb >= dt && ct <= db {
-                                            if first.is_none() {
-                                                first = Some(i);
-                                            }
-                                            last = Some(i + 1);
-                                        }
+                        if let (Some(ptxt), Some((crop, rot))) =
+                            (b.pool.text(page), b.pages.get(page).and_then(|e| e.page_box_and_rot()))
+                        {
+                            let (pw, ph) = if rot.rem_euclid(180) == 90 {
+                                (crop.height(), crop.width())
+                            } else {
+                                (crop.width(), crop.height())
+                            };
+                            let to_disp = |ux: f64, uy: f64| -> (f32, f32) {
+                                let u = (ux - crop.x0) / crop.width().max(1e-3);
+                                let v = (uy - crop.y0) / crop.height().max(1e-3);
+                                let (nx, ny) = match rot.rem_euclid(360) {
+                                    90 => (1.0 - v, 1.0 - u),
+                                    180 => (1.0 - u, v),
+                                    270 => (v, u),
+                                    _ => (u, 1.0 - v),
+                                };
+                                ((nx * pw) as f32, (ny * ph) as f32)
+                            };
+                            let (p0x, p0y) = to_disp(r.x0, r.y0);
+                            let (p1x, p1y) = to_disp(r.x1, r.y1);
+                            let (dl, dt, dr, db) = (p0x.min(p1x), p0y.min(p1y), p0x.max(p1x), p0y.max(p1y));
+                            let mut first = None;
+                            let mut last = None;
+                            for (i, ch) in ptxt.chars.iter().enumerate() {
+                                let [cl, ct, cr, cb] = ch.rect;
+                                if cr >= dl && cl <= dr && cb >= dt && ct <= db {
+                                    if first.is_none() {
+                                        first = Some(i);
                                     }
-                                    if let (Some(a), Some(z)) = (first, last) {
-                                        let boxes = ptxt.boxes(a..z);
-                                        quads = annot_ui::text_boxes_to_quads(&boxes, crop, rot);
-                                    }
+                                    last = Some(i + 1);
                                 }
+                            }
+                            if let (Some(a), Some(z)) = (first, last) {
+                                let boxes = ptxt.boxes(a..z);
+                                quads = annot_ui::text_boxes_to_quads(&boxes, crop, rot);
                             }
                         }
                         if quads.is_empty() {

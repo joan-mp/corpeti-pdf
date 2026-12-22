@@ -423,6 +423,24 @@ impl DjvuDoc {
         }
     }
 
+    /// Rasterize a DjVu page at ~150 DPI into an in-memory 1-page PDF `Document` so annotated
+    /// or reorganized DjVu documents can be exported/saved as standard PDFs.
+    pub fn page_as_pdf_doc(&self, page: usize) -> Option<Arc<corpeti_core::Document>> {
+        let (pw, ph) = self.page_size_pt(page);
+        let max_dim = pw.max(ph).max(1.0);
+        let scale = (150.0f64 / 72.0).min(2200.0 / max_dim).max(0.5);
+        let w = (pw * scale).round().max(1.0) as i32;
+        let h = (ph * scale).round().max(1.0) as i32;
+        let (px, (rw, rh)) = self.render_page(page, scale, [0, 0, w, h], 0)?;
+        let mut rgb = Vec::with_capacity(px.len() * 3);
+        for &c in &px {
+            rgb.push(((c >> 16) & 0xff) as u8);
+            rgb.push(((c >> 8) & 0xff) as u8);
+            rgb.push((c & 0xff) as u8);
+        }
+        corpeti_core::edit::pdf_from_rgb_image(pw, ph, rw as u32, rh as u32, &rgb).ok()
+    }
+
     /// Extract bookmark outline tree from the DjVu document.
     pub fn outline(&self) -> Vec<DjvuOutline> {
         let inner = self.inner.lock();
@@ -591,6 +609,18 @@ unsafe fn parse_outline_entry(api: &DjvuApi, item: MiniExp, level: usize, out: &
     }
 }
 
+unsafe fn node_box(api: &DjvuApi, exp: MiniExp) -> Option<(&'static str, i64, i64, i64, i64)> {
+    if (api.miniexp_length)(exp) < 6 {
+        return None;
+    }
+    let kind = miniexp_sym(api, (api.miniexp_nth)(0, exp)).unwrap_or("");
+    let xmin = miniexp_int((api.miniexp_nth)(1, exp))?;
+    let ymin = miniexp_int((api.miniexp_nth)(2, exp))?;
+    let xmax = miniexp_int((api.miniexp_nth)(3, exp))?;
+    let ymax = miniexp_int((api.miniexp_nth)(4, exp))?;
+    Some((kind, xmin, ymin, xmax, ymax))
+}
+
 unsafe fn walk_text_exp(
     api: &DjvuApi,
     exp: MiniExp,
@@ -635,10 +665,49 @@ unsafe fn walk_text_exp(
         }
         return;
     }
-    let is_line = matches!(kind, "line" | "para" | "region");
-    let before = out.chars.len();
+
+    // Collect children and normalize their visual reading order (many DjVu OCR/text layers store
+    // lines bottom-to-top in DjVu's bottom-left coordinate space, which would invert multi-line selection).
+    let mut children: Vec<(MiniExp, &'static str, i64, i64, i64, i64)> = Vec::with_capacity((len - 5).max(0) as usize);
     for i in 5..len {
         let child = (api.miniexp_nth)(i, exp);
+        if let Some((ck, x0, y0, x1, y1)) = node_box(api, child) {
+            children.push((child, ck, x0, y0, x1, y1));
+        }
+    }
+    if kind == "line" || (!children.is_empty() && children.iter().all(|c| c.1 == "column")) {
+        // Words within a line (and columns within a page) read left-to-right.
+        children.sort_by_key(|c| (c.2, -c.5));
+    } else if children.len() > 1 {
+        // Lines/paragraphs/regions read top-to-bottom (higher DjVu y = closer to top of page).
+        children.sort_by_key(|c| (-(c.3 + c.5), c.2));
+        // Within any visually overlapping horizontal row, sort left-to-right.
+        let mut i = 0;
+        while i < children.len() {
+            let mut j = i + 1;
+            let (mut row_y0, mut row_y1) = (children[i].3, children[i].5);
+            while j < children.len() {
+                let (cy0, cy1) = (children[j].3, children[j].5);
+                let overlap = row_y1.min(cy1) - row_y0.max(cy0);
+                let min_h = (row_y1 - row_y0).min(cy1 - cy0).max(1);
+                if overlap * 2 > min_h {
+                    row_y0 = row_y0.min(cy0);
+                    row_y1 = row_y1.max(cy1);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if j - i > 1 {
+                children[i..j].sort_by_key(|c| c.2);
+            }
+            i = j;
+        }
+    }
+
+    let is_line = matches!(kind, "line" | "para" | "region");
+    let before = out.chars.len();
+    for (child, ..) in children {
         walk_text_exp(api, child, page_h_pt, sx, sy, out, line_no);
     }
     if is_line && out.chars.len() > before {
@@ -718,9 +787,35 @@ mod tests {
         assert_eq!((fw, fh), (144, 192));
         assert_eq!(px.len(), (fw * fh) as usize);
         let pt = doc.page_text(0);
+        let pdf_doc = doc.page_as_pdf_doc(0).expect("DjVu page should export to 1-page PDF");
+        assert_eq!(pdf_doc.pages.count(), 1);
         drop(doc);
         let _ = std::fs::remove_file(&p);
         assert!(pt.text.contains("Hello") && pt.text.contains("DjVu"), "text was: {:?}", pt.text);
         assert!(!pt.chars.is_empty());
+
+        // If the real multi-page Wikimedia DjVu sample is present, verify its bottom-up OCR lines
+        // are normalized to strict top-to-bottom visual reading order (fixes backwards multi-line selection).
+        let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/example_3pages.djvu");
+        if sample.exists() {
+            let sdoc = DjvuDoc::open(&sample).expect("open example_3pages.djvu");
+            let p2 = sdoc.page_text(sdoc.page_count() - 1);
+            let mut prev_line = None;
+            let mut prev_top = -1.0f32;
+            for ch in &p2.chars {
+                if prev_line != Some(ch.line) {
+                    assert!(
+                        ch.rect[1] + 2.0 >= prev_top,
+                        "DjVu lines must be in top-to-bottom order: line {} top={} < prev_top={}",
+                        ch.line,
+                        ch.rect[1],
+                        prev_top
+                    );
+                    prev_line = Some(ch.line);
+                    prev_top = ch.rect[1];
+                }
+            }
+            assert!(prev_line.unwrap_or(0) >= 10, "expected multi-line page text on final page");
+        }
     }
 }

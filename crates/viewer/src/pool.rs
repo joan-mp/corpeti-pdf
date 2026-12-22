@@ -67,6 +67,20 @@ impl PageEntry {
             }
         }
     }
+
+    /// Unrotated page user-space crop box and effective display rotation (works for both PDF and DjVu).
+    pub fn page_box_and_rot(&self) -> Option<(corpeti_core::geom::Rect, i32)> {
+        match &self.source {
+            PageSource::Pdf(doc) => {
+                let p = doc.pages.page(doc, self.page).ok()?;
+                Some((p.crop_box, (p.rotate + self.rotate_delta).rem_euclid(360)))
+            }
+            PageSource::Djvu(djvu) => {
+                let (w, h) = djvu.page_size_pt(self.page);
+                Some((corpeti_core::geom::Rect::new(0.0, 0.0, w, h), self.rotate_delta.rem_euclid(360)))
+            }
+        }
+    }
 }
 
 /// Semantic kind of an internal PDF cross-reference, used to frame hover previews intelligently.

@@ -910,6 +910,63 @@ fn write_string(out: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
+/// Build an in-memory 1-page PDF `Document` wrapping a raw 24-bit RGB image at `(w_pt, h_pt)`.
+/// Used to export annotated/edited DjVu pages into standard PDF documents cleanly.
+pub fn pdf_from_rgb_image(
+    w_pt: f64,
+    h_pt: f64,
+    img_w: u32,
+    img_h: u32,
+    rgb: &[u8],
+) -> Result<Arc<Document>> {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(rgb)?;
+    let comp = enc.finish()?;
+
+    let content = format!("q {w_pt:.3} 0 0 {h_pt:.3} 0 0 cm /Im0 Do Q");
+    let mut out = Vec::with_capacity(comp.len() + 1024);
+    out.extend_from_slice(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n");
+    let mut offs = vec![0usize; 6];
+
+    offs[1] = out.len();
+    out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    offs[2] = out.len();
+    out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n");
+    offs[3] = out.len();
+    out.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w_pt:.3} {h_pt:.3}] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>\nendobj\n"
+        )
+        .as_bytes(),
+    );
+    offs[4] = out.len();
+    out.extend_from_slice(
+        format!("4 0 obj\n<< /Length {} >>\nstream\n{content}\nendstream\nendobj\n", content.len()).as_bytes(),
+    );
+    offs[5] = out.len();
+    out.extend_from_slice(
+        format!(
+            "5 0 obj\n<< /Type /XObject /Subtype /Image /Width {img_w} /Height {img_h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+            comp.len()
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(&comp);
+    out.extend_from_slice(b"\nendstream\nendobj\n");
+
+    let xref = out.len();
+    out.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+    for &o in &offs[1..] {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+    Document::from_bytes(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
