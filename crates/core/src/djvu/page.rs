@@ -36,7 +36,11 @@ impl Page {
             Some(Picture { bits: fax(first(&[b"Smmr"])?)?, ..Default::default() })
         };
         let paper = || wavelets(&[b"BG44", b"PM44", b"BM44"]).or_else(|| photo(first(&[b"BGjp"])?));
-        let (mask, paper) = rayon::join(mask, paper);
+        let (mask, paper) = std::thread::scope(|s| {
+            let mask = s.spawn(mask);
+            let paper = paper();
+            (mask.join().ok().flatten(), paper)
+        });
         let mut ink = Ink::Plain([0; 3]);
         let mut bits = None;
         if let Some(m) = mask {
@@ -51,6 +55,17 @@ impl Page {
             bits = Some(m.bits);
         }
         Some(Page { info, mask: bits, ink, paper })
+    }
+
+    /// About how many bytes it takes.
+    pub(super) fn size(&self) -> usize {
+        let bits = |b: &Bits| b.words.len() * 8;
+        let ink = match &self.ink {
+            Ink::Plain(_) => 0,
+            Ink::Each { shapes, blits, .. } => shapes.iter().map(|s| bits(s) + 64).sum::<usize>() + blits.len() * 14,
+            Ink::Picture(p) => p.px.len(),
+        };
+        ink + self.mask.as_ref().map_or(0, bits) + self.paper.as_ref().map_or(0, |p| p.px.len())
     }
 
     /// The part `[x, y, w, h]` of the page drawn `full` pixels large and
@@ -161,7 +176,9 @@ impl Page {
                     s.runs(r, |p, q| across.add(p as f64 + bx, q as f64 + bx, part as f32, &mut cover));
                 }
                 for (o, &c) in out[(row - y) * w..][first..last].iter_mut().zip(&cover[first..last]).filter(|p| *p.1 > 0.0) {
-                    *o = [o[0] + r * c, o[1] + g * c, o[2] + bl * c, o[3] + c];
+                    // The last one is on top.
+                    let under = 1.0 - c.min(1.0);
+                    *o = [o[0] * under + r * c, o[1] * under + g * c, o[2] * under + bl * c, o[3] * under + c];
                 }
             }
         }

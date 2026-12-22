@@ -110,22 +110,22 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    /// Where a rectangle of the page is once the page is turned, in points
-    /// from the top left.
-    fn place(&self, [x0, y0, x1, y1]: [i32; 4]) -> [f32; 4] {
+    /// Left, top, right and bottom of a zone once the page is turned.
+    fn turned(&self, z: &Zone) -> [i32; 4] {
+        let [x0, y0, x1, y1] = z.rect;
         let (w, h) = (self.info.w as i32, self.info.h as i32);
-        let r = match self.info.turns {
+        match self.info.turns {
             0 => [x0, h - y1, x1, h - y0],
             1 => [h - y1, w - x1, h - y0, w - x0],
             2 => [w - x1, y0, w - x0, y1],
             _ => [y0, x0, y1, x1],
-        };
-        r.map(|v| (v as f64 * 72.0 / self.info.dpi as f64) as f32)
+        }
     }
 
     fn words(&mut self, z: &Zone) {
         let Some(words) = self.text.get(z.text.clone()) else { return };
-        let words = words.trim_matches(|c: char| c.is_whitespace() || c.is_control());
+        // What ends columns, regions and paragraphs is no text.
+        let words = words.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\x1d' | '\x1f' | '\0'));
         if words.is_empty() {
             return;
         }
@@ -133,13 +133,13 @@ impl Walk<'_> {
         if !out.text.is_empty() && !out.text.ends_with([' ', '\n']) {
             out.text.push(' ');
         }
-        let [x0, top, x1, bottom] = self.place(z.rect);
+        let [x0, top, x1, bottom] = self.turned(z).map(|v| (v as f64 * 72.0 / self.info.dpi as f64) as f32);
         let out = &mut *self.out;
         let (x1, bottom) = (x1.max(x0 + 1.0), bottom.max(top + 1.0));
         let wide = (x1 - x0) / words.chars().count() as f32;
         for (i, c) in words.chars().enumerate() {
             let at = out.text.len() as u32;
-            out.text.push(if c.is_whitespace() || c.is_control() { ' ' } else { c });
+            out.text.push(if c.is_whitespace() { ' ' } else { c });
             out.chars.push(TextChar { at, line: self.line, rect: [x0 + wide * i as f32, top, x0 + wide * (i + 1) as f32, bottom] });
         }
     }
@@ -149,7 +149,7 @@ impl Walk<'_> {
         if z.kind >= ZoneKind::Word || z.children.is_empty() {
             self.words(z);
         } else {
-            for c in in_order(z) {
+            for c in self.in_order(z) {
                 self.zone(c);
             }
         }
@@ -160,35 +160,40 @@ impl Walk<'_> {
             self.line += 1;
         }
     }
-}
 
-/// What a zone consists of as it is read. Files may have it in any order,
-/// many from the bottom to the top.
-fn in_order(z: &Zone) -> Vec<&Zone> {
-    let mut all: Vec<&Zone> = z.children.iter().collect();
-    if z.kind == ZoneKind::Line || all.iter().all(|c| c.kind == ZoneKind::Column) {
-        all.sort_by_key(|c| (c.rect[0], -c.rect[3]));
-        return all;
-    }
-    all.sort_by_key(|c| (-(c.rect[1] as i64 + c.rect[3] as i64), c.rect[0]));
-    // Those next to each other, from left to right.
-    let mut i = 0;
-    while i < all.len() {
-        let (mut low, mut high) = (all[i].rect[1], all[i].rect[3]);
-        let mut j = i + 1;
-        while let Some(c) = all.get(j) {
-            let (y0, y1) = (c.rect[1], c.rect[3]);
-            let least = (high - low).min(y1 - y0).max(1);
-            if (high.min(y1) - low.max(y0)) * 2 <= least {
-                break;
-            }
-            (low, high) = (low.min(y0), high.max(y1));
-            j += 1;
+    /// What a zone consists of as it is read. Files may have it in any order,
+    /// many from the bottom to the top.
+    fn in_order<'z>(&self, z: &'z Zone) -> Vec<&'z Zone> {
+        let mut all: Vec<([i32; 4], &Zone)> = z.children.iter().map(|c| (self.turned(c), c)).collect();
+        let zones = |all: Vec<([i32; 4], &'z Zone)>| all.into_iter().map(|c| c.1).collect();
+        // A line that is on its side has its words in the order of the file.
+        let [left, top, right, bottom] = self.turned(z);
+        if z.kind == ZoneKind::Line && self.info.turns != 0 && bottom - top > right - left {
+            return zones(all);
         }
-        all[i..j].sort_by_key(|c| c.rect[0]);
-        i = j;
+        if z.kind == ZoneKind::Line || all.iter().all(|c| c.1.kind == ZoneKind::Column) {
+            all.sort_by_key(|(r, _)| (r[0], r[1]));
+            return zones(all);
+        }
+        all.sort_by_key(|(r, _)| (r[1] as i64 + r[3] as i64, r[0]));
+        // Those next to each other, from left to right.
+        let mut i = 0;
+        while i < all.len() {
+            let (mut top, mut bottom) = (all[i].0[1], all[i].0[3]);
+            let mut j = i + 1;
+            while let Some(&([_, y0, _, y1], _)) = all.get(j) {
+                let least = (bottom - top).min(y1 - y0).max(1);
+                if (bottom.min(y1) - top.max(y0)) * 2 <= least {
+                    break;
+                }
+                (top, bottom) = (top.min(y0), bottom.max(y1));
+                j += 1;
+            }
+            all[i..j].sort_by_key(|(r, _)| r[0]);
+            i = j;
+        }
+        zones(all)
     }
-    all
 }
 
 #[cfg(test)]
@@ -245,6 +250,21 @@ mod tests {
         file.extend_from_slice(&(body.len() as u32).to_be_bytes());
         file.extend_from_slice(&body);
         file
+    }
+
+    #[test]
+    fn text_is_in_reading_order_where_the_page_shows_it() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/data/small.djvu");
+        let doc = DjvuDoc::open(&p).expect("opens");
+        // The file has the lower line first.
+        let t = doc.page_text(0);
+        assert_eq!(t.text, "Corpeti reads\nreads reads\n");
+        assert_eq!(t.chars[0].rect.map(|v| (v * 10.0).round()), [72.0, 108.0, 165.0, 324.0]);
+        // Turned to the left, the line goes up.
+        assert_eq!(doc.page_size_pt(1), (100.8, 144.0));
+        let t = doc.page_text(1);
+        assert_eq!(t.text, "Corpeti läuft\n");
+        assert_eq!(t.chars[0].rect[1..].iter().map(|v| (v * 10.0).round()).collect::<Vec<_>>(), [720.0, 139.0, 1368.0]);
     }
 
     #[test]

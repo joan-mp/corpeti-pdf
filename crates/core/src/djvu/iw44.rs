@@ -327,10 +327,12 @@ impl Wavelets {
     }
 
     pub fn pixels(self) -> Pixels {
-        use rayon::prelude::*;
         let (w, h) = (self.w, self.h);
         let half = self.half;
-        let planes: Vec<Vec<i8>> = self.planes.into_par_iter().enumerate().map(|(i, p)| p.picture(w, h, i > 0 && half)).collect();
+        let planes: Vec<Vec<i8>> = std::thread::scope(|s| {
+            let all: Vec<_> = self.planes.into_iter().enumerate().map(|(i, p)| s.spawn(move || p.picture(w, h, i > 0 && half))).collect();
+            all.into_iter().filter_map(|t| t.join().ok()).collect()
+        });
         let mut px = vec![0u8; w * h * 3];
         let out = px.as_chunks_mut::<3>().0.iter_mut();
         if let [y, b, r] = &planes[..] {

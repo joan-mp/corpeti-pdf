@@ -169,14 +169,15 @@ pub struct Document {
     /// Where the other files are.
     dir: Option<PathBuf>,
     outline: Option<Blob>,
-    /// Shapes that pages share, by the file they are in.
-    shapes: Mutex<HashMap<String, Later<Shapes>>>,
+    /// Shapes that pages share, by the file they are in and where.
+    shapes: Mutex<HashMap<(usize, usize), Later<Shapes>>>,
     /// Pages decoded lately, the last one first.
     recent: Mutex<Vec<(usize, Later<Arc<Page>>)>>,
 }
 
-/// Pages that are kept decoded.
-const RECENT: usize = 4;
+/// How many bytes of decoded pages are kept, and how many pages at least.
+const RECENT: usize = 64 << 20;
+const RECENT_PAGES: usize = 2;
 
 impl Document {
     pub fn open(path: impl AsRef<Path>) -> Result<Document> {
@@ -221,9 +222,11 @@ impl Document {
         self.pages.len()
     }
 
-    /// The chunks of a file, those it includes in their place.
-    fn collect(&self, file: usize, depth: usize, out: &mut Vec<(usize, Tag, Blob)>) -> Option<()> {
+    /// The chunks of a file, those it includes in their place. Each file only
+    /// once, or a small one could ask for a lot.
+    fn collect(&self, file: usize, seen: &mut Vec<usize>, out: &mut Vec<(usize, Tag, Blob)>) -> Option<()> {
         let f = self.files.get(file)?;
+        seen.push(file);
         let data = match &f.data {
             Some(d) => d.clone(),
             None => {
@@ -237,8 +240,8 @@ impl Document {
             let part = data.part(r);
             if &tag == b"INCL" {
                 let id = String::from_utf8_lossy(part.bytes()).trim_matches(['\0', '\n', '\r', ' ']).to_string();
-                if let Some(&i) = self.by_id.get(&id).filter(|_| depth < 8 && out.len() < 10_000) {
-                    let _ = self.collect(i, depth + 1, out);
+                if let Some(&i) = self.by_id.get(&id).filter(|i| seen.len() < 64 && !seen.contains(i)) {
+                    let _ = self.collect(i, seen, out);
                 }
             } else {
                 out.push((file, tag, part));
@@ -249,7 +252,7 @@ impl Document {
 
     fn page_chunks(&self, page: usize) -> Option<Vec<(usize, Tag, Blob)>> {
         let mut out = Vec::new();
-        self.collect(*self.pages.get(page)?, 0, &mut out)?;
+        self.collect(*self.pages.get(page)?, &mut Vec::new(), &mut out)?;
         Some(out)
     }
 
@@ -273,22 +276,35 @@ impl Document {
                 None => Later::default(),
             };
             recent.insert(0, (page, slot.clone()));
-            recent.truncate(RECENT);
+            let mut size = 0;
+            let mut n = 0;
+            recent.retain(|r| {
+                n += 1;
+                size += r.1.get().and_then(|p| p.as_ref()).map_or(0, |p| p.size());
+                n <= RECENT_PAGES || size <= RECENT
+            });
             slot
         };
+        // Others wait here for the one who decodes it, which therefore must
+        // not wait for rayon: that could give it one of the others to do.
         slot.get_or_init(|| {
             let all = self.page_chunks(page)?;
             let info = info_of(&all)?;
-            let shared = |tag: &Tag| all.iter().rev().find(|c| &c.1 == tag);
-            let shapes = shared(b"Djbz").and_then(|(file, _, data)| self.shared_shapes(*file, data));
-            Page::read(info, &all, shapes).map(Arc::new)
+            let shared: Vec<_> = all.iter().filter(|c| &c.1 == b"Djbz").collect();
+            Page::read(info, &all, self.shared_shapes(&shared)).map(Arc::new)
         })
         .clone()
     }
 
-    fn shared_shapes(&self, file: usize, data: &Blob) -> Option<Shapes> {
-        let slot = self.shapes.lock().entry(self.files[file].id.clone()).or_default().clone();
-        slot.get_or_init(|| Some(Arc::new(jb2::decode(data.bytes(), None, true)?.shapes))).clone()
+    /// The shapes in the last of these. It may build on those before it.
+    fn shared_shapes(&self, all: &[&(usize, Tag, Blob)]) -> Option<Shapes> {
+        let ((file, _, data), before) = all.split_last()?;
+        let slot = self.shapes.lock().entry((*file, data.at.start)).or_default().clone();
+        slot.get_or_init(|| {
+            let before = if jb2::builds_on_others(data.bytes()) { self.shared_shapes(before) } else { None };
+            Some(Arc::new(jb2::decode(data.bytes(), before.as_ref().map(|s| &s[..]), true)?.shapes))
+        })
+        .clone()
     }
 
     /// The text of a page and how it is laid out.
@@ -540,6 +556,43 @@ mod tests {
         let b: Vec<_> = d.outline().into_iter().map(|b| (b.title, b.level, b.page)).collect();
         let want = [("One", 0, Some(0)), ("Two turned", 1, Some(1)), ("Deep", 2, Some(2)), ("Four", 0, Some(3))];
         assert_eq!(b, want.map(|(t, l, p)| (t.to_string(), l, p)));
+    }
+
+    /// A shape from a dictionary, one from another that builds on it.
+    #[test]
+    fn dictionaries_build_on_others() {
+        let d = Document::from_bytes(include_bytes!("../../tests/data/nested.djvu").to_vec()).expect("opens");
+        let px = d.page(0).expect("page").draw((20, 12), [3, 2, 12, 8], 0);
+        let rows: Vec<String> = px.chunks(12).map(|r| r.iter().map(|&p| if p == 0 { '#' } else { '.' }).collect()).collect();
+        let want = [
+            "####........",
+            "#..#........",
+            "####...#...#",
+            "#.......#.#.",
+            "#........#..",
+            "........#.#.",
+            ".......#...#",
+            ".......#####",
+        ];
+        assert_eq!(rows, want);
+    }
+
+    /// Files that include each other and themselves, again and again.
+    #[test]
+    fn including_in_circles_ends() {
+        let d = Document::from_bytes(include_bytes!("../../tests/data/loop.djvu").to_vec()).expect("opens");
+        assert!(d.page(0).expect("page").draw((20, 12), [0, 0, 20, 12], 0).iter().all(|&p| p == 0xFFFFFF));
+    }
+
+    /// Tiles of one page are asked for at once, by threads of rayon as well.
+    #[test]
+    fn many_can_ask_for_a_page() {
+        use rayon::prelude::*;
+        for _ in 0..50 {
+            let d = small();
+            let n: usize = (0..64).into_par_iter().map(|i| d.page(i % 4).expect("page").draw((40, 30), [0, 0, 40, 30], 0).len()).sum();
+            assert_eq!(n, 64 * 1200);
+        }
     }
 
     /// Damaged files give less, never a crash.

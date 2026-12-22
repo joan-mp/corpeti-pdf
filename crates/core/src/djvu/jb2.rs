@@ -319,6 +319,11 @@ fn tight(b: Bits) -> Bits {
     t
 }
 
+/// Whether it begins by asking for the shapes of another.
+pub fn builds_on_others(data: &[u8]) -> bool {
+    number(&mut Zp::new(data), &mut Number::new(), 0, 11) == 9
+}
+
 /// Decode a picture, or the shapes for others (`dict`): as far as it is good.
 pub fn decode(data: &[u8], shared: Option<&[Arc<Bits>]>, dict: bool) -> Option<Picture> {
     let mut d = Decoder::new(data);
