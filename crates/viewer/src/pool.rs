@@ -69,18 +69,150 @@ impl PageEntry {
     }
 }
 
+/// Semantic kind of an internal PDF cross-reference, used to frame hover previews intelligently.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum RefKind {
+    #[default]
+    General,
+    Figure,
+    Table,
+    Equation,
+    Citation,
+    Section,
+    Footnote,
+}
+
+impl RefKind {
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            RefKind::General => None,
+            RefKind::Figure => Some("Figure"),
+            RefKind::Table => Some("Table"),
+            RefKind::Equation => Some("Equation"),
+            RefKind::Citation => Some("Reference"),
+            RefKind::Section => Some("Section"),
+            RefKind::Footnote => Some("Footnote"),
+        }
+    }
+}
+
+/// Classify a PDF named destination string (e.g. LaTeX hyperref `"figure.1"`, `"cite.foo"`).
+pub fn classify_dest_name(name: &str) -> RefKind {
+    let s = name.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return RefKind::General;
+    }
+    let has_prefix = |ps: &[&str]| ps.iter().any(|p| s.starts_with(p));
+    if has_prefix(&["figure.", "figure:", "figure_", "fig.", "fig:", "fig_", "subfigure.", "diagram.", "listing."])
+        || s.contains(".figure.")
+        || s.starts_with("figure") && s.as_bytes().get(6).is_some_and(|b| b.is_ascii_digit())
+    {
+        RefKind::Figure
+    } else if has_prefix(&["table.", "table:", "table_", "tab.", "tab:", "tab_"])
+        || s.contains(".table.")
+        || s.starts_with("table") && s.as_bytes().get(5).is_some_and(|b| b.is_ascii_digit())
+    {
+        RefKind::Table
+    } else if has_prefix(&["equation.", "equation:", "equation_", "eqn.", "eq.", "eq:", "eq_", "formula.", "ams."])
+        || s.contains(".equation.")
+    {
+        RefKind::Equation
+    } else if has_prefix(&["cite.", "cite:", "bib.", "bib:", "bibitem.", "ref."]) || s.contains("cite.") {
+        RefKind::Citation
+    } else if has_prefix(&["hfootnote.", "footnote.", "fn.", "foot."]) {
+        RefKind::Footnote
+    } else if has_prefix(&[
+        "section.",
+        "subsection.",
+        "subsubsection.",
+        "chapter.",
+        "appendix.",
+        "theorem.",
+        "lemma.",
+        "proposition.",
+        "corollary.",
+        "definition.",
+        "algorithm.",
+        "part.",
+    ]) {
+        RefKind::Section
+    } else {
+        RefKind::General
+    }
+}
+
+/// Classify a hovered link from the text inside the link rect and short prefix text immediately before it.
+pub fn classify_link_text(link_text: &str, left_ctx: &str) -> RefKind {
+    let lt = link_text.trim();
+    let lc = left_ctx.trim_end();
+    let lt_low = lt.to_ascii_lowercase();
+    let ctx_low = format!("{} {}", lc.to_ascii_lowercase(), lt_low);
+
+    let contains_word = |hay: &str, words: &[&str]| {
+        words.iter().any(|w| {
+            hay.match_indices(w).any(|(idx, _)| {
+                let before_ok = idx == 0 || !hay.as_bytes()[idx - 1].is_ascii_alphabetic();
+                let after = idx + w.len();
+                let after_ok = after >= hay.len() || !hay.as_bytes()[after].is_ascii_alphabetic();
+                before_ok && after_ok
+            })
+        })
+    };
+
+    if contains_word(&ctx_low, &["figure", "figures", "fig", "figs", "diagram", "plot", "chart", "scheme"]) {
+        return RefKind::Figure;
+    }
+    if contains_word(&ctx_low, &["table", "tables", "tab", "tabs"]) {
+        return RefKind::Table;
+    }
+    if contains_word(&ctx_low, &["equation", "equations", "eq", "eqs", "eqn", "eqns", "formula"]) {
+        return RefKind::Equation;
+    }
+    if contains_word(&ctx_low, &["footnote", "footnotes"]) {
+        return RefKind::Footnote;
+    }
+    if contains_word(
+        &ctx_low,
+        &["section", "sections", "sec", "chapter", "appendix", "theorem", "lemma", "corollary", "definition", "proposition", "algorithm"],
+    ) {
+        return RefKind::Section;
+    }
+    // Bracketed citations like "[12]", "[1, 2]", or bare number right after '[' / ',' inside brackets
+    if (lt.starts_with('[') && lt.ends_with(']'))
+        || lt_low.contains("et al")
+        || (lt.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '-' || c == ' ')
+            && !lt.is_empty()
+            && lc.rfind('[').is_some_and(|b| lc.rfind(']').is_none_or(|e| b > e)))
+    {
+        return RefKind::Citation;
+    }
+    // Parenthesized equation numbers like "(1)" or "(3.2)" (excluding 4-digit years like "(2017)")
+    if lt.starts_with('(') && lt.ends_with(')') && lt.len() >= 3 && lt.len() <= 7 {
+        let inner = &lt[1..lt.len() - 1];
+        if inner.chars().all(|c| c.is_ascii_digit() || c == '.') && !(inner.len() == 4 && inner.starts_with("19") || inner.starts_with("20")) {
+            return RefKind::Equation;
+        }
+    }
+    RefKind::General
+}
+
 /// High-DPI cropped preview rendered asynchronously for cross-reference hover popups.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct PreviewReq {
     pub page: usize,
-    /// Normalized vertical target inside the page (0.0 = top, 1.0 = bottom).
+    /// Optional normalized horizontal target inside the page (`0..=1000`, `u16::MAX` = unspecified).
+    pub focus_x_milli: u16,
+    /// Normalized vertical target inside the page (0 = top, 1000 = bottom).
     pub focus_y_milli: u16,
+    pub kind: RefKind,
     pub width: u32,
     pub height: u32,
 }
 
 pub struct PreviewShot {
     pub req: PreviewReq,
+    /// Refined semantic reference kind (after optional target-page text analysis).
+    pub kind: RefKind,
     pub w: u32,
     pub h: u32,
     /// Normalized y inside the preview pixmap where the target anchor sits (`0.0..=1.0`).
@@ -1062,7 +1194,219 @@ impl Shared {
             }
         }
     }
+}
 
+#[derive(Clone, Copy, Debug)]
+struct PreviewFrame {
+    kind: RefKind,
+    /// Normalized horizontal crop `[x0, x1]` (`0.0..=1.0`) to trim empty margins / zoom into column.
+    span_x0: f64,
+    span_x1: f64,
+    /// Where `focus_y` should be placed inside the preview viewport (`0.0 = top`, `1.0 = bottom`).
+    anchor_frac: f64,
+}
+
+/// Group `PageText` characters into simple normalized visual lines `(y_center, x0, x1, text)`.
+fn extract_norm_lines(ptxt: &PageText, pw: f64, ph: f64) -> Vec<(f64, f64, f64, String)> {
+    let mut lines: Vec<(f64, f64, f64, String)> = Vec::new();
+    let inv_w = 1.0 / pw.max(1.0);
+    let inv_h = 1.0 / ph.max(1.0);
+    for ch in &ptxt.chars {
+        let Some(c) = ptxt.text.get(ch.at as usize..).and_then(|s| s.chars().next()) else {
+            continue;
+        };
+        let [l, t, r, b] = ch.rect;
+        if !(l.is_finite() && t.is_finite() && r.is_finite() && b.is_finite()) {
+            continue;
+        }
+        let yc = ((t + b) as f64 * 0.5 * inv_h).clamp(0.0, 1.0);
+        let x0 = (l as f64 * inv_w).clamp(0.0, 1.0);
+        let x1 = (r as f64 * inv_w).clamp(0.0, 1.0);
+        let same_line = lines.last().is_some_and(|&(ly, _, lx1, _)| (ly - yc).abs() < 0.011 && x0 >= lx1 - 0.12);
+        if same_line {
+            let last = lines.last_mut().unwrap();
+            if x0 > last.2 + 0.004 && !last.3.ends_with(' ') && c != ' ' {
+                last.3.push(' ');
+            }
+            last.1 = last.1.min(x0);
+            last.2 = last.2.max(x1);
+            last.3.push(c);
+        } else {
+            lines.push((yc, x0, x1, c.to_string()));
+        }
+    }
+    lines
+}
+
+fn starts_with_caption(text: &str, prefixes: &[&str]) -> bool {
+    let low = text.trim_start().to_ascii_lowercase();
+    prefixes.iter().any(|p| {
+        low.starts_with(p)
+            && low.as_bytes().get(p.len()).is_some_and(|b| b.is_ascii_whitespace() || *b == b'.' || b.is_ascii_digit())
+    })
+}
+
+/// Compute smart reference type, horizontal margin/column crop, and vertical anchor placement
+/// from target-page text layout so figures, tables, equations, citations, and sections frame
+/// the actual important content cleanly at readable zoom.
+fn analyze_preview_frame(
+    ptxt: Option<&PageText>,
+    pw: f64,
+    ph: f64,
+    focus_x: Option<f64>,
+    focus_y: f64,
+    initial_kind: RefKind,
+) -> PreviewFrame {
+    let lines = ptxt.map(|t| extract_norm_lines(t, pw, ph)).unwrap_or_default();
+
+    // 1) Page content horizontal bounds (trim outer blank margins) & 2-column detection
+    let mut c_x0 = 1.0f64;
+    let mut c_x1 = 0.0f64;
+    let mut left_col = 0usize;
+    let mut right_col = 0usize;
+    let mut spanning = 0usize;
+    let mut l_x0 = 1.0f64;
+    let mut l_x1 = 0.0f64;
+    let mut r_x0 = 1.0f64;
+    let mut r_x1 = 0.0f64;
+    for &(_, x0, x1, ref s) in &lines {
+        if s.trim().len() < 4 {
+            continue;
+        }
+        c_x0 = c_x0.min(x0);
+        c_x1 = c_x1.max(x1);
+        if x1 <= 0.505 {
+            left_col += 1;
+            l_x0 = l_x0.min(x0);
+            l_x1 = l_x1.max(x1);
+        } else if x0 >= 0.495 {
+            right_col += 1;
+            r_x0 = r_x0.min(x0);
+            r_x1 = r_x1.max(x1);
+        } else if x1 - x0 > 0.30 {
+            spanning += 1;
+        }
+    }
+    let (content_x0, content_x1) = if c_x1 > c_x0 + 0.25 {
+        (c_x0.clamp(0.02, 0.28), c_x1.clamp(0.72, 0.98))
+    } else {
+        (0.08, 0.92)
+    };
+    let is_two_col = left_col >= 8 && right_col >= 8 && (left_col + right_col) > spanning * 2;
+
+    // 2) Refine General kind by inspecting lines right near `focus_y`
+    let mut kind = initial_kind;
+    if kind == RefKind::General {
+        for &(ly, _, x1, ref s) in &lines {
+            if (ly - focus_y).abs() <= 0.045 {
+                let tr = s.trim();
+                if starts_with_caption(tr, &["figure", "fig"]) {
+                    kind = RefKind::Figure;
+                    break;
+                } else if starts_with_caption(tr, &["table", "tab"]) {
+                    kind = RefKind::Table;
+                    break;
+                } else if tr.starts_with('[') && tr.chars().nth(1).is_some_and(|c| c.is_ascii_digit()) {
+                    kind = RefKind::Citation;
+                    break;
+                } else if x1 > 0.72 && tr.ends_with(')') && tr.rfind('(').is_some_and(|i| {
+                    let inner = &tr[i + 1..tr.len() - 1];
+                    !inner.is_empty() && inner.len() <= 5 && inner.chars().all(|c| c.is_ascii_digit() || c == '.')
+                }) {
+                    kind = RefKind::Equation;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 3) Smart vertical anchor (`anchor_frac` = where `focus_y` lands in preview, 0 = top, 1 = bottom)
+    let anchor_frac = match kind {
+        RefKind::Figure => {
+            // Check if a Figure caption sits strictly BELOW `focus_y` (meaning `focus_y` is already at top of float, e.g. hypcap)
+            let caption_below = lines.iter().any(|(ly, _, _, s)| {
+                *ly > focus_y + 0.06 && *ly < focus_y + 0.45 && starts_with_caption(s, &["figure", "fig"])
+            });
+            if caption_below {
+                0.08
+            } else {
+                // Compare long prose lines immediately above vs below `focus_y`.
+                // In standard LaTeX/academic papers, the figure is ABOVE "Figure X: ..." and prose is below -> anchor near bottom (0.85).
+                // Only when prose sits above and the graphic/diagram sits below -> anchor near top (0.14).
+                let prose_above = lines
+                    .iter()
+                    .filter(|(ly, _, _, s)| {
+                        *ly >= focus_y - 0.30
+                            && *ly < focus_y - 0.025
+                            && s.trim().len() >= 42
+                            && !starts_with_caption(s, &["figure", "fig"])
+                    })
+                    .count();
+                let prose_below = lines
+                    .iter()
+                    .filter(|(ly, _, _, s)| {
+                        *ly > focus_y + 0.04
+                            && *ly <= focus_y + 0.32
+                            && s.trim().len() >= 42
+                            && !starts_with_caption(s, &["figure", "fig"])
+                    })
+                    .count();
+                if prose_above >= 2 && prose_above > prose_below + 1 {
+                    0.14
+                } else {
+                    0.86
+                }
+            }
+        }
+        RefKind::Table => {
+            // Tables normally have their caption at the top, rows below; flip only if caption is strictly above `focus_y`.
+            let caption_above = lines.iter().any(|(ly, _, _, s)| {
+                *ly >= focus_y - 0.35 && *ly < focus_y - 0.04 && starts_with_caption(s, &["table", "tab"])
+            });
+            if caption_above { 0.84 } else { 0.12 }
+        }
+        RefKind::Equation => 0.46,
+        RefKind::Citation | RefKind::Footnote => 0.16,
+        RefKind::Section | RefKind::General => 0.14,
+    };
+
+    // 4) Smart horizontal framing (margin-trimmed & column-aware for high readability)
+    let pad = 0.032;
+    let (span_x0, span_x1) = if is_two_col
+        && matches!(kind, RefKind::Citation | RefKind::Section | RefKind::Footnote | RefKind::Equation | RefKind::General)
+        && focus_x.is_some()
+    {
+        let fx = focus_x.unwrap();
+        let (cx0, cx1) = if fx >= 0.48 { (r_x0, r_x1) } else { (l_x0, l_x1) };
+        let x0 = (cx0 - pad).clamp(0.0, 0.52);
+        let x1 = (cx1 + pad).clamp(x0 + 0.44, 1.0);
+        (x0, x1)
+    } else if matches!(kind, RefKind::Figure | RefKind::Table) {
+        // Keep enough horizontal breathing room for full figures/tables while trimming empty page margins.
+        let mut x0 = (content_x0 - 0.055).max(0.02);
+        let mut x1 = (content_x1 + 0.055).min(0.98);
+        if x1 - x0 < 0.78 {
+            let mid = (x0 + x1) * 0.5;
+            x0 = (mid - 0.39).max(0.02);
+            x1 = (x0 + 0.78).min(0.98);
+        }
+        (x0, x1)
+    } else {
+        let mut x0 = (content_x0 - pad).max(0.02);
+        let mut x1 = (content_x1 + pad).min(0.98);
+        // Ensure tight, readable horizontal zoom on single-column pages without cutting text.
+        if x1 - x0 > 0.86 {
+            let mid = focus_x.map_or(0.5, |fx| fx.clamp(0.43, 0.57));
+            x0 = (mid - 0.43).clamp(0.02, 0.12);
+            x1 = (x0 + 0.86).min(0.98);
+        }
+        (x0, x1)
+    };
+
+    PreviewFrame { kind, span_x0, span_x1, anchor_frac }
+}
+
+impl Shared {
     fn render_preview_job(&self, req: PreviewReq, cancel: &Cancel) -> Option<PreviewShot> {
         let entry = self.plan.read().get(req.page)?.clone();
         let (pw, ph) = entry.size_pt();
@@ -1071,32 +1415,45 @@ impl Shared {
         }
         let out_w = req.width.max(32);
         let out_h = req.height.max(32);
-        // Fit page width into the preview card width so text is crisp and readable.
-        let scale = (out_w as f64 / pw).clamp(0.2, 4.0);
+        let focus_x = (req.focus_x_milli <= 1000).then(|| req.focus_x_milli as f64 / 1000.0);
+        let focus_y = (req.focus_y_milli as f64 / 1000.0).clamp(0.0, 1.0);
+
+        let ptxt = self.text_of(req.page, cancel);
+        if let Some(t) = &ptxt {
+            self.state.lock().texts.entry(req.page).or_insert_with(|| t.clone());
+        }
+        let frame = analyze_preview_frame(ptxt.as_deref(), pw, ph, focus_x, focus_y, req.kind);
+
+        let span_w = (frame.span_x1 - frame.span_x0).clamp(0.42, 1.0);
+        let scale = (out_w as f64 / (pw * span_w)).clamp(0.3, 4.5);
         let full_w = (pw * scale).round().max(1.0) as i32;
         let full_h = (ph * scale).round().max(1.0) as i32;
         let crop_w = (out_w as i32).min(full_w).max(1);
         let crop_h = (out_h as i32).min(full_h).max(1);
-        let focus_px = (req.focus_y_milli as f64 / 1000.0).clamp(0.0, 1.0) * full_h as f64;
-        // Place the target anchor ~22% down from the top of the preview card (so context above & below is visible)
+        let max_x = (full_w - crop_w).max(0);
+        let crop_x = (frame.span_x0 * full_w as f64).round().clamp(0.0, max_x as f64) as i32;
+        let focus_px = focus_y * full_h as f64;
         let max_y = (full_h - crop_h).max(0);
-        let crop_y = (focus_px - crop_h as f64 * 0.22).round().clamp(0.0, max_y as f64) as i32;
+        let crop_y = (focus_px - crop_h as f64 * frame.anchor_frac).round().clamp(0.0, max_y as f64) as i32;
         let marker_y = ((focus_px - crop_y as f64) / crop_h.max(1) as f64).clamp(0.0, 1.0) as f32;
 
         let px = match &entry.source {
             PageSource::Pdf(_) => {
                 let (renderer, page) = self.resolve_page(req.page)?;
-                let m = page_matrix(&page, scale).0.then(&Matrix::translate(0.0, -crop_y as f64));
+                let m = page_matrix(&page, scale).0.then(&Matrix::translate(-crop_x as f64, -crop_y as f64));
                 let img = renderer.render_with(&page, m, crop_w as u32, crop_h as u32, cancel)?;
                 img.pixmap.data().as_chunks::<4>().0.iter().map(|p| u32::from_be_bytes(*p) >> 8).collect()
             }
             PageSource::Djvu(dj) => {
-                let (px, _) = dj.render_page(entry.page, scale, [0, crop_y, crop_w, crop_h], entry.rotate_delta)?;
+                let (px, _) = dj.render_page(entry.page, scale, [crop_x, crop_y, crop_w, crop_h], entry.rotate_delta)?;
                 px
             }
         };
-        Some(PreviewShot { req, w: crop_w as u32, h: crop_h as u32, marker_y, px })
+        Some(PreviewShot { req, kind: frame.kind, w: crop_w as u32, h: crop_h as u32, marker_y, px })
     }
+}
+
+impl Shared {
 
     /// Dedicated low-footprint worker that renders cross-reference previews (priority) and sidebar thumbnails.
     fn render_thumbs(&self) {
@@ -1632,5 +1989,53 @@ mod tests {
             s.shots.iter().any(|c| c.shot.key == crop_a),
             "overlapping same-scale crop must stay in hot shots until replacement renders"
         );
+    }
+
+    #[test]
+    fn classifies_reference_kinds_and_frames_figures_above_captions() {
+        assert_eq!(classify_dest_name("figure.1"), RefKind::Figure);
+        assert_eq!(classify_dest_name("table.2"), RefKind::Table);
+        assert_eq!(classify_dest_name("equation.3.1"), RefKind::Equation);
+        assert_eq!(classify_dest_name("cite.hochreiter1997"), RefKind::Citation);
+        assert_eq!(classify_dest_name("Hfootnote.1"), RefKind::Footnote);
+        assert_eq!(classify_dest_name("subsection.3.2"), RefKind::Section);
+
+        assert_eq!(classify_link_text("1", "as shown in Figure "), RefKind::Figure);
+        assert_eq!(classify_link_text("Table 3", "See "), RefKind::Table);
+        assert_eq!(classify_link_text("(2)", "in Eq. "), RefKind::Equation);
+        assert_eq!(classify_link_text("13", "by Hochreiter ["), RefKind::Citation);
+        assert_eq!(classify_link_text("3.2", "discussed in Section "), RefKind::Section);
+
+        // Simulate a LaTeX page: diagram above y=0.50, "Figure 1: ..." at y=0.51, dense prose below y=0.58..0.80
+        let mut text = String::new();
+        let mut chars = Vec::new();
+        let mut add_line = |line_no: u32, y_pt: f32, s: &str| {
+            for (i, c) in s.chars().enumerate() {
+                let at = text.len() as u32;
+                text.push(c);
+                chars.push(corpeti_core::text::TextChar {
+                    at,
+                    line: line_no,
+                    rect: [108.0 + i as f32 * 5.0, y_pt, 113.0 + i as f32 * 5.0, y_pt + 10.0],
+                });
+            }
+            text.push('\n');
+        };
+        add_line(0, 180.0, "Multi-Head"); // short label inside diagram
+        add_line(1, 400.0, "Figure 1: The Transformer - model architecture.");
+        add_line(2, 460.0, "Most competitive neural sequence transduction models have an encoder-decoder structure.");
+        add_line(3, 476.0, "Here, the encoder maps an input sequence of symbol representations to continuous vectors.");
+        add_line(4, 492.0, "Given z, the decoder then generates an output sequence of symbols one element at a time.");
+        let ptxt = PageText { text, chars };
+
+        let fig_frame = analyze_preview_frame(Some(&ptxt), 612.0, 792.0, Some(0.40), 0.507, RefKind::Figure);
+        assert!(fig_frame.anchor_frac > 0.75, "LaTeX figure with caption below should frame UPWARD: {fig_frame:?}");
+        assert!(fig_frame.span_x1 - fig_frame.span_x0 < 0.90, "outer margins should be trimmed for higher zoom: {fig_frame:?}");
+
+        let tab_frame = analyze_preview_frame(Some(&ptxt), 612.0, 792.0, Some(0.20), 0.10, RefKind::Table);
+        assert!(tab_frame.anchor_frac < 0.20, "Table should frame downward from caption: {tab_frame:?}");
+
+        let eq_frame = analyze_preview_frame(Some(&ptxt), 612.0, 792.0, None, 0.50, RefKind::Equation);
+        assert!((eq_frame.anchor_frac - 0.46).abs() < 0.05, "Equation should be vertically centered: {eq_frame:?}");
     }
 }

@@ -12,7 +12,9 @@ use crate::markdown::{self, Block, FindHit, MdLayout};
 use crate::md_media::ImageStore;
 use crate::paint::*;
 use crate::pinch::Pinch;
-use crate::pool::{Boxes, Key as Part, PageEntry, Pool, PreviewReq, Shot, Thumb};
+use crate::pool::{
+    classify_dest_name, classify_link_text, Boxes, Key as Part, PageEntry, Pool, PreviewReq, RefKind, Shot, Thumb,
+};
 use crate::recent::{Recent, Seen};
 use crate::view::{Fit, Placed, Spot, Spread, View};
 use corpeti_core::annot::{existing_notes, form_fields, Annotation, FormKind, FormUpdate, FormValue};
@@ -249,7 +251,9 @@ impl Book {
 #[derive(Clone, Copy, PartialEq)]
 struct XrefHover {
     target_page: usize,
+    focus_x_milli: u16,
     focus_y_milli: u16,
+    kind: RefKind,
     anchor: (f32, f32),
     since: Instant,
 }
@@ -2551,33 +2555,92 @@ impl App {
     }
 
     fn follow(&mut self, t: Target) {
+        self.follow_target(t, None);
+    }
+
+    /// Ctrl+Click on an internal link: jump in the opposite split pane (opening Split View if needed).
+    fn follow_in_other_pane(&mut self, t: Target, clicked_in_split: bool) {
+        self.follow_target(t, Some(!clicked_in_split));
+    }
+
+    /// Follow `t`. When `target_split` is `Some(true)`, opens Split View if closed and jumps the
+    /// secondary (right) pane; when `Some(false)`, jumps the primary (left) pane; when `None`,
+    /// jumps the currently focused pane.
+    fn follow_target(&mut self, t: Target, target_split: Option<bool>) {
         match t {
             Target::Uri(u) => browse(&u),
             Target::Page { index, x, y } => {
-                let Some(b) = &self.book else { return };
-                // Map original doc page index to its current virtual position.
-                let vpage = b.pages.iter().position(|e| e.doc_id == 0 && e.page == index).unwrap_or(index.min(b.pages.len().saturating_sub(1)));
-                let y = y.and_then(|y| {
-                    let e = b.pages.get(vpage)?;
-                    let doc = e.doc.as_ref()?;
-                    let mut p = doc.pages.page(doc, e.page).ok()?;
-                    p.rotate = (p.rotate + e.rotate_delta).rem_euclid(360);
-                    let at = page_matrix(&p, 1.0).0.apply(x.unwrap_or(p.crop_box.x0), y).1 / p.size().1;
-                    (0.0..=1.0).contains(&at).then_some(at)
-                });
+                let (vpage, norm_y) = {
+                    let Some(b) = &self.book else { return };
+                    let vpage = b
+                        .pages
+                        .iter()
+                        .position(|e| e.doc_id == 0 && e.page == index)
+                        .unwrap_or(index.min(b.pages.len().saturating_sub(1)));
+                    let ny = y.and_then(|y| {
+                        let e = b.pages.get(vpage)?;
+                        let doc = e.doc.as_ref()?;
+                        let mut p = doc.pages.page(doc, e.page).ok()?;
+                        p.rotate = (p.rotate + e.rotate_delta).rem_euclid(360);
+                        let at = page_matrix(&p, 1.0).0.apply(x.unwrap_or(p.crop_box.x0), y).1 / p.size().1;
+                        (0.0..=1.0).contains(&at).then_some(at)
+                    });
+                    (vpage, ny)
+                };
                 let above = 24.0 * self.k as f64;
-                self.jump(|v| match y {
-                    Some(y) => {
-                        v.go(Spot { page: vpage, y });
-                        v.scroll(0.0, -above);
+                match target_split {
+                    None => {
+                        self.jump(|v| match norm_y {
+                            Some(y) => {
+                                v.go(Spot { page: vpage, y });
+                                v.scroll(0.0, -above);
+                            }
+                            None => v.go_page(vpage),
+                        });
                     }
-                    None => v.go_page(vpage),
-                });
+                    Some(go_right) => {
+                        self.halt();
+                        self.show_bar();
+                        let mut opened_split = false;
+                        if go_right && self.book.as_ref().is_some_and(|b| b.split_view.is_none()) {
+                            if let Some(b) = &mut self.book {
+                                let sizer = make_plan_sizer(b.plan_arc.clone());
+                                let mut sv = View::new(b.pages.len(), sizer);
+                                sv.fit = b.view.fit;
+                                sv.spread = Spread::Single;
+                                b.split_view = Some(sv);
+                                opened_split = true;
+                            }
+                            self.layout();
+                        }
+                        if let Some(b) = &mut self.book {
+                            let v = if go_right {
+                                b.split_view.as_mut().unwrap_or(&mut b.view)
+                            } else {
+                                &mut b.view
+                            };
+                            match norm_y {
+                                Some(y) => {
+                                    v.go(Spot { page: vpage, y });
+                                    v.scroll(0.0, -above);
+                                }
+                                None => v.go_page(vpage),
+                            }
+                        }
+                        if opened_split {
+                            self.bar_cache = None;
+                        }
+                    }
+                }
             }
         }
     }
 
     fn link_at(&mut self, x: f32, y: f32) -> Option<Link> {
+        self.link_hit_at(x, y).map(|(_, l)| l)
+    }
+
+    fn link_hit_at(&mut self, x: f32, y: f32) -> Option<(usize, Link)> {
         let (left, right) = self.book_panes();
         let b = self.book.as_mut()?;
         let (a, scale, visible) = match right {
@@ -2602,10 +2665,56 @@ impl App {
         let links = b.links.entry(at.page).or_insert_with(|| nav::links(doc, &page));
         let m = page_matrix(&page, scale).0;
         let (u, v) = ((px - at.x) as f64, (py - at.y) as f64);
-        links.iter().rev().find(|l| {
-            let r = m.transform_rect(&l.rect);
-            u >= r.x0 && u <= r.x1 && v >= r.y0 && v <= r.y1
-        }).cloned()
+        let link = links
+            .iter()
+            .rev()
+            .find(|l| {
+                let r = m.transform_rect(&l.rect);
+                u >= r.x0 && u <= r.x1 && v >= r.y0 && v <= r.y1
+            })
+            .cloned()?;
+        Some((at.page, link))
+    }
+
+    /// Extract text inside a link's bounding rect plus a short prefix on the same line for smart reference typing.
+    fn link_source_text(&self, src_page: usize, link: &Link) -> (String, String) {
+        let Some(b) = &self.book else { return (String::new(), String::new()) };
+        let Some(ptxt) = b.pool.text(src_page) else { return (String::new(), String::new()) };
+        let Some(entry) = b.pages.get(src_page) else { return (String::new(), String::new()) };
+        let Some(doc) = &entry.doc else { return (String::new(), String::new()) };
+        let Ok(mut page) = doc.pages.page(doc, entry.page) else { return (String::new(), String::new()) };
+        page.rotate = (page.rotate + entry.rotate_delta).rem_euclid(360);
+        let lr = page_matrix(&page, 1.0).0.transform_rect(&link.rect);
+        let (x0, y0, x1, y1) = (lr.x0 as f32, lr.y0 as f32, lr.x1 as f32, lr.y1 as f32);
+        let mut inside = String::new();
+        let mut first_idx = None;
+        for (i, ch) in ptxt.chars.iter().enumerate() {
+            let [cl, ct, cr, cb] = ch.rect;
+            let cx = (cl + cr) * 0.5;
+            let cy = (ct + cb) * 0.5;
+            if cx >= x0 - 1.5 && cx <= x1 + 1.5 && cy >= y0 - 2.0 && cy <= y1 + 2.0 {
+                if first_idx.is_none() {
+                    first_idx = Some(i);
+                }
+                if let Some(c) = ptxt.text.get(ch.at as usize..).and_then(|s| s.chars().next()) {
+                    inside.push(c);
+                }
+            }
+        }
+        let mut prefix = String::new();
+        if let Some(fi) = first_idx {
+            let start = fi.saturating_sub(24);
+            for ch in &ptxt.chars[start..fi] {
+                let [cl, ct, cr, cb] = ch.rect;
+                let cy = (ct + cb) * 0.5;
+                if cy >= y0 - 4.0 && cy <= y1 + 4.0 && cr <= x0 + 2.0 && x0 - cl < 120.0 {
+                    if let Some(c) = ptxt.text.get(ch.at as usize..).and_then(|s| s.chars().next()) {
+                        prefix.push(c);
+                    }
+                }
+            }
+        }
+        (inside, prefix)
     }
 
     /// Update floating cross-reference hover preview state for internal PDF links.
@@ -2617,36 +2726,57 @@ impl App {
             && !(self.header_shown() && y < HEADER)
             && self.book.as_ref().is_none_or(|b| b.annot.sign_pad.is_none() && b.annot.tool == AnnotTool::Select);
         let found = if valid_area {
-            self.link_at(x, y).and_then(|l| {
+            self.link_hit_at(x, y).and_then(|(src_page, l)| {
                 let b = self.book.as_ref()?;
                 let doc = b.doc.as_ref()?;
                 let Target::Page { index, x: tx, y: ty } = l.target(doc)? else { return None };
+                let mut kind = l.dest_name(doc).map_or(RefKind::General, |n| classify_dest_name(&n));
+                if kind == RefKind::General {
+                    let (lt, pref) = self.link_source_text(src_page, &l);
+                    kind = classify_link_text(&lt, &pref);
+                }
                 let vpage = b
                     .pages
                     .iter()
                     .position(|e| e.doc_id == 0 && e.page == index)
                     .unwrap_or(index.min(b.pages.len().saturating_sub(1)));
-                let focus_y = ty
-                    .and_then(|yy| {
-                        let e = b.pages.get(vpage)?;
+                let (focus_x_milli, focus_y_milli) = b
+                    .pages
+                    .get(vpage)
+                    .and_then(|e| {
                         let d = e.doc.as_ref()?;
                         let mut p = d.pages.page(d, e.page).ok()?;
                         p.rotate = (p.rotate + e.rotate_delta).rem_euclid(360);
-                        let at = page_matrix(&p, 1.0).0.apply(tx.unwrap_or(p.crop_box.x0), yy).1 / p.size().1;
-                        (0.0..=1.0).contains(&at).then_some(at)
+                        let (pw, ph) = p.size();
+                        let mat = page_matrix(&p, 1.0).0;
+                        let px = tx
+                            .map(|xx| {
+                                let ax = mat.apply(xx, ty.unwrap_or(p.crop_box.y1)).0 / pw.max(1.0);
+                                if (0.0..=1.0).contains(&ax) { (ax * 1000.0).round() as u16 } else { u16::MAX }
+                            })
+                            .unwrap_or(u16::MAX);
+                        let py = ty
+                            .map(|yy| {
+                                let ay = mat.apply(tx.unwrap_or(p.crop_box.x0), yy).1 / ph.max(1.0);
+                                if (0.0..=1.0).contains(&ay) { (ay * 1000.0).round() as u16 } else { 0 }
+                            })
+                            .unwrap_or(0);
+                        Some((px, py))
                     })
-                    .unwrap_or(0.0);
-                let milli = (focus_y.clamp(0.0, 1.0) * 1000.0).round() as u16;
-                Some((vpage, milli))
+                    .unwrap_or((u16::MAX, 0));
+                Some((vpage, focus_x_milli, focus_y_milli, kind))
             })
         } else {
             None
         };
         match found {
-            Some((target_page, focus_y_milli)) => {
-                let same = self
-                    .xref_hover
-                    .is_some_and(|h| h.target_page == target_page && h.focus_y_milli == focus_y_milli);
+            Some((target_page, focus_x_milli, focus_y_milli, kind)) => {
+                let same = self.xref_hover.is_some_and(|h| {
+                    h.target_page == target_page
+                        && h.focus_x_milli == focus_x_milli
+                        && h.focus_y_milli == focus_y_milli
+                        && h.kind == kind
+                });
                 if same {
                     if let Some(h) = &mut self.xref_hover {
                         h.anchor = (x, y);
@@ -2654,7 +2784,9 @@ impl App {
                 } else {
                     self.xref_hover = Some(XrefHover {
                         target_page,
+                        focus_x_milli,
                         focus_y_milli,
+                        kind,
                         anchor: (x, y),
                         since: Instant::now(),
                     });
@@ -2667,6 +2799,29 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    fn xref_preview_req(&self, xh: XrefHover) -> PreviewReq {
+        let (w, h) = self.logical();
+        let avail_w = (w - self.side() - 28.0).max(260.0);
+        let avail_h = (h - self.header() - 56.0).max(160.0);
+        let (ideal_w, ideal_h) = match xh.kind {
+            RefKind::Figure => (580.0f32, 380.0f32),
+            RefKind::Table => (580.0, 320.0),
+            RefKind::Equation => (560.0, 230.0),
+            RefKind::Citation | RefKind::Footnote => (560.0, 220.0),
+            RefKind::Section | RefKind::General => (560.0, 300.0),
+        };
+        let lw = ideal_w.min(avail_w * 0.78).clamp(240.0, 620.0);
+        let lh = ideal_h.min(avail_h * 0.64).clamp(150.0, 420.0);
+        PreviewReq {
+            page: xh.target_page,
+            focus_x_milli: xh.focus_x_milli,
+            focus_y_milli: xh.focus_y_milli,
+            kind: xh.kind,
+            width: (lw * self.k).round().clamp(180.0, 1400.0) as u32,
+            height: (lh * self.k).round().clamp(120.0, 960.0) as u32,
         }
     }
 
@@ -3027,7 +3182,12 @@ impl App {
                     if let Some(b) = &self.book {
                         b.pool.want_preview(None);
                     }
-                    self.follow(t);
+                    let in_split = self.pointer_in_split();
+                    if self.ctrl {
+                        self.follow_in_other_pane(t, in_split);
+                    } else {
+                        self.follow(t);
+                    }
                 }
             }
             return;
@@ -3302,7 +3462,12 @@ impl App {
                             }
                         }
                     } else if let Some(t) = target {
+                        let in_split = self.pointer_in_split();
+                    if self.ctrl {
+                        self.follow_in_other_pane(t, in_split);
+                    } else {
                         self.follow(t);
+                    }
                     }
                 }
             }
@@ -4271,17 +4436,14 @@ impl App {
             let delay = if self.eager { Duration::ZERO } else { Duration::from_millis(200) };
             let until = xh.since + delay;
             if now >= until {
-                let req = PreviewReq {
-                    page: xh.target_page,
-                    focus_y_milli: xh.focus_y_milli,
-                    width: (440.0 * self.k).round().clamp(160.0, 960.0) as u32,
-                    height: (248.0 * self.k).round().clamp(100.0, 560.0) as u32,
-                };
-                b.pool.want_preview(Some(req));
+                let req = self.xref_preview_req(xh);
+                if let Some(b) = &self.book {
+                    b.pool.want_preview(Some(req));
+                }
             } else {
                 self.wait(until);
             }
-        } else {
+        } else if let Some(b) = &self.book {
             b.pool.want_preview(None);
         }
 
@@ -6640,17 +6802,12 @@ impl App {
         if now < xh.since + delay {
             return;
         }
-        let req = PreviewReq {
-            page: xh.target_page,
-            focus_y_milli: xh.focus_y_milli,
-            width: (440.0 * self.k).round().clamp(160.0, 960.0) as u32,
-            height: (248.0 * self.k).round().clamp(100.0, 560.0) as u32,
-        };
+        let req = self.xref_preview_req(xh);
         let shot = self.book.as_ref().and_then(|b| b.pool.preview(req));
         let (w, h) = self.logical();
         let hdr_h = 26.0f32;
-        let card_w = shot.as_ref().map_or(440.0, |s| (s.w as f32 / self.k).clamp(240.0, 460.0)) + 2.0;
-        let body_h = shot.as_ref().map_or(248.0, |s| (s.h as f32 / self.k).clamp(110.0, 260.0));
+        let card_w = shot.as_ref().map_or(req.width as f32 / self.k, |s| s.w as f32 / self.k).clamp(240.0, 640.0) + 2.0;
+        let body_h = shot.as_ref().map_or(req.height as f32 / self.k, |s| s.h as f32 / self.k).clamp(120.0, 440.0);
         let card_h = hdr_h + body_h + 2.0;
 
         // Place neatly above or below the hovered link without clipping off the window
@@ -6666,18 +6823,21 @@ impl App {
         };
         let card = Area::new(x, y, card_w, card_h);
 
+        let kind = shot.as_ref().map_or(xh.kind, |s| s.kind);
+        let title = match kind.label() {
+            Some(lbl) => format!("{lbl}  •  Page {}", xh.target_page + 1),
+            None => format!("Page {}", xh.target_page + 1),
+        };
+        let hint = "Click: jump  •  Ctrl+Click: split";
+        let hint_w = self.fonts.width(hint, 10.8);
+
         let mut p = Painter::new(card, self.k, self.fonts);
         p.rect(card, 9.0, EDGE, 0.98);
         p.rect(Area::new(card.x + 1.0, card.y + 1.0, card.w - 2.0, hdr_h), 8.0, BAR, 1.0);
-        p.text_styled(
-            Style::Bold,
-            &format!("Page {}", xh.target_page + 1),
-            card.x + 10.0,
-            card.y + 17.5,
-            11.8,
-            ACCENT,
-        );
-        p.text("•  Click to jump", card.x + 68.0, card.y + 17.5, 11.2, DIM);
+        p.text_styled(Style::Bold, &title, card.x + 10.0, card.y + 17.5, 11.8, ACCENT);
+        if card.w - hint_w - 20.0 > self.fonts.width(&title, 11.8) + 18.0 {
+            p.text(hint, card.x + card.w - hint_w - 10.0, card.y + 17.5, 10.8, DIM);
+        }
         p.rect(Area::new(card.x + 1.0, card.y + hdr_h, card.w - 2.0, 1.0), 0.0, RAISED, 0.95);
         if shot.is_none() {
             let body = Area::new(card.x + 1.0, card.y + 1.0 + hdr_h, card.w - 2.0, body_h);
@@ -7529,5 +7689,47 @@ mod tests {
         assert_eq!(app.book.as_ref().unwrap().view.current(), 5);
         assert_eq!(app.book.as_ref().unwrap().split_view.as_ref().unwrap().current(), 0);
         assert_eq!(app.page_text(), "6 / 6");
+    }
+
+    #[test]
+    fn ctrl_click_reference_jumps_in_opposite_split_pane() {
+        // Page 0 has a Link to Page 2; Page 2 has a Link back to Page 1.
+        let pdf = b"%PDF-1.7\n\
+            1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+            2 0 obj << /Type /Pages /Count 3 /Kids [3 0 R 4 0 R 5 0 R] >> endobj\n\
+            3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Annots [6 0 R] >> endobj\n\
+            4 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] >> endobj\n\
+            5 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Annots [7 0 R] >> endobj\n\
+            6 0 obj << /Type /Annot /Subtype /Link /Rect [50 400 550 750] /Dest [5 0 R /XYZ 100 600 null] >> endobj\n\
+            7 0 obj << /Type /Annot /Subtype /Link /Rect [50 400 550 750] /Dest [4 0 R /XYZ 100 600 null] >> endobj\n";
+        let doc = Document::from_bytes(pdf.to_vec()).unwrap();
+        let mut app = App::new(Arc::new(|_| {}));
+        app.resize(1200, 800, 1.0);
+        app.show(PathBuf::from("links.pdf"), doc);
+        assert!(app.book.as_ref().unwrap().split_view.is_none());
+
+        // 1) Ctrl+Click link on Page 0 in primary pane -> opens Split View and jumps ONLY secondary pane to Page 2!
+        app.set_modifiers(true, false, false);
+        app.point(Some((600.0, 220.0)));
+        app.press(true, false);
+        app.press(false, false);
+        assert!(app.book.as_ref().unwrap().split_view.is_some(), "Ctrl+Click must open Split View");
+        assert_eq!(app.book.as_ref().unwrap().view.current(), 0, "primary pane must stay on Page 0");
+        assert_eq!(
+            app.book.as_ref().unwrap().split_view.as_ref().unwrap().current(),
+            2,
+            "secondary pane must jump to Page 2"
+        );
+
+        // 2) Ctrl+Click link on Page 2 in secondary (right) pane -> jumps ONLY primary (left) pane to Page 1!
+        app.point(Some((900.0, 220.0)));
+        app.press(true, false);
+        app.press(false, false);
+        assert_eq!(app.book.as_ref().unwrap().view.current(), 1, "primary pane must jump to Page 1");
+        assert_eq!(
+            app.book.as_ref().unwrap().split_view.as_ref().unwrap().current(),
+            2,
+            "secondary pane must stay on Page 2"
+        );
     }
 }

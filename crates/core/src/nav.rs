@@ -113,6 +113,22 @@ impl Link {
     pub fn target(&self, doc: &Document) -> Option<Target> {
         target(doc, &self.link)
     }
+
+    /// Raw PDF named destination string (e.g. `"figure.1"`, `"cite.vaswani2017"`), if any.
+    pub fn dest_name(&self, doc: &Document) -> Option<String> {
+        let obj = if let Some(d) = self.link.get("Dest") {
+            doc.resolve(d)
+        } else {
+            let a = doc.resolve(self.link.get("A")?);
+            let a = a.as_dict()?;
+            if doc.resolve(a.get("S")?).as_name()? != b"GoTo" {
+                return None;
+            }
+            doc.resolve(a.get("D")?)
+        };
+        let bytes = obj.as_name().or(obj.as_str_bytes())?;
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    }
 }
 
 fn target(doc: &Document, link: &Dict) -> Option<Target> {
