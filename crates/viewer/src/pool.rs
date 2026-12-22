@@ -471,8 +471,8 @@ impl Pool {
         Pool(s)
     }
 
-    /// Replace the virtual page plan after reorder / rotate / duplicate / delete / merge.
-    /// Keeps source-keyed thumbnails intact so UI updates are instantaneous.
+    /// Replace the virtual page plan after reorder / rotate / duplicate / delete / merge / save.
+    /// Keeps source-keyed thumbnails intact for unchanged `(doc_id, page)` entries.
     pub fn set_plan(&self, entries: Vec<PageEntry>) {
         {
             let mut rends = self.0.renderers.lock();
@@ -497,6 +497,40 @@ impl Pool {
         s.packed.clear();
         s.texts.clear();
         s.costs.clear();
+        s.preview = None;
+        drop(s);
+        self.0.work.notify_all();
+    }
+
+    /// Replace the entire document after saving, dropping old renderers and thumbnails so
+    /// saved changes (watermarks, annotations, forms, redactions) render immediately.
+    pub fn reset_after_save(&self, entries: Vec<PageEntry>) {
+        {
+            let mut rends = self.0.renderers.lock();
+            let mut djvus = self.0.djvus.lock();
+            rends.clear();
+            djvus.clear();
+            for e in &entries {
+                match &e.source {
+                    PageSource::Pdf(doc) => {
+                        rends.entry(e.doc_id).or_insert_with(|| Arc::new(Renderer::new(doc.clone())));
+                    }
+                    PageSource::Djvu(dj) => {
+                        djvus.entry(e.doc_id).or_insert_with(|| dj.clone());
+                    }
+                }
+            }
+        }
+        *self.0.plan.write() = entries;
+        let mut s = self.0.state.lock();
+        for r in &s.running {
+            r.cancel.set();
+        }
+        s.shots.clear();
+        s.packed.clear();
+        s.texts.clear();
+        s.costs.clear();
+        s.thumbs.clear();
         s.preview = None;
         drop(s);
         self.0.work.notify_all();

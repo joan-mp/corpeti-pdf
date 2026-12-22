@@ -1351,6 +1351,9 @@ impl App {
         let Some(b) = &mut self.book else { return };
         let Some(prev) = b.undo.pop() else { return };
         b.redo.push(b.pages.clone());
+        if b.undo.is_empty() {
+            b.pending.stamped = false;
+        }
         let cur = b.view.current().min(prev.len().saturating_sub(1));
         self.apply_page_plan(prev, cur, HashSet::from([cur]), false);
         self.refresh_book_dirty();
@@ -1384,6 +1387,8 @@ impl App {
                 "_redacted"
             } else if b.pending.encrypt.is_some() {
                 "_protected"
+            } else if b.pending.stamped {
+                "_stamped"
             } else if b.pending.optimize.is_some() {
                 "_optimized"
             } else if b.pending.scrub_metadata {
@@ -1486,16 +1491,18 @@ impl App {
                 };
                 if let Ok(doc) = reopened {
                     let cur = self.book.as_ref().map_or(0, |b| b.view.current());
-                    let pages: Vec<PageEntry> = (0..doc.pages.count())
-                        .map(|p| PageEntry::pdf(doc.clone(), 0, p, 0))
-                        .collect();
                     if let Some(b) = &mut self.book {
+                        let doc_id = b.next_doc_id;
+                        b.next_doc_id += 1;
+                        let pages: Vec<PageEntry> = (0..doc.pages.count())
+                            .map(|p| PageEntry::pdf(doc.clone(), doc_id, p, 0))
+                            .collect();
                         b.path = path.clone();
                         b.doc = Some(doc);
                         b.pages = pages.clone();
                         *b.plan_arc.write() = pages.clone();
-                        b.pool.set_plan(pages);
-                        b.next_doc_id = 1;
+                        b.pool.reset_after_save(pages);
+                        b.parts.clear();
                         b.undo.clear();
                         b.redo.clear();
                         b.annot.per_page.clear();
@@ -1510,6 +1517,7 @@ impl App {
                         b.view.go_page(cur.min(b.pages.len().saturating_sub(1)));
                     }
                     self.bar_cache = None;
+                    self.side_cache = None;
                     self.remember();
                     self.recent.save();
                 } else if let Some(b) = &mut self.book {
@@ -8409,13 +8417,14 @@ impl App {
             *b.plan_arc.write() = next_pages.clone();
             b.pool.set_plan(next_pages);
             b.parts.clear();
+            b.pending.stamped = true;
             b.dirty = true;
         }
         self.studio.open = false;
         self.studio.focus = None;
         self.bar_cache = None;
         self.side_cache = None;
-        self.show_toast(format!("Applied stamp to {page_count} pages — click Save when ready"));
+        self.show_toast(format!("Applied stamp to {page_count} pages — use Save → Save As…"));
     }
 
     fn toggle_scrub_metadata_in_memory(&mut self) {
@@ -9498,13 +9507,14 @@ mod tests {
         app.key(&Key::Named(NamedKey::Escape), None);
         assert!(!app.save_menu);
 
-        // 1) Watermark stamp applies in-memory (undoable -> Save remains enabled!)
+        // 1) Watermark stamp applies in-memory and is treated as irreversible -> Save disabled until undone!
         app.studio.wm_text = "DRAFT".into();
         app.apply_stamp_in_memory();
         assert!(app.book.as_ref().unwrap().dirty);
-        assert_eq!(app.save_disabled_reason(), None);
+        assert!(app.save_disabled_reason().unwrap().contains("Watermarks"));
         app.org_undo();
         assert!(!app.book.as_ref().unwrap().dirty);
+        assert_eq!(app.save_disabled_reason(), None);
 
         // 2) Lossless optimization keeps Save enabled; lossy downsample disables Save with reason
         app.studio.apply_preset(tools_ui::OptPreset::Lossless);
@@ -9540,5 +9550,44 @@ mod tests {
         assert_eq!(app.redact.total_count(), 0);
         assert!(app.book.as_ref().unwrap().dirty);
         assert!(app.save_disabled_reason().unwrap().contains("redactions"));
+    }
+
+    #[test]
+    fn save_after_watermark_keeps_watermark_rendered_in_pool() {
+        let pdf = b"%PDF-1.7\n\
+            1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+            2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj\n\
+            3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n\
+            4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n\
+            5 0 obj << /Length 40 >> stream\nBT /F1 18 Tf 72 700 Td (Base Page) Tj ET\nendstream endobj\n";
+        let tmp = std::env::temp_dir().join("corpeti_wm_save_test.pdf");
+        std::fs::write(&tmp, pdf).unwrap();
+        let doc = Document::open(&tmp).unwrap();
+
+        let mut app = App::new(Arc::new(|_| {}));
+        app.resize(1200, 800, 1.0);
+        app.show(tmp.clone(), doc);
+
+        // Apply watermark in memory, then save to destination via write_pdf_to (Save As…)
+        app.studio.wm_text = "CONFIDENTIAL".into();
+        app.apply_stamp_in_memory();
+        assert!(app.save_disabled_reason().is_some());
+        app.write_pdf_to(tmp.clone());
+
+        // Pool must now render/extract text from the newly saved watermarked document (NOT stale doc_id 0!)
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut extracted = String::new();
+        while Instant::now() < deadline {
+            if let Some(t) = app.book.as_ref().unwrap().pool.text(0) {
+                extracted = t.text.clone();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            extracted.contains("CONFIDENTIAL"),
+            "pool must render newly saved watermarked PDF after Ctrl+S, got: {extracted:?}"
+        );
     }
 }

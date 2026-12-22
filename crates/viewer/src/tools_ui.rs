@@ -108,6 +108,8 @@ pub struct PendingOptimize {
 pub struct PendingStudio {
     /// Permanent redactions applied in memory (irreversible!).
     pub redacted: bool,
+    /// Vector watermark / header-footer stamp applied in memory (irreversible once saved!).
+    pub stamped: bool,
     /// Metadata & EXIF scrub staged for write (irreversible!).
     pub scrub_metadata: bool,
     /// AES-256 R6 encryption staged for write (irreversible!).
@@ -121,6 +123,7 @@ pub struct PendingStudio {
 impl PendingStudio {
     pub fn has_any(&self) -> bool {
         self.redacted
+            || self.stamped
             || self.scrub_metadata
             || self.encrypt.is_some()
             || self.unlock
@@ -137,6 +140,9 @@ impl PendingStudio {
         }
         if self.encrypt.is_some() {
             return Some("Encrypting locks the original file — use Save As.");
+        }
+        if self.stamped {
+            return Some("Watermarks & stamps cannot be undone — use Save As.");
         }
         if self.optimize.is_some_and(|o| o.downsample_dpi.is_some()) {
             return Some("Image downsampling is irreversible — use Save As.");
