@@ -30,9 +30,9 @@ cargo build --release -p corpeti-viewer   # GUI: target/release/corpeti-pdf
 cargo build --release -p corpeti          # CLI: target/release/corpeti
 ```
 
-### Windows (untested)
+### Windows (experimental)
 
-The code compiles for Windows, but nobody has run it there yet. With Rust and the Visual Studio C++ build tools:
+It builds on Windows and the automated tests pass there, but nobody has tried the window itself yet. With Rust and the Visual Studio C++ build tools:
 
 ```powershell
 cargo build --release -p corpeti-viewer   # target\release\corpeti-pdf.exe
