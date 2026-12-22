@@ -6435,7 +6435,17 @@ impl App {
             return true;
         }
 
-        // 4) Annotation shortcuts when Annotation toolbar is open (or an annotation is selected)
+        // 4) Cancel any in-progress annotation drag (shape, arrow, ink, markup, move, resize) on Escape
+        if named == Some(NamedKey::Escape) && b.annot.draft.is_some() {
+            let draft = b.annot.draft.take();
+            self.drag = Drag::None;
+            if let Some(AnnotDraft::ResizeRect { .. } | AnnotDraft::MoveAnnot { pushed_undo: true, .. }) = draft {
+                let _ = b.annot.undo();
+                b.dirty = b.annot.has_changes() || !b.undo.is_empty();
+            }
+            return true;
+        }
+        // 5) Annotation shortcuts when Annotation toolbar is open (or an annotation is selected)
         if b.annot.viewing_note.is_some() && named == Some(NamedKey::Escape) {
             b.annot.viewing_note = None;
             return true;
@@ -7299,5 +7309,22 @@ mod tests {
             (new_ratio - orig_ratio).abs() < 1e-4,
             "Shift+Resize must preserve aspect ratio: orig={orig_ratio} new={new_ratio}"
         );
+
+        // 5) Pressing Esc while dragging a shape/arrow/ink discards it instead of placing it
+        let before = app.book.as_ref().unwrap().annot.per_page[&0].len();
+        for tool in [AnnotTool::Rect, AnnotTool::Circle, AnnotTool::Arrow, AnnotTool::Ink] {
+            app.book.as_mut().unwrap().annot.tool = tool;
+            app.point(Some((350.0, 250.0)));
+            app.press(true, false);
+            app.point(Some((500.0, 380.0)));
+            app.key(&Key::Named(NamedKey::Escape), None);
+            app.press(false, false);
+            assert_eq!(
+                app.book.as_ref().unwrap().annot.per_page[&0].len(),
+                before,
+                "pressing Esc while drawing {tool:?} must discard it"
+            );
+            assert!(app.book.as_ref().unwrap().annot.draft.is_none());
+        }
     }
 }
