@@ -107,3 +107,14 @@ Rather than hiding tradeoffs behind one arbitrary weighted average, `PDF-Bench` 
    - *Speed vs Visual Fidelity* (exposes engines that cheat speed by dropping accuracy)
 3. **Full Reproducibility Bundle**:
    - Open-source generator + Docker/Nix harness, pinned dataset manifest with SHA-256 hashes, raw JSONL measurements + hardware telemetry, and automated diff-image galleries for every pixel discrepancy.
+
+## Built so far
+
+`bench/session.py` is the interactive part (B11), for Corpeti only: it drives
+the app itself, without a window, through opening, scrolling 50 pages, 20
+jumps, 20 jumps without waiting, zooming in steps to about 9x and back, a
+pinch and panning at 4x, twice over, at 60 frames a second and 2880x1800. It
+reports how long frames took, what was blank or blurry meanwhile, how long it
+took until all was sharp, and memory at rest after each round. Results are in
+`session_results.json`. Not in it: search, other readers, and handing frames
+to the screen.

@@ -2,6 +2,7 @@
 //!
 //! corpeti-pdf [FILE]
 //! corpeti-pdf --snapshot OUT.ppm WIDTHxHEIGHT@SCALE [FILE] [ACTION...]
+//! corpeti-pdf --session WIDTHxHEIGHT@SCALE FILE
 
 // No console beside the window.
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -27,6 +28,7 @@ mod pinch;
 mod platform;
 mod pool;
 mod recent;
+mod session;
 mod tools_ui;
 mod view;
 
@@ -365,6 +367,7 @@ fn main() {
         }
         Some("--version") => return println!("corpeti-pdf {}", env!("CARGO_PKG_VERSION")),
         Some("--snapshot") => return snapshot(&args[1..]),
+        Some("--session") => return session::run(&args[1..]),
         _ => {}
     }
     let exercise = args.first().is_some_and(|a| a == "--exercise").then(|| {

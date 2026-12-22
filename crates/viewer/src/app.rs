@@ -1923,6 +1923,52 @@ impl App {
         self.book.as_ref().map_or(0.0, |b| b.view.spot().page as f64 + b.view.spot().y)
     }
 
+    /// How many pages the document has.
+    pub fn page_count(&self) -> usize {
+        self.book.as_ref().map_or(0, |b| b.view.count)
+    }
+
+    /// The zoom, in percent.
+    pub fn percent(&self) -> f64 {
+        self.book.as_ref().map_or(0.0, |b| b.view.percent())
+    }
+
+    /// Which parts of the pages in sight had no picture at all and which one
+    /// of another scale, when the window was last drawn: 0 to 1. For
+    /// `--session`; it looks at points of a grid, as `draw_pages` paints.
+    pub fn lacking(&self) -> (f64, f64) {
+        const N: i32 = 12;
+        let Some(b) = self.book.as_ref().filter(|_| self.opening.is_none()) else { return (1.0, 0.0) };
+        let v = &b.view;
+        let (mut all, mut none, mut blurry) = (0.0, 0.0, 0.0);
+        for p in v.visible() {
+            let (x0, y0) = ((-p.x).max(0), (-p.y).max(0));
+            let (w, h) = ((v.w as i32 - p.x).min(p.w) - x0, (v.h as i32 - p.y).min(p.h) - y0);
+            if w <= 0 || h <= 0 {
+                continue;
+            }
+            let point = w as f64 * h as f64 / (N * N) as f64;
+            let best = b.pool.best(p.page, v.scale, [x0, y0, w, h]);
+            let exact = b.pool.exact(p.page, v.scale);
+            // One that can't be drawn is as good as it gets.
+            let failed = best.as_ref().is_some_and(|s| s.px.is_empty());
+            for i in 0..N * N {
+                let (x, y) = (x0 as f64 + (i % N) as f64 * w as f64 / N as f64 + w as f64 / (2 * N) as f64, y0 as f64 + (i / N) as f64 * h as f64 / N as f64 + h as f64 / (2 * N) as f64);
+                let on = |k: &Part| {
+                    let z = v.scale / k.scale;
+                    let r = k.part.map(|c| c as f64 * z);
+                    x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]
+                };
+                all += point;
+                if failed || exact.iter().any(|s| on(&s.key)) {
+                    continue;
+                }
+                *if best.as_ref().is_some_and(|s| on(&s.key)) { &mut blurry } else { &mut none } += point;
+            }
+        }
+        if all == 0.0 { (0.0, 0.0) } else { (none / all, blurry / all) }
+    }
+
     pub fn title(&self) -> String {
         if let Some(b) = &self.book {
             let dot = if b.dirty { " •" } else { "" };
