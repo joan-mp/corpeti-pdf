@@ -762,6 +762,8 @@ impl Planes {
 
     fn add(&mut self, row: &[u8]) {
         for (table, sums) in &mut self.each {
+            // Without these instructions nothing is done before the rest.
+            #[cfg_attr(not(all(target_arch = "x86_64", target_feature = "avx512vbmi", target_feature = "avx512bw")), allow(unused_mut))]
             let mut done = 0;
             #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi", target_feature = "avx512bw"))]
             // SAFETY: the block is only there with these instructions, and

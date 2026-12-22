@@ -9838,6 +9838,7 @@ mod tests {
 
         // A file that was cut off long ago: nothing will come, but what there
         // is can be saved, with every page in its place.
+        let path = dir.join("cut.djvu"); // the other one is still open
         std::fs::write(&path, &sample[..sample.len() / 2]).expect("written");
         assert!(DjvuDoc::open(&path).expect("opened").is_arriving());
         let long_ago = std::time::SystemTime::now() - Duration::from_secs(86400);
@@ -9848,7 +9849,7 @@ mod tests {
         let to = dir.join("rest.pdf");
         app.write_book_to(to.clone());
         assert_eq!(Document::open(&to).expect("opened").pages.count(), 5);
-        std::fs::remove_dir_all(&dir).expect("removed");
+        let _ = std::fs::remove_dir_all(&dir); // Windows keeps what is open
     }
 
     #[test]

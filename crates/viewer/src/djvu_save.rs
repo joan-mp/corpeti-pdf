@@ -220,7 +220,7 @@ mod tests {
         // The page that was a PDF one.
         assert!(apart(&picture(&new, 4), &picture(&d, 3)) < 6.0);
         assert!(new.notes(4).areas.iter().any(|a| a.pin && a.comment == "on a PDF page" && matches!(a.shape, Shape::Text(_))));
-        std::fs::remove_dir_all(&dir).expect("removed");
+        let _ = std::fs::remove_dir_all(&dir); // Windows keeps what is open
     }
 
     #[test]
@@ -262,6 +262,6 @@ mod tests {
             }
         }
         assert!(!d.is_partial());
-        std::fs::remove_dir_all(&dir).expect("removed");
+        let _ = std::fs::remove_dir_all(&dir); // Windows keeps what is open
     }
 }

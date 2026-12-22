@@ -18,6 +18,8 @@ pub fn is_url(s: &str) -> bool {
 /// A download, which ends when this is dropped. Its files go as well.
 pub struct Download {
     pub dir: PathBuf,
+    /// While this is open, the folder is in use.
+    lock: Option<std::fs::File>,
     shared: Arc<Shared>,
 }
 
@@ -34,8 +36,50 @@ impl Drop for Download {
             let _ = c.kill();
             let _ = c.wait();
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
+        self.lock = None;
+        if std::fs::remove_dir_all(&self.dir).is_err() && self.dir.exists() {
+            // Windows keeps files that are still shown. They soon are not; if
+            // the program ends before that, the next download sees to it.
+            let dir = std::mem::take(&mut self.dir);
+            std::thread::spawn(move || {
+                for _ in 0..40 {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if std::fs::remove_dir_all(&dir).is_ok() {
+                        return;
+                    }
+                }
+            });
+        }
     }
+}
+
+/// The file that says that a folder is in use.
+const LOCK: &str = ".in-use";
+
+/// Delete folders that were left behind. Only on Windows does that happen, and
+/// only there can the lock not be deleted while its owner is running.
+#[cfg(windows)]
+fn sweep() {
+    for e in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+        let ours = e.file_name().to_str().and_then(|n| n.strip_prefix("corpeti-")?.split_once('-')).is_some_and(|(a, b)| [a, b].iter().all(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())));
+        // Without a lock it is half deleted, unless it was made just now.
+        let old = || e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|t| t > Duration::from_secs(60)));
+        let free = || match std::fs::remove_file(e.path().join(LOCK)) {
+            Ok(()) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound && old(),
+        };
+        if ours && free() {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+fn lock(dir: &Path) -> Option<std::fs::File> {
+    let mut o = std::fs::File::options();
+    o.write(true).create_new(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut o, 0);
+    o.open(dir.join(LOCK)).ok()
 }
 
 /// The last part of the address as a name for a file.
@@ -89,12 +133,24 @@ impl Shared {
         self.stop.load(Ordering::Relaxed)
     }
 
-    /// Bring files, one after the other, and call `look` now and then.
+    /// Bring files and call `look` now and then.
     fn run(&self, files: &[(String, PathBuf)], mut look: impl FnMut()) -> Result<(), String> {
+        let r = self.curl(files, files.len() > 1, &mut look);
+        match r {
+            // Before 7.66, as on older Windows, it does not know how to bring
+            // several at once.
+            Err((Some(2), _)) if files.len() > 1 => self.curl(files, false, &mut look),
+            r => r,
+        }
+        .map_err(|e| e.1)
+    }
+
+    /// The error comes with the number that curl ended with.
+    fn curl(&self, files: &[(String, PathBuf)], at_once: bool, look: &mut impl FnMut()) -> Result<(), (Option<i32>, String)> {
         let mut c = crate::platform::helper("curl");
         c.args(["--globoff", "--silent", "--show-error", "--fail", "--location", "--max-redirs", "10", "--connect-timeout", "20"]);
         c.args(["--proto", "=http,https", "--proto-redir", "=http,https"]);
-        if files.len() > 1 {
+        if at_once {
             c.args(["--parallel", "--parallel-max", "4"]);
         }
         for (url, to) in files {
@@ -104,17 +160,17 @@ impl Shared {
         {
             let mut slot = self.child.lock();
             if self.stopped() {
-                return Err(String::new());
+                return Err((None, String::new()));
             }
             *slot = Some(c.spawn().map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => "Opening addresses needs the program curl, which isn’t installed.".to_string(),
-                _ => format!("curl: {e}"),
+                std::io::ErrorKind::NotFound => (None, "Opening addresses needs the program curl, which isn’t installed.".to_string()),
+                _ => (None, format!("curl: {e}")),
             })?);
         }
         loop {
             std::thread::sleep(Duration::from_millis(150));
             if self.stopped() {
-                return Err(String::new());
+                return Err((None, String::new()));
             }
             let done = self.child.lock().as_mut().and_then(|c| c.try_wait().ok().flatten());
             look();
@@ -124,7 +180,7 @@ impl Shared {
                     let _ = std::io::Read::read_to_string(&mut std::io::Read::take(e, 2000), &mut said);
                 }
                 let said = said.lines().next().unwrap_or("The download failed.").trim_start_matches("curl: ").to_string();
-                return if status.success() { Ok(()) } else { Err(said) };
+                return if status.success() { Ok(()) } else { Err((status.code(), said)) };
             }
         }
     }
@@ -133,10 +189,12 @@ impl Shared {
 /// Begin to download. DjVu documents open as soon as there is a part of them,
 /// others once they are complete.
 pub fn start(url: &str, seq: u64, tell: Tell) -> Result<(Download, PathBuf), String> {
+    #[cfg(windows)]
+    sweep();
     let dir = new_dir().map_err(|e| format!("Can’t make a folder for it: {e}"))?;
     let path = dir.join(file_name(url));
     let shared = Arc::new(Shared::default());
-    let d = Download { dir: dir.clone(), shared: shared.clone() };
+    let d = Download { dir: dir.clone(), lock: lock(&dir), shared: shared.clone() };
     let (url, to) = (url.to_string(), path.clone());
     let run = move || {
         let mut open: Option<Arc<DjvuDoc>> = None;

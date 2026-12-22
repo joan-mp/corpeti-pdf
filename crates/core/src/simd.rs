@@ -330,6 +330,8 @@ mod imp {
             #[derive(Clone, Copy)]
             #[repr(align(64))]
             pub struct $name(pub(super) [$e; $n]);
+            // Not each of the types needs all of it.
+            #[allow(dead_code)]
             impl $name {
                 #[inline(always)]
                 fn zip(self, o: $name, f: impl Fn($e, $e) -> $e) -> $name {

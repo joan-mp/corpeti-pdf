@@ -32,6 +32,8 @@ mod view;
 
 #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "android"))))]
 mod pinch {
+    /// Only Wayland tells about these; elsewhere none is ever made.
+    #[allow(dead_code)]
     #[derive(Clone, Copy, Debug)]
     pub enum Pinch {
         Begin,

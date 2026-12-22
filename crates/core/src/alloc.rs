@@ -12,6 +12,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 pub struct Large;
 
 /// Blocks from here on.
+#[cfg(target_os = "linux")]
 const FROM: usize = 1 << 20;
 
 #[cfg(target_os = "linux")]
@@ -60,7 +61,10 @@ fn large(l: &Layout) -> bool {
     #[cfg(target_os = "linux")]
     return l.size() >= big::FROM && l.align() <= 4096;
     #[cfg(not(target_os = "linux"))]
-    return false;
+    {
+        let _ = l;
+        false
+    }
 }
 
 // SAFETY: blocks are the system's, of `small` or of `big`, and which they are
