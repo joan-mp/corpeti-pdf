@@ -155,17 +155,189 @@ pub enum NoteEditKind {
     FreeText,
 }
 
+/// Reusable inline text buffer with cursor, selection range, word navigation, and clipboard support.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextBuf {
+    pub text: String,
+    pub cursor: usize,
+    pub anchor: usize,
+}
+
+impl TextBuf {
+    pub fn new(text: String) -> Self {
+        let end = text.len();
+        Self { text, cursor: end, anchor: end }
+    }
+
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let a = self.anchor.min(self.text.len());
+        let b = self.cursor.min(self.text.len());
+        (a != b).then_some((a.min(b), a.max(b)))
+    }
+
+    pub fn selected_text(&self) -> Option<&str> {
+        let (a, b) = self.selection()?;
+        self.text.get(a..b)
+    }
+
+    pub fn select_all(&mut self) {
+        self.anchor = 0;
+        self.cursor = self.text.len();
+    }
+
+    pub fn delete_selection(&mut self) -> bool {
+        let Some((a, b)) = self.selection() else { return false };
+        self.text.replace_range(a..b, "");
+        self.cursor = a;
+        self.anchor = a;
+        true
+    }
+
+    pub fn insert(&mut self, s: &str) {
+        self.delete_selection();
+        let pos = self.cursor.min(self.text.len());
+        self.text.insert_str(pos, s);
+        self.cursor = pos + s.len();
+        self.anchor = self.cursor;
+    }
+
+    fn prev_char(&self, pos: usize) -> usize {
+        self.text[..pos.min(self.text.len())].char_indices().next_back().map_or(0, |(i, _)| i)
+    }
+
+    fn next_char(&self, pos: usize) -> usize {
+        let p = pos.min(self.text.len());
+        self.text[p..].chars().next().map_or(self.text.len(), |c| p + c.len_utf8())
+    }
+
+    fn prev_word(&self, pos: usize) -> usize {
+        let s = &self.text[..pos.min(self.text.len())];
+        let mut idx = s.len();
+        let mut iter = s.char_indices().rev().peekable();
+        while let Some(&(i, c)) = iter.peek() {
+            if c.is_whitespace() {
+                idx = i;
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        while let Some(&(i, c)) = iter.peek() {
+            if !c.is_whitespace() {
+                idx = i;
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        idx
+    }
+
+    fn next_word(&self, pos: usize) -> usize {
+        let start = pos.min(self.text.len());
+        let s = &self.text[start..];
+        let mut off = 0;
+        let mut iter = s.char_indices().peekable();
+        while let Some(&(_, c)) = iter.peek() {
+            if !c.is_whitespace() {
+                off += c.len_utf8();
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        while let Some(&(_, c)) = iter.peek() {
+            if c.is_whitespace() {
+                off += c.len_utf8();
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        start + off
+    }
+
+    pub fn backspace(&mut self, by_word: bool) {
+        if self.delete_selection() {
+            return;
+        }
+        let pos = self.cursor.min(self.text.len());
+        if pos == 0 {
+            return;
+        }
+        let target = if by_word { self.prev_word(pos) } else { self.prev_char(pos) };
+        self.text.replace_range(target..pos, "");
+        self.cursor = target;
+        self.anchor = target;
+    }
+
+    pub fn delete_forward(&mut self, by_word: bool) {
+        if self.delete_selection() {
+            return;
+        }
+        let pos = self.cursor.min(self.text.len());
+        if pos >= self.text.len() {
+            return;
+        }
+        let target = if by_word { self.next_word(pos) } else { self.next_char(pos) };
+        self.text.replace_range(pos..target, "");
+        self.anchor = pos;
+    }
+
+    pub fn move_left(&mut self, shift: bool, by_word: bool) {
+        if !shift {
+            if let Some((a, _)) = self.selection() {
+                self.cursor = a;
+                self.anchor = a;
+                return;
+            }
+        }
+        self.cursor = if by_word { self.prev_word(self.cursor) } else { self.prev_char(self.cursor) };
+        if !shift {
+            self.anchor = self.cursor;
+        }
+    }
+
+    pub fn move_right(&mut self, shift: bool, by_word: bool) {
+        if !shift {
+            if let Some((_, b)) = self.selection() {
+                self.cursor = b;
+                self.anchor = b;
+                return;
+            }
+        }
+        self.cursor = if by_word { self.next_word(self.cursor) } else { self.next_char(self.cursor) };
+        if !shift {
+            self.anchor = self.cursor;
+        }
+    }
+
+    pub fn move_home(&mut self, shift: bool) {
+        self.cursor = 0;
+        if !shift {
+            self.anchor = 0;
+        }
+    }
+
+    pub fn move_end(&mut self, shift: bool) {
+        self.cursor = self.text.len();
+        if !shift {
+            self.anchor = self.cursor;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ActiveNoteEdit {
     pub page: usize,
     pub index: usize,
-    pub text: String,
+    pub buf: TextBuf,
     pub kind: NoteEditKind,
 }
 
 #[derive(Clone)]
 pub enum ActiveFormEdit {
-    Text { page: usize, annot_index: usize, text: String, multiline: bool },
+    Text { page: usize, annot_index: usize, buf: TextBuf, multiline: bool },
     Choice { page: usize, annot_index: usize, options: Vec<String>, selected: String },
 }
 
@@ -301,10 +473,10 @@ impl AnnotState {
                 if let Some(ann) = list.get_mut(ed.index) {
                     match ann {
                         Annotation::StickyNote { text, .. } | Annotation::FreeText { text, .. } => {
-                            *text = ed.text;
+                            *text = ed.buf.text;
                         }
                         Annotation::Highlight { note, .. } => {
-                            *note = ed.text;
+                            *note = ed.buf.text;
                         }
                         _ => {}
                     }
@@ -314,9 +486,9 @@ impl AnnotState {
     }
 
     pub fn commit_form_edit(&mut self) {
-        if let Some(ActiveFormEdit::Text { page, annot_index, text, .. }) = self.active_form.take() {
+        if let Some(ActiveFormEdit::Text { page, annot_index, buf, .. }) = self.active_form.take() {
             self.push_undo();
-            self.form_values.insert((page, annot_index), FormValue::Text(text));
+            self.form_values.insert((page, annot_index), FormValue::Text(buf.text));
         } else {
             self.active_form = None;
         }
@@ -522,7 +694,7 @@ pub fn draw_page_annotations(
     scale_pt_to_logical: f32,
     annots: &[Annotation],
     selected_idx: Option<usize>,
-    editing_freetext_idx: Option<usize>,
+    editing_freetext: Option<(usize, &TextBuf)>,
     draft: Option<&AnnotDraft>,
     tool: AnnotTool,
     draft_color: [f64; 3],
@@ -532,8 +704,8 @@ pub fn draw_page_annotations(
     let map_r = |r: Rect| page_rect_to_area(placed, crop, rot, pane_px, k, r);
 
     for (idx, ann) in annots.iter().enumerate() {
-        let is_editing_ft = editing_freetext_idx == Some(idx);
-        draw_one_annotation(p, ann, &map, &map_r, scale_pt_to_logical, is_editing_ft);
+        let edit_buf = editing_freetext.filter(|(i, _)| *i == idx).map(|(_, b)| b);
+        draw_one_annotation(p, ann, &map, &map_r, scale_pt_to_logical, edit_buf);
         if selected_idx == Some(idx) {
             let a = map_r(ann.bounds());
             let sel_box = Area::new(a.x - 3.0, a.y - 3.0, a.w + 6.0, a.h + 6.0);
@@ -562,7 +734,7 @@ pub fn draw_page_annotations(
                     AnnotTool::StrikeOut => Annotation::StrikeOut { quads: vec![q], color: draft_color, note: String::new() },
                     _ => Annotation::Highlight { quads: vec![q], color: draft_color, opacity: 0.40, note: String::new() },
                 };
-                draw_one_annotation(p, &preview, &map, &map_r, scale_pt_to_logical, false);
+                draw_one_annotation(p, &preview, &map, &map_r, scale_pt_to_logical, None);
             }
             AnnotDraft::Ink { pts, .. } => {
                 let preview = Annotation::Ink {
@@ -571,7 +743,7 @@ pub fn draw_page_annotations(
                     width: stroke_width,
                     opacity: 1.0,
                 };
-                draw_one_annotation(p, &preview, &map, &map_r, scale_pt_to_logical, false);
+                draw_one_annotation(p, &preview, &map, &map_r, scale_pt_to_logical, None);
             }
             AnnotDraft::Shape { from, to, .. } => {
                 let r = Rect::new(from.0.min(to.0), from.1.min(to.1), from.0.max(to.0), from.1.max(to.1));
@@ -580,7 +752,7 @@ pub fn draw_page_annotations(
                     AnnotTool::Circle => Annotation::CircleShape { rect: r, color: draft_color, width: stroke_width, fill: None },
                     _ => Annotation::RectShape { rect: r, color: draft_color, width: stroke_width, fill: None },
                 };
-                draw_one_annotation(p, &preview, &map, &map_r, scale_pt_to_logical, false);
+                draw_one_annotation(p, &preview, &map, &map_r, scale_pt_to_logical, None);
             }
             _ => {}
         }
@@ -593,7 +765,7 @@ fn draw_one_annotation(
     map: &dyn Fn(f64, f64) -> (f32, f32),
     map_r: &dyn Fn(Rect) -> Area,
     scale: f32,
-    is_editing_ft: bool,
+    edit_buf: Option<&TextBuf>,
 ) {
     match ann {
         Annotation::Highlight { quads, color, opacity, note } => {
@@ -665,6 +837,7 @@ fn draw_one_annotation(
         }
         Annotation::FreeText { rect, text, font_size, color, font, bg_color } => {
             let a = map_r(*rect);
+            let is_editing_ft = edit_buf.is_some();
             if let Some(bg) = bg_color {
                 p.rect(a, 3.0, rgb_from_f64(*bg), 0.96);
             } else if is_editing_ft {
@@ -673,17 +846,46 @@ fn draw_one_annotation(
             let rgb = rgb_from_f64(*color);
             let style = freetext_style(*font);
             let fs = (*font_size as f32 * scale).clamp(7.0, 72.0);
-            let shown = if is_editing_ft { format!("{text}|") } else { text.clone() };
+            let line_h = fs * 1.25;
+            let src = edit_buf.map_or(text.as_str(), |b| b.text.as_str());
+            let spans = wrap_lines_with_spans(p.fonts, style, src, fs, (a.w - 8.0).max(24.0));
+            let sel = edit_buf.and_then(TextBuf::selection);
+            let cursor = edit_buf.map(|b| b.cursor);
             let mut y = a.y + fs * 1.08;
-            for line in shown.split('\n') {
-                p.text_styled(style, line, a.x + 4.0, y, fs, rgb);
-                y += fs * 1.25;
+            let mut caret_drawn = false;
+            for (li, &(s0, s1, line)) in spans.iter().enumerate() {
                 if y > a.y + a.h + fs {
                     break;
                 }
+                if let Some((a0, a1)) = sel {
+                    let o0 = a0.max(s0);
+                    let o1 = a1.min(s1);
+                    if o0 < o1 {
+                        let pre = p.fonts.width_styled(style, &src[s0..o0], fs);
+                        let sw = p.fonts.width_styled(style, &src[o0..o1], fs).max(4.0);
+                        p.rect(Area::new(a.x + 4.0 + pre, y - fs * 0.88, sw, fs * 1.12), 2.0, [0x4a, 0x86, 0xd8], 0.36);
+                    }
+                }
+                p.text_styled(style, line, a.x + 4.0, y, fs, rgb);
+                if let Some(c) = cursor {
+                    let is_last = li + 1 == spans.len();
+                    if !caret_drawn
+                        && c >= s0
+                        && (c < s1
+                            || (c == s1
+                                && (is_last
+                                    || src.as_bytes().get(c) == Some(&b'\n')
+                                    || spans.get(li + 1).is_some_and(|n| n.0 > c))))
+                    {
+                        let cx = a.x + 4.0 + p.fonts.width_styled(style, &src[s0..c.min(s1)], fs);
+                        p.rect(Area::new(cx + 0.5, y - fs * 0.85, 1.5, fs * 1.05), 0.0, ACCENT, 1.0);
+                        caret_drawn = true;
+                    }
+                }
+                y += line_h;
             }
-            if text.is_empty() && is_editing_ft {
-                p.text_styled(style, "Type text…", a.x + 12.0, a.y + fs * 1.08, fs, [0x88, 0x8a, 0x92]);
+            if src.is_empty() && is_editing_ft {
+                p.text_styled(style, "Type text…", a.x + 10.0, a.y + fs * 1.08, fs, [0x88, 0x8a, 0x92]);
             }
         }
         Annotation::Ink { strokes, color, width, opacity } => {
@@ -789,13 +991,73 @@ pub fn draw_page_forms(
             p.stroke_rect(a, 2.0, 1.2, [0x4a, 0x86, 0xd8], 0.65);
         }
 
-        if let Some(ActiveFormEdit::Text { page: fp, annot_index, text, multiline }) = active_form {
+        if let Some(ActiveFormEdit::Text { page: fp, annot_index, buf, multiline }) = active_form {
             if *fp == page && *annot_index == f.annot_index {
-                let fs = (a.h * 0.62).clamp(9.0, 15.0);
-                let y = if *multiline { a.y + fs * 1.15 } else { a.y + (a.h + fs * 0.72) * 0.5 };
-                let shown = format!("{text}|");
-                let elided = p.fonts.elide(&shown, fs, (a.w - 6.0).max(16.0));
-                p.text(&elided, a.x + 3.0, y, fs, [0x12, 0x13, 0x16]);
+                let fs = if *multiline { 12.0f32.min(a.h * 0.35).max(9.0) } else { (a.h * 0.62).clamp(9.0, 15.0) };
+                let sel = buf.selection();
+                let src = buf.text.as_str();
+                if *multiline {
+                    let line_h = fs * 1.28;
+                    let spans = wrap_lines_with_spans(p.fonts, Style::Regular, src, fs, (a.w - 8.0).max(24.0));
+                    let mut y = a.y + fs * 1.15;
+                    let mut caret_drawn = false;
+                    for (li, &(s0, s1, line)) in spans.iter().enumerate() {
+                        if y > a.y + a.h - 2.0 {
+                            break;
+                        }
+                        if let Some((a0, a1)) = sel {
+                            let o0 = a0.max(s0);
+                            let o1 = a1.min(s1);
+                            if o0 < o1 {
+                                let pre = p.fonts.width(&src[s0..o0], fs);
+                                let sw = p.fonts.width(&src[o0..o1], fs).max(4.0);
+                                p.rect(Area::new(a.x + 4.0 + pre, y - fs * 0.88, sw, fs * 1.12), 2.0, [0x4a, 0x86, 0xd8], 0.34);
+                            }
+                        }
+                        p.text(line, a.x + 4.0, y, fs, [0x12, 0x13, 0x16]);
+                        let is_last = li + 1 == spans.len();
+                        let c = buf.cursor;
+                        if !caret_drawn
+                            && c >= s0
+                            && (c < s1
+                                || (c == s1
+                                    && (is_last
+                                        || src.as_bytes().get(c) == Some(&b'\n')
+                                        || spans.get(li + 1).is_some_and(|n| n.0 > c))))
+                        {
+                            let cx = a.x + 4.0 + p.fonts.width(&src[s0..c.min(s1)], fs);
+                            p.rect(Area::new(cx + 0.5, y - fs * 0.85, 1.5, fs * 1.05), 0.0, ACCENT, 1.0);
+                            caret_drawn = true;
+                        }
+                        y += line_h;
+                    }
+                } else {
+                    let y = a.y + (a.h + fs * 0.72) * 0.5;
+                    let max_w = (a.w - 8.0).max(16.0);
+                    let mut start = 0usize;
+                    while start < buf.cursor && p.fonts.width(&src[start..buf.cursor], fs) > max_w {
+                        start += src[start..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    let mut end = start;
+                    for (off, ch) in src[start..].char_indices() {
+                        if p.fonts.width(&src[start..start + off + ch.len_utf8()], fs) > max_w {
+                            break;
+                        }
+                        end = start + off + ch.len_utf8();
+                    }
+                    if let Some((a0, a1)) = sel {
+                        let o0 = a0.max(start);
+                        let o1 = a1.min(end);
+                        if o0 < o1 {
+                            let pre = p.fonts.width(&src[start..o0], fs);
+                            let sw = p.fonts.width(&src[o0..o1], fs).max(4.0);
+                            p.rect(Area::new(a.x + 4.0 + pre, y - fs * 0.88, sw, fs * 1.12), 2.0, [0x4a, 0x86, 0xd8], 0.34);
+                        }
+                    }
+                    p.text(&src[start..end], a.x + 4.0, y, fs, [0x12, 0x13, 0x16]);
+                    let cx = a.x + 4.0 + p.fonts.width(&src[start..buf.cursor.clamp(start, end)], fs);
+                    p.rect(Area::new(cx + 0.5, y - fs * 0.85, 1.5, fs * 1.05), 0.0, ACCENT, 1.0);
+                }
                 continue;
             }
         }
@@ -1293,6 +1555,160 @@ pub fn draw_text_ctx_menu(
 
 // ------------------------------------------------------------ Note & Dropdown Popups
 
+/// Word-wrap `text` using exact rendered glyph widths, returning `(byte_start, byte_end, slice)`
+/// for every visual line so selection highlights and carets map cleanly onto wrapped lines.
+pub fn wrap_lines_with_spans<'a>(
+    fonts: &Fonts,
+    style: Style,
+    text: &'a str,
+    size: f32,
+    max_w: f32,
+) -> Vec<(usize, usize, &'a str)> {
+    let max_w = max_w.max(size * 2.0);
+    let mut out = Vec::new();
+    let mut base = 0usize;
+    for raw in text.split('\n') {
+        if raw.is_empty() {
+            out.push((base, base, ""));
+            base += 1;
+            continue;
+        }
+        let mut line_start = 0usize;
+        let mut line_end = 0usize;
+        let mut line_w = 0.0f32;
+        let mut i = 0usize;
+        let bytes = raw.as_bytes();
+        while i < raw.len() {
+            let start = i;
+            let is_ws = bytes[i].is_ascii_whitespace();
+            while i < raw.len() && bytes[i].is_ascii_whitespace() == is_ws {
+                i += raw[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            let tok = &raw[start..i];
+            let tok_w = fonts.width_styled(style, tok, size);
+            if line_end > line_start && line_w + tok_w > max_w {
+                if is_ws {
+                    out.push((base + line_start, base + line_end, &raw[line_start..line_end]));
+                    line_start = i;
+                    line_end = i;
+                    line_w = 0.0;
+                    continue;
+                }
+                let trimmed = raw[line_start..line_end].trim_end();
+                out.push((base + line_start, base + line_start + trimmed.len(), trimmed));
+                line_start = start;
+                line_end = start;
+                line_w = 0.0;
+            }
+            if tok_w <= max_w {
+                line_end = i;
+                line_w += tok_w;
+            } else {
+                for (rel, ch) in tok.char_indices() {
+                    let cw = fonts.char_width(style, ch, size);
+                    let abs = start + rel;
+                    if line_end > line_start && line_w + cw > max_w {
+                        out.push((base + line_start, base + line_end, &raw[line_start..line_end]));
+                        line_start = abs;
+                        line_w = 0.0;
+                    }
+                    line_end = abs + ch.len_utf8();
+                    line_w += cw;
+                }
+            }
+        }
+        out.push((base + line_start, base + line_end, &raw[line_start..line_end]));
+        base += raw.len() + 1;
+    }
+    if out.is_empty() {
+        out.push((0, 0, ""));
+    }
+    out
+}
+
+/// Return the exact byte offset in `text` closest to `(x, y)` inside a wrapped text box.
+pub fn wrapped_char_offset_at(
+    fonts: &Fonts,
+    style: Style,
+    text: &str,
+    size: f32,
+    line_h: f32,
+    box_x: f32,
+    box_y: f32,
+    box_w: f32,
+    skip_lines: usize,
+    x: f32,
+    y: f32,
+) -> usize {
+    let spans = wrap_lines_with_spans(fonts, style, text, size, box_w);
+    let vis_idx = ((y - box_y) / line_h).floor().max(0.0) as usize;
+    let li = (skip_lines + vis_idx).min(spans.len().saturating_sub(1));
+    let (s0, s1, line) = spans[li];
+    let target_x = (x - box_x).max(0.0);
+    let mut cx = 0.0f32;
+    for (rel, ch) in line.char_indices() {
+        let cw = fonts.char_width(style, ch, size);
+        if target_x < cx + cw * 0.5 {
+            return s0 + rel;
+        }
+        cx += cw;
+    }
+    s1
+}
+
+/// Return the exact byte offset in single-line `text` closest to `x`.
+pub fn single_line_char_offset_at(
+    fonts: &Fonts,
+    text: &str,
+    size: f32,
+    cursor: usize,
+    box_x: f32,
+    max_w: f32,
+    x: f32,
+) -> usize {
+    let mut start = 0usize;
+    let cur = cursor.min(text.len());
+    while start < cur && fonts.width(&text[start..cur], size) > max_w {
+        start += text[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    let target_x = (x - box_x).max(0.0);
+    let mut cx = 0.0f32;
+    for (rel, ch) in text[start..].char_indices() {
+        let cw = fonts.char_width(Style::Regular, ch, size);
+        if target_x < cx + cw * 0.5 {
+            return start + rel;
+        }
+        cx += cw;
+    }
+    text.len()
+}
+
+pub fn note_popup_layout(
+    fonts: &Fonts,
+    anchor: (f32, f32),
+    min_y: f32,
+    win_w: f32,
+    win_h: f32,
+    text: &str,
+    editable: bool,
+) -> (Area, Area, usize) {
+    let w = 296.0f32.min((win_w - 24.0).max(180.0));
+    let font_size = 12.5;
+    let line_h = 17.5;
+    let inner_w = (w - 36.0).max(80.0);
+    let spans = wrap_lines_with_spans(fonts, Style::Regular, text, font_size, inner_w);
+    let vis_count = spans.len().clamp(4, 12);
+    let h = (46.0 + vis_count as f32 * line_h + 16.0).clamp(132.0, (win_h - min_y - 32.0).max(132.0));
+    let x = (anchor.0 + 14.0).clamp(12.0, (win_w - w - 12.0).max(12.0));
+    let y = (anchor.1 - 12.0).clamp(min_y + 8.0, (win_h - h - 20.0).max(min_y + 8.0));
+    let card = Area::new(x, y, w, h);
+    let box_a = Area::new(x + 10.0, y + 36.0, w - 20.0, h - 46.0);
+    let fit_lines = ((box_a.h - 10.0) / line_h).floor().max(1.0) as usize;
+    let skip = if editable { spans.len().saturating_sub(fit_lines) } else { 0 };
+    (card, box_a, skip)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn draw_note_popup(
     p: &mut Painter,
     anchor: (f32, f32),
@@ -1301,13 +1717,16 @@ pub fn draw_note_popup(
     win_h: f32,
     title: &str,
     text: &str,
-    editable: bool,
+    edit_buf: Option<&TextBuf>,
 ) -> Area {
-    let w = 276.0f32.min((win_w - 24.0).max(160.0));
-    let h = 132.0f32;
-    let x = (anchor.0 + 14.0).clamp(12.0, (win_w - w - 12.0).max(12.0));
-    let y = (anchor.1 - 12.0).clamp(min_y + 8.0, (win_h - h - 20.0).max(min_y + 8.0));
-    let card = Area::new(x, y, w, h);
+    let editable = edit_buf.is_some();
+    let src = edit_buf.map_or(text, |b| b.text.as_str());
+    let font_size = 12.5;
+    let line_h = 17.5;
+    let (card, box_a, skip) = note_popup_layout(p.fonts, anchor, min_y, win_w, win_h, src, editable);
+    let (x, y, w, h) = (card.x, card.y, card.w, card.h);
+    let inner_w = (w - 36.0).max(80.0);
+    let spans = wrap_lines_with_spans(p.fonts, Style::Regular, src, font_size, inner_w);
     p.rect(Area::new(x, y + 3.0, w, h), 9.0, EDGE, 0.55);
     p.rect(card, 9.0, BAR, 0.98);
     p.stroke_rect(card, 9.0, 1.1, ACCENT, 0.80);
@@ -1318,28 +1737,41 @@ pub fn draw_note_popup(
     p.text(hint, x + w - hw - 10.0, y + 20.0, 10.2, DIM);
     p.rect(Area::new(x + 10.0, y + 29.0, w - 20.0, 1.0), 0.0, RAISED, 0.85);
 
-    let box_a = Area::new(x + 10.0, y + 36.0, w - 20.0, h - 46.0);
     p.rect(box_a, 6.0, CANVAS, 0.95);
-    let body = if editable { format!("{text}|") } else { text.to_string() };
+
+    let fit_lines = ((box_a.h - 10.0) / line_h).floor().max(1.0) as usize;
+    let sel = edit_buf.and_then(TextBuf::selection);
+    let cursor = edit_buf.map(|b| b.cursor);
     let mut cy = box_a.y + 18.0;
-    let max_chars = ((box_a.w - 16.0) / 7.2) as usize;
-    for raw_line in body.split('\n') {
-        let mut s = raw_line;
-        loop {
-            if s.is_empty() {
-                break;
+    let mut caret_drawn = false;
+    for (rel_i, &(s0, s1, line)) in spans.iter().skip(skip).take(fit_lines).enumerate() {
+        let li = skip + rel_i;
+        if let Some((a0, a1)) = sel {
+            let o0 = a0.max(s0);
+            let o1 = a1.min(s1);
+            if o0 < o1 {
+                let pre = p.fonts.width(&src[s0..o0], font_size);
+                let sw = p.fonts.width(&src[o0..o1], font_size).max(4.0);
+                p.rect(Area::new(box_a.x + 8.0 + pre, cy - 11.5, sw, 15.0), 2.5, [0x4a, 0x86, 0xd8], 0.45);
             }
-            let take = s.char_indices().nth(max_chars.max(12)).map_or(s.len(), |(i, _)| i);
-            p.text(&s[..take], box_a.x + 8.0, cy, 12.5, TEXT);
-            cy += 17.0;
-            if cy > box_a.y + box_a.h - 4.0 {
-                break;
+        }
+        p.text(line, box_a.x + 8.0, cy, font_size, TEXT);
+        if let Some(c) = cursor {
+            let is_last = li + 1 == spans.len();
+            if !caret_drawn
+                && c >= s0
+                && (c < s1
+                    || (c == s1
+                        && (is_last
+                            || src.as_bytes().get(c) == Some(&b'\n')
+                            || spans.get(li + 1).is_some_and(|n| n.0 > c))))
+            {
+                let cx = box_a.x + 8.0 + p.fonts.width(&src[s0..c.min(s1)], font_size);
+                p.rect(Area::new(cx + 0.5, cy - 11.0, 1.5, 14.0), 0.0, ACCENT, 1.0);
+                caret_drawn = true;
             }
-            s = &s[take..];
         }
-        if cy > box_a.y + box_a.h - 4.0 {
-            break;
-        }
+        cy += line_h;
     }
     card
 }
@@ -1832,7 +2264,7 @@ mod tests {
         let arrow = Annotation::Arrow { from: (10.0, 10.0), to: (13.0, 12.0), color: [0.9, 0.2, 0.2], width: 2.0 };
         let map = |x: f64, y: f64| (x as f32, y as f32);
         let map_r = |r: Rect| Area::new(r.x0 as f32, r.y0 as f32, r.width() as f32, r.height() as f32);
-        draw_one_annotation(&mut p, &arrow, &map, &map_r, 1.0, false);
+        draw_one_annotation(&mut p, &arrow, &map, &map_r, 1.0, None);
         assert!(hit_test_annotation(&arrow, (11.5, 11.0), 8.0));
     }
 
@@ -1860,5 +2292,34 @@ mod tests {
         assert!((r.width() - 300.0).abs() < 1e-6);
         assert!((r.height() - 150.0).abs() < 1e-6);
         assert!((r.width() / r.height() - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wraps_notes_on_word_boundaries_and_supports_textbuf_selection() {
+        let fonts = Fonts::default();
+        let text = "I can add notes to highlighted text and it wraps cleanly across lines";
+        let spans = wrap_lines_with_spans(&fonts, Style::Regular, text, 12.5, 220.0);
+        assert!(spans.len() >= 2, "expected multi-line wrap, got {spans:?}");
+        for &(_, _, line) in &spans {
+            assert!(
+                !line.ends_with(" te") && !line.starts_with("xt"),
+                "must wrap on word boundary, never mid-word: {spans:?}"
+            );
+        }
+
+        // TextBuf: select all -> Backspace deletes everything at once
+        let mut buf = TextBuf::new("Hello Corpeti PDF".into());
+        buf.select_all();
+        assert_eq!(buf.selected_text(), Some("Hello Corpeti PDF"));
+        buf.backspace(false);
+        assert_eq!(buf.text, "");
+        assert_eq!(buf.cursor, 0);
+
+        // Partial Shift+Left selection -> typing replaces selected suffix
+        buf.insert("alpha beta gamma");
+        buf.move_left(true, true); // select "gamma"
+        assert_eq!(buf.selected_text(), Some("gamma"));
+        buf.insert("delta");
+        assert_eq!(buf.text, "alpha beta delta");
     }
 }

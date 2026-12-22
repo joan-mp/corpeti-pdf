@@ -2,7 +2,7 @@
 
 use crate::annot_ui::{
     self, ActiveFormEdit, ActiveNoteEdit, AnnotDraft, AnnotState, AnnotTool, NoteEditKind, SavedSignature, SignPadHit,
-    SignPadState, TextCtxHit, ToolbarHit, ANNOT_BAR, ANNOT_COLORS, TEXT_BG_COLORS, TEXT_COLORS,
+    SignPadState, TextBuf, TextCtxHit, ToolbarHit, ANNOT_BAR, ANNOT_COLORS, TEXT_BG_COLORS, TEXT_COLORS,
 };
 use crate::djvu::{self, DjvuDoc, DjvuOutline};
 use crate::editor::{Editor, EditorFindHit};
@@ -19,8 +19,8 @@ use crate::pool::{
 };
 use crate::recent::{Recent, Seen};
 use crate::tools_ui::{
-    self, DiffBarHit, DiffState, DiffViewMode, RedactBarHit, RedactState, StudioField, StudioHit, StudioState,
-    StudioTab, SUB_BAR_H,
+    self, DiffBarHit, DiffState, DiffViewMode, PendingOptimize, PendingStudio, RedactBarHit, RedactState, SaveMenuHit,
+    StudioField, StudioHit, StudioState, StudioTab, SUB_BAR_H,
 };
 use crate::view::{Fit, Placed, Spot, Spread, View};
 use corpeti_core::annot::{existing_notes, form_fields, Annotation, FormKind, FormUpdate, FormValue};
@@ -47,12 +47,6 @@ use winit::window::{CursorIcon, ResizeDirection};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ToolSaveAction {
-    Redact,
-    Scrub,
-    Encrypt,
-    Unlock,
-    Optimize,
-    Stamp,
     MdToPdf,
     PdfToMdSave,
 }
@@ -198,6 +192,8 @@ enum Drag {
     Annot,
     /// Dragging a permanent redaction rectangle on a PDF page.
     Redact,
+    /// Drag-selecting text inside an active Note popup or AcroForm text field.
+    InlineText,
     /// Drawing a signature stroke inside the Sign PDF modal pad.
     SignPad,
     /// Dragging the split-document divider in PDF Split view.
@@ -259,6 +255,8 @@ struct Book {
     find: Option<Find>,
     /// Interactive annotations, AcroForms, and signatures state.
     annot: AnnotState,
+    /// Document Studio edits staged in memory for the unified Save / Save As… pipeline.
+    pending: PendingStudio,
 }
 
 impl Book {
@@ -426,6 +424,7 @@ struct BarLook {
     md_dirty: bool,
     annot_open: bool,
     tools_open: bool,
+    save_menu: bool,
     spread: Spread,
     split_pdf: bool,
 }
@@ -495,6 +494,8 @@ pub struct App {
     redact: RedactState,
     /// Interactive Visual & Text PDF Diff view state.
     diff: Option<DiffState>,
+    /// Whether the header Save / Save As… dropdown menu is open.
+    save_menu: bool,
     missing: Option<Instant>,
     last_tick: Option<Instant>,
     bar_cache: Option<(BarLook, tiny_skia::Pixmap)>,
@@ -564,6 +565,7 @@ impl App {
             studio: StudioState::default(),
             redact: RedactState::default(),
             diff: None,
+            save_menu: false,
             missing: None,
             last_tick: None,
             bar_cache: None,
@@ -636,6 +638,7 @@ impl App {
         self.opening = None;
         self.book = None;
         self.studio.open = false;
+        self.save_menu = false;
         self.redact = RedactState::default();
         self.diff = None;
         self.mode = Mode::Read;
@@ -651,6 +654,7 @@ impl App {
         self.halt();
         self.book = None;
         self.studio.open = false;
+        self.save_menu = false;
         self.redact = RedactState::default();
         self.diff = None;
         let mut doc = MdDoc::new(Some(path.clone()), text, MdView::Read, self.tell.clone());
@@ -796,6 +800,37 @@ impl App {
                     if let Some(s) = self.studio.focused_string_mut() {
                         s.push_str(&clean);
                     }
+                } else if self.book.as_ref().is_some_and(|b| b.annot.note_edit.is_some()) {
+                    if let Some(b) = &mut self.book {
+                        if let Some(ed) = &mut b.annot.note_edit {
+                            ed.buf.insert(&text.replace('\r', ""));
+                            let (ep, ei, mirror) = (ed.page, ed.index, ed.buf.text.clone());
+                            if let Some(ann) = b.annot.per_page.get_mut(&ep).and_then(|l| l.get_mut(ei)) {
+                                match ann {
+                                    Annotation::StickyNote { text: t, .. } | Annotation::FreeText { text: t, .. } => {
+                                        *t = mirror;
+                                    }
+                                    Annotation::Highlight { note, .. } => *note = mirror,
+                                    _ => {}
+                                }
+                            }
+                            b.dirty = true;
+                        }
+                    }
+                    self.bar_cache = None;
+                } else if self.book.as_ref().is_some_and(|b| matches!(b.annot.active_form, Some(ActiveFormEdit::Text { .. }))) {
+                    if let Some(b) = &mut self.book {
+                        if let Some(ActiveFormEdit::Text { buf, multiline, .. }) = &mut b.annot.active_form {
+                            let clean = if *multiline {
+                                text.replace('\r', "")
+                            } else {
+                                text.chars().filter(|c| !c.is_control()).collect()
+                            };
+                            buf.insert(&clean);
+                            b.dirty = true;
+                        }
+                    }
+                    self.bar_cache = None;
                 } else if self.mode == Mode::Find {
                     let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                     if self.book.is_some() {
@@ -905,6 +940,7 @@ impl App {
         let pool = Pool::new(doc.clone(), Box::new(move || tell(Event::Wake)));
         self.xref_hover = None;
         self.studio.open = false;
+        self.save_menu = false;
         self.redact = RedactState::default();
         self.diff = None;
         self.book = Some(Book {
@@ -935,6 +971,7 @@ impl App {
             select: None,
             find: None,
             annot: AnnotState::default(),
+            pending: PendingStudio::default(),
         });
         self.side_scroll = 0.0;
         self.last_thumb_page = None;
@@ -956,6 +993,7 @@ impl App {
         self.md = None;
         self.xref_hover = None;
         self.studio.open = false;
+        self.save_menu = false;
         self.redact = RedactState::default();
         self.diff = None;
         let tell = self.tell.clone();
@@ -999,6 +1037,7 @@ impl App {
             select: None,
             find: None,
             annot: AnnotState::default(),
+            pending: PendingStudio::default(),
         });
         self.side_scroll = 0.0;
         self.last_thumb_page = None;
@@ -1314,6 +1353,7 @@ impl App {
         b.redo.push(b.pages.clone());
         let cur = b.view.current().min(prev.len().saturating_sub(1));
         self.apply_page_plan(prev, cur, HashSet::from([cur]), false);
+        self.refresh_book_dirty();
         self.show_toast("Undone");
     }
 
@@ -1323,31 +1363,56 @@ impl App {
         b.undo.push(b.pages.clone());
         let cur = b.view.current().min(next.len().saturating_sub(1));
         self.apply_page_plan(next, cur, HashSet::from([cur]), false);
+        self.refresh_book_dirty();
         self.show_toast("Redone");
     }
 
     pub fn save_pdf(&mut self, save_as: bool) {
-        let Some(b) = &self.book else { return };
-        let is_djvu = b.doc.is_none();
-        if !save_as && !is_djvu && b.dirty {
-            let path = b.path.clone();
-            self.write_pdf_to(path);
-            return;
+        let (is_djvu, blocked, suggested) = {
+            let Some(b) = &self.book else { return };
+            let is_djvu = b.doc.is_none();
+            let blocked = b.pending.save_disabled_reason(is_djvu);
+            if !save_as && blocked.is_none() {
+                let path = b.path.clone();
+                self.write_pdf_to(path);
+                return;
+            }
+            let stem = b.path.file_stem().and_then(|s| s.to_str()).unwrap_or("document");
+            let suffix = if is_djvu {
+                "_annotated"
+            } else if b.pending.redacted {
+                "_redacted"
+            } else if b.pending.encrypt.is_some() {
+                "_protected"
+            } else if b.pending.optimize.is_some() {
+                "_optimized"
+            } else if b.pending.scrub_metadata {
+                "_scrubbed"
+            } else if b.pending.unlock {
+                "_unlocked"
+            } else {
+                ""
+            };
+            let suggested = if suffix.is_empty() {
+                b.path.clone()
+            } else {
+                b.path.with_file_name(format!("{stem}{suffix}.pdf"))
+            };
+            (is_djvu, blocked, suggested)
+        };
+        if !save_as {
+            if let Some(reason) = blocked {
+                self.show_toast(reason);
+            }
         }
         let tell = self.tell.clone();
-        let suggested = if is_djvu {
-            let stem = b.path.file_stem().and_then(|s| s.to_str()).unwrap_or("document");
-            b.path.with_file_name(format!("{stem}_annotated.pdf"))
-        } else {
-            b.path.clone()
-        };
         std::thread::spawn(move || {
             let mut c = std::process::Command::new("zenity");
             c.args([
                 "--file-selection",
                 "--save",
                 "--confirm-overwrite",
-                if is_djvu { "--title=Export Annotated PDF" } else { "--title=Save PDF" },
+                if is_djvu { "--title=Export PDF" } else { "--title=Save PDF As" },
                 "--file-filter=PDF documents | *.pdf *.PDF",
                 "--file-filter=All files | *",
             ]);
@@ -1361,42 +1426,51 @@ impl App {
     }
 
     fn write_pdf_to(&mut self, path: PathBuf) {
-        if let Some(b) = &mut self.book {
-            b.annot.commit_note_edit();
-            b.annot.commit_form_edit();
+        let src_size = self.book.as_ref().and_then(|b| std::fs::metadata(&b.path).ok()).map_or(0, |m| m.len());
+        let pending = self.book.as_ref().map(|b| b.pending.clone()).unwrap_or_default();
+        let specs = match self.collect_book_specs(false) {
+            Ok(s) => s,
+            Err(text) => {
+                self.show_toast(text);
+                return;
+            }
+        };
+        let mut opts = WriteOptions::default();
+        if pending.redacted || pending.scrub_metadata {
+            opts.strip_metadata = true;
+            opts.strip_exif = true;
         }
-        let Some(b) = &self.book else { return };
-        let specs: Vec<PageSpec> = b
-            .pages
-            .iter()
-            .enumerate()
-            .filter_map(|(vpage, e)| {
-                let mut spec = match &e.source {
-                    PageSource::Pdf(doc) => PageSpec::rotated(doc.clone(), e.page, e.rotate_delta),
-                    PageSource::Djvu(dj) => PageSpec::rotated(dj.page_as_pdf_doc(e.page)?, 0, e.rotate_delta),
-                };
-                if let Some(anns) = b.annot.per_page.get(&vpage) {
-                    spec.annotations = anns.clone();
-                }
-                for (&(fp, aidx), val) in &b.annot.form_values {
-                    if fp == vpage {
-                        spec.form_updates.push(FormUpdate { annot_index: aidx, value: val.clone() });
-                    }
-                }
-                Some(spec)
-            })
-            .collect();
-        if specs.is_empty() {
-            self.show_toast("Nothing to save");
-            return;
+        if pending.scrub_metadata {
+            opts.recompress_streams = true;
         }
-        let bytes = match build_pdf(&specs) {
-            Ok(bytes) => bytes,
+        if let Some(opt) = pending.optimize {
+            opts.recompress_streams = opt.recompress_streams;
+            opts.dedup_objects = opt.dedup_objects;
+            if opt.strip_metadata {
+                opts.strip_metadata = true;
+                opts.strip_exif = true;
+            }
+            opts.downsample_dpi = opt.downsample_dpi;
+        }
+        let open_pw = pending.encrypt.as_ref().map(|e| {
+            if !e.user_password.is_empty() {
+                e.user_password.clone()
+            } else {
+                e.owner_password.clone()
+            }
+        });
+        if let Some(enc) = pending.encrypt.clone() {
+            opts.encrypt = Some(enc);
+        }
+
+        let (bytes, stats) = match build_pdf_with_options(&specs, &opts) {
+            Ok(res) => res,
             Err(e) => {
                 self.mode = Mode::Message { title: format!("Can’t save {}", name(&path)), text: e.to_string() };
                 return;
             }
         };
+        let out_sz = bytes.len() as u64;
         let tmp = path.with_extension("corpeti.tmp");
         let res = std::fs::write(&tmp, &bytes)
             .and_then(|_| std::fs::rename(&tmp, &path))
@@ -1406,7 +1480,11 @@ impl App {
             });
         match res {
             Ok(()) => {
-                if let Ok(doc) = Document::open(&path) {
+                let reopened = match &open_pw {
+                    Some(pw) => Document::from_bytes_with(bytes, pw),
+                    None => Document::open(&path),
+                };
+                if let Ok(doc) = reopened {
                     let cur = self.book.as_ref().map_or(0, |b| b.view.current());
                     let pages: Vec<PageEntry> = (0..doc.pages.count())
                         .map(|p| PageEntry::pdf(doc.clone(), 0, p, 0))
@@ -1427,6 +1505,7 @@ impl App {
                         b.annot.selected = None;
                         b.annot.undo.clear();
                         b.annot.redo.clear();
+                        b.pending = PendingStudio::default();
                         b.dirty = false;
                         b.view.go_page(cur.min(b.pages.len().saturating_sub(1)));
                     }
@@ -1435,10 +1514,30 @@ impl App {
                     self.recent.save();
                 } else if let Some(b) = &mut self.book {
                     b.path = path.clone();
+                    b.pending = PendingStudio::default();
                     b.dirty = false;
                     self.bar_cache = None;
                 }
-                self.show_toast(format!("Saved {}", name(&path)));
+                let toast = if pending.encrypt.is_some() {
+                    format!("Saved encrypted {} (AES-256 R6)", name(&path))
+                } else if pending.redacted {
+                    format!("Saved permanently redacted {}", name(&path))
+                } else if pending.optimize.is_some() && src_size > 0 && out_sz < src_size {
+                    let pct = ((src_size - out_sz) as f64 * 100.0) / src_size as f64;
+                    format!(
+                        "Saved {} ({:.1} KB → {:.1} KB, -{pct:.0}%)",
+                        name(&path),
+                        src_size as f64 / 1024.0,
+                        out_sz as f64 / 1024.0
+                    )
+                } else if pending.scrub_metadata {
+                    format!("Saved scrubbed {} ({} EXIF stripped)", name(&path), stats.exif_stripped)
+                } else if pending.unlock {
+                    format!("Saved unlocked {}", name(&path))
+                } else {
+                    format!("Saved {}", name(&path))
+                };
+                self.show_toast(toast);
             }
             Err(e) => {
                 self.mode = Mode::Message { title: format!("Can’t save {}", name(&path)), text: e.to_string() };
@@ -1987,10 +2086,8 @@ impl App {
         left(Button::Open, 36.0, 8.0);
         if let Some(b) = &self.book {
             let n = b.view.count.to_string().len();
-            left(Button::PageField, (self.fonts.width(&format!("{0} / {0}", "0".repeat(n)), 13.0) + 24.0).max(72.0), if b.dirty { 6.0 } else { 0.0 });
-            if b.dirty {
-                left(Button::Save, 34.0, 0.0);
-            }
+            left(Button::PageField, (self.fonts.width(&format!("{0} / {0}", "0".repeat(n)), 13.0) + 24.0).max(72.0), 6.0);
+            left(Button::Save, 34.0, 0.0);
         } else if self.md.is_some() {
             // Compact segmented pill: Read | Split | Edit, plus Save
             left(Button::MdRead, 48.0, 0.0);
@@ -2971,7 +3068,7 @@ impl App {
                 return if x < 0.0 || y < 0.0 || x >= w || y >= h { CursorIcon::Copy } else { CursorIcon::Grabbing };
             }
             Drag::Bar(_) | Drag::MdBar(_, _) => return CursorIcon::Default,
-            Drag::Select | Drag::MdSelect | Drag::MdEditSelect => return CursorIcon::Text,
+            Drag::Select | Drag::MdSelect | Drag::MdEditSelect | Drag::InlineText => return CursorIcon::Text,
             _ => {}
         }
         if let Some(d) = self.edge_at(x, y) {
@@ -2988,6 +3085,16 @@ impl App {
                 Some(_) => CursorIcon::Pointer,
                 None => CursorIcon::Default,
             };
+        }
+        if self.save_menu {
+            if let Some(anchor) = self.save_button_area() {
+                let (w, _) = self.logical();
+                return match tools_ui::save_menu_hit(anchor, w, x, y) {
+                    SaveMenuHit::Save if self.save_disabled_reason().is_some() => CursorIcon::NotAllowed,
+                    SaveMenuHit::Save | SaveMenuHit::SaveAs => CursorIcon::Pointer,
+                    _ => CursorIcon::Default,
+                };
+            }
         }
         if self.studio.open {
             let (w, h) = self.logical();
@@ -3167,6 +3274,10 @@ impl App {
             }
             return;
         }
+        if matches!(self.drag, Drag::InlineText) {
+            self.inline_text_drag_to(x, y);
+            return;
+        }
         if matches!(self.drag, Drag::Annot) {
             self.annot_drag_to(x, y);
             return;
@@ -3262,7 +3373,7 @@ impl App {
                 }
                 self.show_bar();
             }
-            Drag::Thumb { .. } | Drag::Annot | Drag::Redact | Drag::SignPad | Drag::SplitDivider => {}
+            Drag::Thumb { .. } | Drag::Annot | Drag::Redact | Drag::InlineText | Drag::SignPad | Drag::SplitDivider => {}
         }
     }
 
@@ -3324,6 +3435,13 @@ impl App {
                     if let Some(pad) = &mut b.annot.sign_pad {
                         pad.drawing = false;
                     }
+                }
+                return;
+            }
+            if matches!(drag, Drag::InlineText) {
+                // Copy selected inline text to primary selection on mouse release
+                if let Some(sel) = self.active_inline_selected_text() {
+                    self.copied = Some((sel, true));
                 }
                 return;
             }
@@ -3404,6 +3522,13 @@ impl App {
         self.xref_hover = None;
         if let Some(b) = &self.book {
             b.pool.want_preview(None);
+        }
+        // Save / Save As… dropdown menu intercepts clicks before everything else
+        if self.save_menu {
+            if !middle {
+                self.handle_save_menu_click(x, y);
+            }
+            return;
         }
         // Document Studio modal intercepts clicks before everything else
         if self.studio.open {
@@ -3936,11 +4061,9 @@ impl App {
                 }
             }
             Button::Save => {
-                if self.book.is_some() {
-                    self.save_pdf(false);
-                } else {
-                    self.save_markdown(false);
-                }
+                self.studio.open = false;
+                self.save_menu = !self.save_menu;
+                self.bar_cache = None;
             }
             Button::Annotate => {
                 self.redact.active = false;
@@ -4007,6 +4130,15 @@ impl App {
         self.motion.fling = Fling::default();
         let named = if let Key::Named(n) = key { Some(*n) } else { None };
         let typed = text.filter(|_| !self.ctrl && !self.alt).unwrap_or("");
+        if self.save_menu {
+            if named == Some(NamedKey::Escape) {
+                self.save_menu = false;
+                self.bar_cache = None;
+                return;
+            }
+            self.save_menu = false;
+            self.bar_cache = None;
+        }
         if self.studio.open {
             self.handle_studio_key(key, named, typed);
             return;
@@ -5059,12 +5191,12 @@ impl App {
                         if has_anns || has_draft {
                             let anns = b.annot.per_page.get(&p.page).map_or(&[][..], Vec::as_slice);
                             let sel_idx = b.annot.selected.filter(|(sp, _)| *sp == p.page).map(|(_, i)| i);
-                            let edit_ft_idx = b
+                            let edit_ft = b
                                 .annot
                                 .note_edit
                                 .as_ref()
                                 .filter(|e| e.kind == NoteEditKind::FreeText && e.page == p.page)
-                                .map(|e| e.index);
+                                .map(|e| (e.index, &e.buf));
                             let page_draft = if has_draft { b.annot.draft.as_ref() } else { None };
                             annot_ui::draw_page_annotations(
                                 &mut painter,
@@ -5076,7 +5208,7 @@ impl App {
                                 (*scale as f32) / k,
                                 anns,
                                 sel_idx,
-                                edit_ft_idx,
+                                edit_ft,
                                 page_draft,
                                 b.annot.tool,
                                 b.annot.color(),
@@ -5302,6 +5434,7 @@ impl App {
             md_dirty,
             annot_open: self.book.as_ref().is_some_and(|b| b.annot.open),
             tools_open: self.studio.open || self.redact.active || self.diff.is_some(),
+            save_menu: self.save_menu,
             spread: self.book.as_ref().map_or(Spread::Single, |b| b.active_view().spread),
             split_pdf: self.book.as_ref().is_some_and(|b| b.split_view.is_some()),
         };
@@ -5331,6 +5464,7 @@ impl App {
                 let on = (b == Button::Outline && look.sidebar)
                     || (b == Button::Annotate && look.annot_open)
                     || (b == Button::Tools && look.tools_open)
+                    || (b == Button::Save && look.save_menu)
                     || (b == Button::Spread && look.spread != Spread::Single)
                     || (b == Button::SplitPdf && look.split_pdf);
                 if b == Button::PageField {
@@ -5369,7 +5503,7 @@ impl App {
                     p.rect(a, 7.0, RAISED, 1.0);
                 }
                 let color = if b == Button::Save {
-                    if look.md_dirty { ACCENT } else { DIM }
+                    if look.md_dirty || look.save_menu { ACCENT } else { DIM }
                 } else if on {
                     ACCENT
                 } else {
@@ -6441,6 +6575,11 @@ impl App {
         if self.book.as_ref().is_none_or(|b| b.pages.is_empty()) {
             return false;
         }
+        // If clicking inside an active Note/Highlight-Note popup or active AcroForm text box,
+        // place caret / start mouse drag-selection instead of closing the editor!
+        if self.try_press_active_inline_text(x, y) {
+            return true;
+        }
         // Commit any open inline note/form edit first
         if let Some(b) = &mut self.book {
             b.annot.commit_note_edit();
@@ -6504,7 +6643,7 @@ impl App {
                     b.annot.note_edit = Some(ActiveNoteEdit {
                         page,
                         index: idx,
-                        text: String::new(),
+                        buf: TextBuf::default(),
                         kind: NoteEditKind::StickyNote,
                     });
                     b.annot.tool = AnnotTool::Select;
@@ -6528,7 +6667,7 @@ impl App {
                     b.annot.note_edit = Some(ActiveNoteEdit {
                         page,
                         index: idx,
-                        text: String::new(),
+                        buf: TextBuf::default(),
                         kind: NoteEditKind::FreeText,
                     });
                     b.annot.tool = AnnotTool::Select;
@@ -6634,16 +6773,36 @@ impl App {
                 b.annot.selected = None;
                 match &field.kind {
                     FormKind::Text { value, multiline, .. } => {
-                        let cur = match b.annot.form_values.get(&(page, field.annot_index)) {
-                            Some(FormValue::Text(t)) => t.clone(),
-                            _ => value.clone(),
-                        };
-                        b.annot.active_form = Some(ActiveFormEdit::Text {
-                            page,
-                            annot_index: field.annot_index,
-                            text: cur,
-                            multiline: *multiline,
-                        });
+                        let already_same = matches!(
+                            &b.annot.active_form,
+                            Some(ActiveFormEdit::Text { page: fp, annot_index, .. })
+                                if *fp == page && *annot_index == field.annot_index
+                        );
+                        let dbl = self.last_press.is_some_and(|p| p.3 >= 2);
+                        if already_same {
+                            if let Some(ActiveFormEdit::Text { buf, .. }) = &mut b.annot.active_form {
+                                if dbl {
+                                    buf.select_all();
+                                } else {
+                                    buf.move_end(false);
+                                }
+                            }
+                        } else {
+                            let cur = match b.annot.form_values.get(&(page, field.annot_index)) {
+                                Some(FormValue::Text(t)) => t.clone(),
+                                _ => value.clone(),
+                            };
+                            let mut buf = TextBuf::new(cur);
+                            if dbl {
+                                buf.select_all();
+                            }
+                            b.annot.active_form = Some(ActiveFormEdit::Text {
+                                page,
+                                annot_index: field.annot_index,
+                                buf,
+                                multiline: *multiline,
+                            });
+                        }
                     }
                     FormKind::CheckBox { checked, on_state } => {
                         let cur = match b.annot.form_values.get(&(page, field.annot_index)) {
@@ -6695,7 +6854,7 @@ impl App {
                             b.annot.active_form = Some(ActiveFormEdit::Text {
                                 page,
                                 annot_index: field.annot_index,
-                                text: cur,
+                                buf: TextBuf::new(cur),
                                 multiline: false,
                             });
                         } else {
@@ -6736,6 +6895,220 @@ impl App {
             b.annot.selected = None;
         }
         false
+    }
+
+    fn active_inline_selected_text(&self) -> Option<String> {
+        let b = self.book.as_ref()?;
+        if let Some(ed) = &b.annot.note_edit {
+            return ed.buf.selected_text().map(str::to_string);
+        }
+        if let Some(ActiveFormEdit::Text { buf, .. }) = &b.annot.active_form {
+            return buf.selected_text().map(str::to_string);
+        }
+        None
+    }
+
+    fn note_popup_anchor(&self, page: usize, index: usize) -> (f32, f32) {
+        let (w, h) = self.logical();
+        if let Some((placed, crop, rot, pane)) = self.pdf_page_screen_info(page) {
+            if let Some(ann) = self.book.as_ref().and_then(|b| b.annot.per_page.get(&page)?.get(index)) {
+                let r = ann.bounds();
+                return annot_ui::page_pt_to_screen(&placed, crop, rot, pane, self.k, r.x1, r.y1);
+            }
+        }
+        (w * 0.5, h * 0.4)
+    }
+
+    fn try_press_active_inline_text(&mut self, x: f32, y: f32) -> bool {
+        let (w, h) = self.logical();
+        let dbl = self.last_press.is_some_and(|p| p.3 >= 2);
+        let shift = self.shift;
+
+        // 1) Active Sticky Note or Highlight Note popup
+        let note_info = self
+            .book
+            .as_ref()
+            .and_then(|b| b.annot.note_edit.as_ref())
+            .filter(|e| e.kind != NoteEditKind::FreeText)
+            .map(|e| (e.page, e.index, e.buf.text.clone()));
+        if let Some((page, index, text)) = note_info {
+            let anchor = self.note_popup_anchor(page, index);
+            let (card, box_a, skip) =
+                annot_ui::note_popup_layout(self.fonts, anchor, self.header(), w, h, &text, true);
+            if card.has(x, y) {
+                if box_a.has(x, y) {
+                    let off = annot_ui::wrapped_char_offset_at(
+                        self.fonts,
+                        Style::Regular,
+                        &text,
+                        12.5,
+                        17.5,
+                        box_a.x + 8.0,
+                        box_a.y + 4.0,
+                        (card.w - 36.0).max(80.0),
+                        skip,
+                        x,
+                        y,
+                    );
+                    if let Some(ed) = self.book.as_mut().and_then(|b| b.annot.note_edit.as_mut()) {
+                        if dbl {
+                            ed.buf.select_all();
+                        } else {
+                            ed.buf.cursor = off;
+                            if !shift {
+                                ed.buf.anchor = off;
+                            }
+                            self.drag = Drag::InlineText;
+                        }
+                    }
+                }
+                return true;
+            }
+        }
+
+        // 2) Active AcroForm Text field
+        let form_info = self.book.as_ref().and_then(|b| match &b.annot.active_form {
+            Some(ActiveFormEdit::Text { page, annot_index, buf, multiline }) => {
+                let rect = b
+                    .annot
+                    .form_fields
+                    .get(page)?
+                    .iter()
+                    .find(|f| f.annot_index == *annot_index)?
+                    .rect;
+                Some((*page, rect, buf.text.clone(), buf.cursor, *multiline))
+            }
+            _ => None,
+        });
+        if let Some((page, rect, text, cursor, multiline)) = form_info {
+            if let Some((placed, crop, rot, pane)) = self.pdf_page_screen_info(page) {
+                let a = annot_ui::page_rect_to_area(&placed, crop, rot, pane, self.k, rect);
+                if a.has(x, y) {
+                    let fs = if multiline { 12.0f32.min(a.h * 0.35).max(9.0) } else { (a.h * 0.62).clamp(9.0, 15.0) };
+                    let off = if multiline {
+                        annot_ui::wrapped_char_offset_at(
+                            self.fonts,
+                            Style::Regular,
+                            &text,
+                            fs,
+                            fs * 1.28,
+                            a.x + 4.0,
+                            a.y + 2.0,
+                            (a.w - 8.0).max(24.0),
+                            0,
+                            x,
+                            y,
+                        )
+                    } else {
+                        annot_ui::single_line_char_offset_at(
+                            self.fonts,
+                            &text,
+                            fs,
+                            cursor,
+                            a.x + 4.0,
+                            (a.w - 8.0).max(16.0),
+                            x,
+                        )
+                    };
+                    if let Some(ActiveFormEdit::Text { buf, .. }) =
+                        self.book.as_mut().and_then(|b| b.annot.active_form.as_mut())
+                    {
+                        if dbl {
+                            buf.select_all();
+                        } else {
+                            buf.cursor = off;
+                            if !shift {
+                                buf.anchor = off;
+                            }
+                            self.drag = Drag::InlineText;
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn inline_text_drag_to(&mut self, x: f32, y: f32) {
+        let (w, h) = self.logical();
+        let note_info = self
+            .book
+            .as_ref()
+            .and_then(|b| b.annot.note_edit.as_ref())
+            .filter(|e| e.kind != NoteEditKind::FreeText)
+            .map(|e| (e.page, e.index, e.buf.text.clone()));
+        if let Some((page, index, text)) = note_info {
+            let anchor = self.note_popup_anchor(page, index);
+            let (card, box_a, skip) =
+                annot_ui::note_popup_layout(self.fonts, anchor, self.header(), w, h, &text, true);
+            let off = annot_ui::wrapped_char_offset_at(
+                self.fonts,
+                Style::Regular,
+                &text,
+                12.5,
+                17.5,
+                box_a.x + 8.0,
+                box_a.y + 4.0,
+                (card.w - 36.0).max(80.0),
+                skip,
+                x,
+                y,
+            );
+            if let Some(ed) = self.book.as_mut().and_then(|b| b.annot.note_edit.as_mut()) {
+                ed.buf.cursor = off;
+            }
+            return;
+        }
+        let form_info = self.book.as_ref().and_then(|b| match &b.annot.active_form {
+            Some(ActiveFormEdit::Text { page, annot_index, buf, multiline }) => {
+                let rect = b
+                    .annot
+                    .form_fields
+                    .get(page)?
+                    .iter()
+                    .find(|f| f.annot_index == *annot_index)?
+                    .rect;
+                Some((*page, rect, buf.text.clone(), buf.cursor, *multiline))
+            }
+            _ => None,
+        });
+        if let Some((page, rect, text, cursor, multiline)) = form_info {
+            if let Some((placed, crop, rot, pane)) = self.pdf_page_screen_info(page) {
+                let a = annot_ui::page_rect_to_area(&placed, crop, rot, pane, self.k, rect);
+                let fs = if multiline { 12.0f32.min(a.h * 0.35).max(9.0) } else { (a.h * 0.62).clamp(9.0, 15.0) };
+                let off = if multiline {
+                    annot_ui::wrapped_char_offset_at(
+                        self.fonts,
+                        Style::Regular,
+                        &text,
+                        fs,
+                        fs * 1.28,
+                        a.x + 4.0,
+                        a.y + 2.0,
+                        (a.w - 8.0).max(24.0),
+                        0,
+                        x,
+                        y,
+                    )
+                } else {
+                    annot_ui::single_line_char_offset_at(
+                        self.fonts,
+                        &text,
+                        fs,
+                        cursor,
+                        a.x + 4.0,
+                        (a.w - 8.0).max(16.0),
+                        x,
+                    )
+                };
+                if let Some(ActiveFormEdit::Text { buf, .. }) =
+                    self.book.as_mut().and_then(|b| b.annot.active_form.as_mut())
+                {
+                    buf.cursor = off;
+                }
+            }
+        }
     }
 
     pub fn set_modifiers(&mut self, ctrl: bool, alt: bool, shift: bool) {
@@ -6923,12 +7296,17 @@ impl App {
                     } else if let Some(ann) = b.annot.per_page.get(&page).and_then(|l| l.get(index)) {
                         // Clicking without dragging opens editing for FreeText, StickyNote, or Highlight Note
                         // (Underline & StrikeOut do NOT attach notes).
+                        let dbl = self.last_press.is_some_and(|p| p.3 >= 2);
                         match ann {
                             Annotation::FreeText { text, .. } => {
+                                let mut buf = TextBuf::new(text.clone());
+                                if dbl {
+                                    buf.select_all();
+                                }
                                 b.annot.note_edit = Some(ActiveNoteEdit {
                                     page,
                                     index,
-                                    text: text.clone(),
+                                    buf,
                                     kind: NoteEditKind::FreeText,
                                 });
                             }
@@ -6936,7 +7314,7 @@ impl App {
                                 b.annot.note_edit = Some(ActiveNoteEdit {
                                     page,
                                     index,
-                                    text: text.clone(),
+                                    buf: TextBuf::new(text.clone()),
                                     kind: NoteEditKind::StickyNote,
                                 });
                             }
@@ -6944,7 +7322,7 @@ impl App {
                                 b.annot.note_edit = Some(ActiveNoteEdit {
                                     page,
                                     index,
-                                    text: note.clone(),
+                                    buf: TextBuf::new(note.clone()),
                                     kind: NoteEditKind::HighlightNote,
                                 });
                             }
@@ -6979,35 +7357,89 @@ impl App {
             return true;
         }
 
-        // 2) Active Sticky Note or FreeText editor
+        // 2) Active Sticky Note, Highlight Note, or FreeText editor
         if let Some(ed) = &mut b.annot.note_edit {
-            match named {
-                Some(NamedKey::Escape) => {
-                    b.annot.commit_note_edit();
+            let ch = if let Key::Character(c) = key { c.to_lowercase() } else { String::new() };
+            if self.ctrl {
+                match ch.as_str() {
+                    "a" => {
+                        ed.buf.select_all();
+                        return true;
+                    }
+                    "c" => {
+                        if let Some(sel) = ed.buf.selected_text() {
+                            self.copied = Some((sel.to_string(), false));
+                        }
+                        return true;
+                    }
+                    "x" => {
+                        if let Some(sel) = ed.buf.selected_text() {
+                            self.copied = Some((sel.to_string(), false));
+                        }
+                        ed.buf.delete_selection();
+                    }
+                    "v" => {
+                        self.asks.push(Ask::Paste);
+                        return true;
+                    }
+                    _ => match named {
+                        Some(NamedKey::Backspace) => ed.buf.backspace(true),
+                        Some(NamedKey::Delete) => ed.buf.delete_forward(true),
+                        Some(NamedKey::ArrowLeft) => {
+                            ed.buf.move_left(self.shift, true);
+                            return true;
+                        }
+                        Some(NamedKey::ArrowRight) => {
+                            ed.buf.move_right(self.shift, true);
+                            return true;
+                        }
+                        _ => return false,
+                    },
                 }
-                Some(NamedKey::Enter) if !self.shift => {
-                    b.annot.commit_note_edit();
+            } else {
+                match named {
+                    Some(NamedKey::Escape) => {
+                        b.annot.commit_note_edit();
+                        return true;
+                    }
+                    Some(NamedKey::Enter) if !self.shift => {
+                        b.annot.commit_note_edit();
+                        b.dirty = true;
+                        self.bar_cache = None;
+                        return true;
+                    }
+                    Some(NamedKey::Enter) => ed.buf.insert("\n"),
+                    Some(NamedKey::Backspace) => ed.buf.backspace(false),
+                    Some(NamedKey::Delete) => ed.buf.delete_forward(false),
+                    Some(NamedKey::ArrowLeft) => {
+                        ed.buf.move_left(self.shift, false);
+                        return true;
+                    }
+                    Some(NamedKey::ArrowRight) => {
+                        ed.buf.move_right(self.shift, false);
+                        return true;
+                    }
+                    Some(NamedKey::Home) => {
+                        ed.buf.move_home(self.shift);
+                        return true;
+                    }
+                    Some(NamedKey::End) => {
+                        ed.buf.move_end(self.shift);
+                        return true;
+                    }
+                    _ if !typed.is_empty() && !typed.chars().any(|c| c.is_control()) => ed.buf.insert(typed),
+                    _ => return false,
                 }
-                Some(NamedKey::Enter) => {
-                    ed.text.push('\n');
-                }
-                Some(NamedKey::Backspace) => {
-                    let _ = ed.text.pop();
-                }
-                _ if !typed.is_empty() && !typed.chars().any(|c| c.is_control()) => {
-                    ed.text.push_str(typed);
-                }
-                _ => return false,
             }
             // Live mirror text into the annotation (StickyNote, Highlight Note, or FreeText)
             if let Some(ed) = &b.annot.note_edit {
                 if let Some(ann) = b.annot.per_page.get_mut(&ed.page).and_then(|l| l.get_mut(ed.index)) {
                     match ann {
                         Annotation::StickyNote { text: t, .. } | Annotation::FreeText { text: t, .. } => {
-                            *t = ed.text.clone();
+                            *t = ed.buf.text.clone();
                         }
                         Annotation::Highlight { note, .. } => {
-                            *note = ed.text.clone();
+                            *note = ed.buf.text.clone();
                         }
                         _ => {}
                     }
@@ -7019,27 +7451,52 @@ impl App {
 
         // 3) Active AcroForm text editor or Choice dropdown
         if let Some(af) = &mut b.annot.active_form {
+            let ch = if let Key::Character(c) = key { c.to_lowercase() } else { String::new() };
             match af {
-                ActiveFormEdit::Text { text: val, multiline, .. } => match named {
-                    Some(NamedKey::Escape) => {
-                        b.annot.active_form = None;
+                ActiveFormEdit::Text { buf, multiline, .. } => {
+                    if self.ctrl {
+                        match ch.as_str() {
+                            "a" => buf.select_all(),
+                            "c" => {
+                                if let Some(sel) = buf.selected_text() {
+                                    self.copied = Some((sel.to_string(), false));
+                                }
+                            }
+                            "x" => {
+                                if let Some(sel) = buf.selected_text() {
+                                    self.copied = Some((sel.to_string(), false));
+                                }
+                                buf.delete_selection();
+                            }
+                            "v" => self.asks.push(Ask::Paste),
+                            _ => match named {
+                                Some(NamedKey::Backspace) => buf.backspace(true),
+                                Some(NamedKey::Delete) => buf.delete_forward(true),
+                                Some(NamedKey::ArrowLeft) => buf.move_left(self.shift, true),
+                                Some(NamedKey::ArrowRight) => buf.move_right(self.shift, true),
+                                _ => return false,
+                            },
+                        }
+                    } else {
+                        match named {
+                            Some(NamedKey::Escape) => b.annot.active_form = None,
+                            Some(NamedKey::Enter) if !*multiline || !self.shift => {
+                                b.annot.commit_form_edit();
+                                b.dirty = true;
+                                self.bar_cache = None;
+                            }
+                            Some(NamedKey::Enter) => buf.insert("\n"),
+                            Some(NamedKey::Backspace) => buf.backspace(false),
+                            Some(NamedKey::Delete) => buf.delete_forward(false),
+                            Some(NamedKey::ArrowLeft) => buf.move_left(self.shift, false),
+                            Some(NamedKey::ArrowRight) => buf.move_right(self.shift, false),
+                            Some(NamedKey::Home) => buf.move_home(self.shift),
+                            Some(NamedKey::End) => buf.move_end(self.shift),
+                            _ if !typed.is_empty() && !typed.chars().any(|c| c.is_control()) => buf.insert(typed),
+                            _ => return false,
+                        }
                     }
-                    Some(NamedKey::Enter) if !*multiline || !self.shift => {
-                        b.annot.commit_form_edit();
-                        b.dirty = true;
-                        self.bar_cache = None;
-                    }
-                    Some(NamedKey::Enter) => {
-                        val.push('\n');
-                    }
-                    Some(NamedKey::Backspace) => {
-                        let _ = val.pop();
-                    }
-                    _ if !typed.is_empty() && !typed.chars().any(|c| c.is_control()) => {
-                        val.push_str(typed);
-                    }
-                    _ => return false,
-                },
+                }
                 ActiveFormEdit::Choice { .. } => {
                     if named == Some(NamedKey::Escape) {
                         b.annot.active_form = None;
@@ -7221,7 +7678,7 @@ impl App {
                 };
                 let full = Area::new(0.0, 0.0, w, h);
                 let mut p = Painter::new(full, k, self.fonts);
-                annot_ui::draw_note_popup(&mut p, anchor, self.header(), w, h, title, &ed.text, true);
+                annot_ui::draw_note_popup(&mut p, anchor, self.header(), w, h, title, &ed.buf.text, Some(&ed.buf));
                 f.over(&p.pix, 0, 0);
             }
         }
@@ -7259,7 +7716,7 @@ impl App {
                 let title = if note.author.is_empty() { "Note".to_string() } else { format!("Note — {}", note.author) };
                 let full = Area::new(0.0, 0.0, w, h);
                 let mut p = Painter::new(full, k, self.fonts);
-                annot_ui::draw_note_popup(&mut p, anchor, self.header(), w, h, &title, &note.text, false);
+                annot_ui::draw_note_popup(&mut p, anchor, self.header(), w, h, &title, &note.text, None);
                 f.over(&p.pix, 0, 0);
             }
         }
@@ -7463,6 +7920,7 @@ impl App {
             } else {
                 "Document".into()
             };
+            let pending = self.book.as_ref().map(|b| b.pending.clone()).unwrap_or_default();
             let full = Area::new(0.0, 0.0, w, h);
             let mut p = Painter::new(full, k, self.fonts);
             tools_ui::draw_studio(
@@ -7470,6 +7928,7 @@ impl App {
                 w,
                 h,
                 &self.studio,
+                &pending,
                 has_book,
                 is_pdf,
                 has_md,
@@ -7481,6 +7940,72 @@ impl App {
                 pointer,
             );
             f.over(&p.pix, 0, 0);
+        }
+
+        if self.save_menu {
+            if let Some(anchor) = self.save_button_area() {
+                let reason = self.save_disabled_reason();
+                let full = Area::new(0.0, 0.0, w, h);
+                let mut p = Painter::new(full, k, self.fonts);
+                tools_ui::draw_save_menu(&mut p, anchor, w, reason, pointer);
+                f.over(&p.pix, 0, 0);
+            }
+        }
+    }
+
+    fn save_button_area(&self) -> Option<Area> {
+        self.buttons().into_iter().find(|x| x.0 == Button::Save).map(|x| x.1)
+    }
+
+    pub fn save_disabled_reason(&self) -> Option<&'static str> {
+        let b = self.book.as_ref()?;
+        b.pending.save_disabled_reason(b.doc.is_none())
+    }
+
+    pub fn open_save_menu(&mut self) {
+        if self.book.is_some() || self.md.is_some() {
+            self.studio.open = false;
+            self.save_menu = true;
+            self.bar_cache = None;
+            self.dirty = true;
+        }
+    }
+
+    fn handle_save_menu_click(&mut self, x: f32, y: f32) {
+        let Some(anchor) = self.save_button_area() else {
+            self.save_menu = false;
+            self.bar_cache = None;
+            return;
+        };
+        let (w, _) = self.logical();
+        match tools_ui::save_menu_hit(anchor, w, x, y) {
+            SaveMenuHit::Save => {
+                if let Some(reason) = self.save_disabled_reason() {
+                    self.show_toast(reason);
+                } else {
+                    self.save_menu = false;
+                    self.bar_cache = None;
+                    if self.book.is_some() {
+                        self.save_pdf(false);
+                    } else {
+                        self.save_markdown(false);
+                    }
+                }
+            }
+            SaveMenuHit::SaveAs => {
+                self.save_menu = false;
+                self.bar_cache = None;
+                if self.book.is_some() {
+                    self.save_pdf(true);
+                } else {
+                    self.save_markdown(true);
+                }
+            }
+            SaveMenuHit::Inside => {}
+            SaveMenuHit::Outside => {
+                self.save_menu = false;
+                self.bar_cache = None;
+            }
         }
     }
 
@@ -7507,17 +8032,13 @@ impl App {
                 self.studio.focus = Some(field);
             }
             StudioHit::StartRedactMode => self.enter_redact_mode(),
-            StudioHit::ApplyRedactions => {
-                if self.redact.total_count() > 0 {
-                    self.prompt_tool_save(ToolSaveAction::Redact);
-                }
-            }
+            StudioHit::ApplyRedactions => self.apply_redactions_in_memory(),
             StudioHit::ClearRedactions => {
                 self.redact.boxes.clear();
                 self.redact.selected = None;
                 self.show_toast("Cleared staged redactions");
             }
-            StudioHit::ScrubMetadata => self.prompt_tool_save(ToolSaveAction::Scrub),
+            StudioHit::ScrubMetadata => self.toggle_scrub_metadata_in_memory(),
             StudioHit::ToggleShowPw => self.studio.show_pw = !self.studio.show_pw,
             StudioHit::TogglePerm(i) => match i {
                 0 => self.studio.perm_print = !self.studio.perm_print,
@@ -7526,12 +8047,8 @@ impl App {
                 3 => self.studio.perm_annotate = !self.studio.perm_annotate,
                 _ => {}
             },
-            StudioHit::EncryptSave => {
-                if !self.studio.user_pw.is_empty() || !self.studio.owner_pw.is_empty() {
-                    self.prompt_tool_save(ToolSaveAction::Encrypt);
-                }
-            }
-            StudioHit::UnlockSave => self.prompt_tool_save(ToolSaveAction::Unlock),
+            StudioHit::EncryptSave => self.apply_encrypt_in_memory(),
+            StudioHit::UnlockSave => self.toggle_unlock_in_memory(),
             StudioHit::OptPreset(p) => self.studio.apply_preset(p),
             StudioHit::ToggleOptRecompress => self.studio.opt_recompress = !self.studio.opt_recompress,
             StudioHit::ToggleOptDedup => self.studio.opt_dedup = !self.studio.opt_dedup,
@@ -7543,7 +8060,7 @@ impl App {
                     _ => None,
                 };
             }
-            StudioHit::OptimizeSave => self.prompt_tool_save(ToolSaveAction::Optimize),
+            StudioHit::OptimizeSave => self.apply_optimize_in_memory(),
             StudioHit::WmAngle(i) => self.studio.wm_angle_idx = i.min(2),
             StudioHit::WmOpacity(i) => self.studio.wm_opacity_idx = i.min(2),
             StudioHit::WmColor(i) => self.studio.wm_color_idx = i.min(3),
@@ -7555,11 +8072,7 @@ impl App {
                 };
                 *target = tok.to_string();
             }
-            StudioHit::StampSave => {
-                if self.studio.watermark_config().is_some() || self.studio.header_footer_config("").is_some() {
-                    self.prompt_tool_save(ToolSaveAction::Stamp);
-                }
-            }
+            StudioHit::StampSave => self.apply_stamp_in_memory(),
             StudioHit::ExportMdToPdf => self.prompt_tool_save(ToolSaveAction::MdToPdf),
             StudioHit::PdfToMdOpen => self.convert_pdf_to_markdown_open(),
             StudioHit::PdfToMdSave => self.prompt_tool_save(ToolSaveAction::PdfToMdSave),
@@ -7611,11 +8124,7 @@ impl App {
     fn handle_redact_bar_click(&mut self, hit: RedactBarHit) {
         match hit {
             RedactBarHit::RedactSelection => self.stage_selection_as_redaction(),
-            RedactBarHit::ApplySave => {
-                if self.redact.total_count() > 0 {
-                    self.prompt_tool_save(ToolSaveAction::Redact);
-                }
-            }
+            RedactBarHit::ApplySave => self.apply_redactions_in_memory(),
             RedactBarHit::Clear => {
                 self.redact.boxes.clear();
                 self.redact.selected = None;
@@ -7797,16 +8306,209 @@ impl App {
         });
     }
 
+    fn refresh_book_dirty(&mut self) {
+        if let Some(b) = &mut self.book {
+            b.dirty = !b.undo.is_empty() || b.annot.has_changes() || b.pending.has_any();
+        }
+        self.bar_cache = None;
+    }
+
+    /// Permanently scrub all staged redaction boxes into the open document in memory (no disk write yet).
+    pub fn apply_redactions_in_memory(&mut self) {
+        let count = self.redact.total_count();
+        if count == 0 {
+            return;
+        }
+        let specs = match self.collect_book_specs(true) {
+            Ok(s) => s,
+            Err(text) => {
+                self.mode = Mode::Message { title: "Redaction failed".into(), text };
+                return;
+            }
+        };
+        let redacted_pages: HashSet<usize> = self
+            .redact
+            .boxes
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(&p, _)| p)
+            .collect();
+        if let Some(b) = &mut self.book {
+            let mut next_pages = b.pages.clone();
+            for &p in &redacted_pages {
+                if let Some(spec) = specs.get(p) {
+                    let doc_id = b.next_doc_id;
+                    b.next_doc_id += 1;
+                    next_pages[p] = PageEntry::pdf(spec.doc.clone(), doc_id, spec.page, spec.rotate_delta);
+                    b.annot.per_page.remove(&p);
+                    b.annot.form_values.retain(|&(fp, _), _| fp != p);
+                    b.annot.form_fields.remove(&p);
+                    b.annot.existing_notes.remove(&p);
+                }
+            }
+            b.pages = next_pages.clone();
+            *b.plan_arc.write() = next_pages.clone();
+            b.pool.set_plan(next_pages);
+            b.parts.clear();
+            b.select = None;
+            // Redaction permanently destroys text/vectors on affected pages (not undoable).
+            b.undo.clear();
+            b.redo.clear();
+            b.pending.redacted = true;
+            b.dirty = true;
+        }
+        self.redact = RedactState::default();
+        self.studio.open = false;
+        self.studio.focus = None;
+        self.bar_cache = None;
+        self.side_cache = None;
+        self.layout();
+        self.show_toast(format!(
+            "Applied {count} permanent {} — use Save → Save As…",
+            if count == 1 { "redaction" } else { "redactions" }
+        ));
+    }
+
+    /// Apply vector watermark and/or headers & page numbers directly onto live pages in memory (undoable via Ctrl+Z).
+    fn apply_stamp_in_memory(&mut self) {
+        let doc_title = self.book.as_ref().map_or_else(|| "Document".into(), |b| name(&b.path));
+        let wm = self.studio.watermark_config();
+        let hf = self.studio.header_footer_config(&doc_title);
+        if wm.is_none() && hf.is_none() {
+            return;
+        }
+        let specs = match self.collect_book_specs(false) {
+            Ok(s) => s,
+            Err(text) => {
+                self.mode = Mode::Message { title: "Stamp failed".into(), text };
+                return;
+            }
+        };
+        let opts = WriteOptions { watermark: wm, header_footer: hf, ..Default::default() };
+        let (bytes, _) = match build_pdf_with_options(&specs, &opts) {
+            Ok(res) => res,
+            Err(e) => {
+                self.mode = Mode::Message { title: "Stamp failed".into(), text: e.to_string() };
+                return;
+            }
+        };
+        let Ok(stamped_doc) = Document::from_bytes(bytes) else {
+            self.show_toast("Failed to load stamped pages");
+            return;
+        };
+        let page_count = stamped_doc.pages.count();
+        if let Some(b) = &mut self.book {
+            b.undo.push(b.pages.clone());
+            b.redo.clear();
+            let doc_id = b.next_doc_id;
+            b.next_doc_id += 1;
+            let next_pages: Vec<PageEntry> = (0..page_count)
+                .map(|p| PageEntry::pdf(stamped_doc.clone(), doc_id, p, 0))
+                .collect();
+            b.pages = next_pages.clone();
+            *b.plan_arc.write() = next_pages.clone();
+            b.pool.set_plan(next_pages);
+            b.parts.clear();
+            b.dirty = true;
+        }
+        self.studio.open = false;
+        self.studio.focus = None;
+        self.bar_cache = None;
+        self.side_cache = None;
+        self.show_toast(format!("Applied stamp to {page_count} pages — click Save when ready"));
+    }
+
+    fn toggle_scrub_metadata_in_memory(&mut self) {
+        let now_on = if let Some(b) = &mut self.book {
+            b.pending.scrub_metadata = !b.pending.scrub_metadata;
+            b.pending.scrub_metadata
+        } else {
+            return;
+        };
+        self.refresh_book_dirty();
+        self.show_toast(if now_on {
+            "Metadata & EXIF scrub staged — use Save → Save As…"
+        } else {
+            "Cancelled metadata scrub"
+        });
+    }
+
+    fn apply_encrypt_in_memory(&mut self) {
+        let has_pw = !self.studio.user_pw.is_empty() || !self.studio.owner_pw.is_empty();
+        if !has_pw {
+            if let Some(b) = &mut self.book {
+                if b.pending.encrypt.take().is_some() {
+                    self.refresh_book_dirty();
+                    self.show_toast("Cleared staged encryption");
+                }
+            }
+            return;
+        }
+        let cfg = EncryptConfig {
+            user_password: self.studio.user_pw.clone(),
+            owner_password: self.studio.owner_pw.clone(),
+            perms: Permissions {
+                print: self.studio.perm_print,
+                modify: self.studio.perm_modify,
+                copy: self.studio.perm_copy,
+                annotate: self.studio.perm_annotate,
+            },
+        };
+        if let Some(b) = &mut self.book {
+            b.pending.encrypt = Some(cfg);
+            b.pending.unlock = false;
+        }
+        self.studio.user_pw.clear();
+        self.studio.owner_pw.clear();
+        self.studio.open = false;
+        self.studio.focus = None;
+        self.refresh_book_dirty();
+        self.show_toast("AES-256 encryption staged — use Save → Save As…");
+    }
+
+    fn toggle_unlock_in_memory(&mut self) {
+        let now_on = if let Some(b) = &mut self.book {
+            b.pending.unlock = !b.pending.unlock;
+            if b.pending.unlock {
+                b.pending.encrypt = None;
+            }
+            b.pending.unlock
+        } else {
+            return;
+        };
+        self.refresh_book_dirty();
+        self.show_toast(if now_on {
+            "Password removal staged — click Save when ready"
+        } else {
+            "Cancelled password removal"
+        });
+    }
+
+    fn apply_optimize_in_memory(&mut self) {
+        let opt = PendingOptimize {
+            recompress_streams: self.studio.opt_recompress,
+            dedup_objects: self.studio.opt_dedup,
+            strip_metadata: self.studio.opt_strip_meta,
+            downsample_dpi: self.studio.opt_downsample_dpi,
+        };
+        let irreversible = opt.downsample_dpi.is_some() || opt.strip_metadata;
+        if let Some(b) = &mut self.book {
+            b.pending.optimize = Some(opt);
+        }
+        self.studio.open = false;
+        self.studio.focus = None;
+        self.refresh_book_dirty();
+        self.show_toast(if irreversible {
+            "Optimization staged — use Save → Save As… to preserve original"
+        } else {
+            "Lossless optimization staged — click Save when ready"
+        });
+    }
+
     fn prompt_tool_save(&mut self, action: ToolSaveAction) {
-        let (title, suffix, ext, filter) = match action {
-            ToolSaveAction::Redact => ("Save Permanently Redacted PDF", "_redacted", "pdf", "PDF documents | *.pdf *.PDF"),
-            ToolSaveAction::Scrub => ("Save Metadata-Scrubbed PDF", "_scrubbed", "pdf", "PDF documents | *.pdf *.PDF"),
-            ToolSaveAction::Encrypt => ("Save Encrypted PDF (AES-256)", "_protected", "pdf", "PDF documents | *.pdf *.PDF"),
-            ToolSaveAction::Unlock => ("Save Unlocked PDF Copy", "_unlocked", "pdf", "PDF documents | *.pdf *.PDF"),
-            ToolSaveAction::Optimize => ("Save Optimized PDF", "_optimized", "pdf", "PDF documents | *.pdf *.PDF"),
-            ToolSaveAction::Stamp => ("Save Stamped PDF", "_stamped", "pdf", "PDF documents | *.pdf *.PDF"),
-            ToolSaveAction::MdToPdf => ("Export Markdown + LaTeX to PDF", "", "pdf", "PDF documents | *.pdf *.PDF"),
-            ToolSaveAction::PdfToMdSave => ("Export PDF to Markdown", "", "md", "Markdown documents | *.md *.markdown"),
+        let (title, ext, filter) = match action {
+            ToolSaveAction::MdToPdf => ("Export Markdown + LaTeX to PDF", "pdf", "PDF documents | *.pdf *.PDF"),
+            ToolSaveAction::PdfToMdSave => ("Export PDF to Markdown", "md", "Markdown documents | *.md *.markdown"),
         };
         let base_path = self
             .book
@@ -7815,7 +8517,7 @@ impl App {
             .or_else(|| self.md.as_ref().and_then(|m| m.path.clone()))
             .unwrap_or_else(|| PathBuf::from("document.pdf"));
         let stem = base_path.file_stem().and_then(|s| s.to_str()).unwrap_or("document");
-        let suggested = base_path.with_file_name(format!("{stem}{suffix}.{ext}"));
+        let suggested = base_path.with_file_name(format!("{stem}.{ext}"));
         let tell = self.tell.clone();
         std::thread::spawn(move || {
             let mut c = std::process::Command::new("zenity");
@@ -7912,7 +8614,6 @@ impl App {
                     },
                     Err(e) => self.mode = Mode::Message { title: "Export failed".into(), text: e },
                 }
-                return;
             }
             ToolSaveAction::PdfToMdSave => {
                 let md_text = self.extract_current_book_to_md();
@@ -7920,118 +8621,6 @@ impl App {
                     Ok(()) => self.show_toast(format!("Saved Markdown to {}", name(&path))),
                     Err(e) => self.mode = Mode::Message { title: format!("Can’t save {}", name(&path)), text: e.to_string() },
                 }
-                return;
-            }
-            _ => {}
-        }
-
-        let src_size = self.book.as_ref().and_then(|b| std::fs::metadata(&b.path).ok()).map_or(0, |m| m.len());
-        let doc_title = self.book.as_ref().map_or_else(|| "Document".into(), |b| name(&b.path));
-        let specs = match self.collect_book_specs(action == ToolSaveAction::Redact) {
-            Ok(s) => s,
-            Err(text) => {
-                self.mode = Mode::Message { title: "Export failed".into(), text };
-                return;
-            }
-        };
-
-        let mut opts = WriteOptions::default();
-        match action {
-            ToolSaveAction::Redact => {
-                opts.strip_metadata = true;
-                opts.strip_exif = true;
-            }
-            ToolSaveAction::Scrub => {
-                opts.strip_metadata = true;
-                opts.strip_exif = true;
-                opts.recompress_streams = true;
-            }
-            ToolSaveAction::Encrypt => {
-                let perms = Permissions {
-                    print: self.studio.perm_print,
-                    modify: self.studio.perm_modify,
-                    copy: self.studio.perm_copy,
-                    annotate: self.studio.perm_annotate,
-                };
-                opts.encrypt = Some(EncryptConfig {
-                    user_password: self.studio.user_pw.clone(),
-                    owner_password: self.studio.owner_pw.clone(),
-                    perms,
-                });
-            }
-            ToolSaveAction::Unlock => {
-                // Plain unencrypted write (opts.encrypt = None)
-            }
-            ToolSaveAction::Optimize => {
-                opts.recompress_streams = self.studio.opt_recompress;
-                opts.dedup_objects = self.studio.opt_dedup;
-                opts.strip_metadata = self.studio.opt_strip_meta;
-                opts.strip_exif = self.studio.opt_strip_meta;
-                opts.downsample_dpi = self.studio.opt_downsample_dpi;
-            }
-            ToolSaveAction::Stamp => {
-                opts.watermark = self.studio.watermark_config();
-                opts.header_footer = self.studio.header_footer_config(&doc_title);
-            }
-            ToolSaveAction::MdToPdf | ToolSaveAction::PdfToMdSave => unreachable!(),
-        }
-
-        match build_pdf_with_options(&specs, &opts) {
-            Ok((bytes, stats)) => {
-                if let Err(e) = std::fs::write(&path, &bytes) {
-                    self.mode = Mode::Message { title: format!("Can’t save {}", name(&path)), text: e.to_string() };
-                    return;
-                }
-                match action {
-                    ToolSaveAction::Redact => {
-                        let n = self.redact.total_count();
-                        self.redact = RedactState::default();
-                        self.side_cache = None;
-                        self.layout();
-                        self.show_toast(format!("Permanently redacted {n} regions → {}", name(&path)));
-                    }
-                    ToolSaveAction::Scrub => {
-                        self.show_toast(format!(
-                            "Scrubbed metadata ({} EXIF stripped) → {}",
-                            stats.exif_stripped,
-                            name(&path)
-                        ));
-                    }
-                    ToolSaveAction::Encrypt => {
-                        self.studio.user_pw.clear();
-                        self.studio.owner_pw.clear();
-                        self.show_toast(format!("Encrypted (AES-256 R6) → {}", name(&path)));
-                    }
-                    ToolSaveAction::Unlock => {
-                        self.show_toast(format!("Saved unlocked copy → {}", name(&path)));
-                    }
-                    ToolSaveAction::Optimize => {
-                        let out_sz = bytes.len() as u64;
-                        if src_size > 0 && out_sz < src_size {
-                            let pct = ((src_size - out_sz) as f64 * 100.0) / src_size as f64;
-                            self.show_toast(format!(
-                                "Optimized: {:.1} KB → {:.1} KB (-{pct:.0}%, {} deduped)",
-                                src_size as f64 / 1024.0,
-                                out_sz as f64 / 1024.0,
-                                stats.objects_deduped
-                            ));
-                        } else {
-                            self.show_toast(format!(
-                                "Optimized {} ({:.1} KB, {} deduped)",
-                                name(&path),
-                                out_sz as f64 / 1024.0,
-                                stats.objects_deduped
-                            ));
-                        }
-                    }
-                    ToolSaveAction::Stamp => {
-                        self.show_toast(format!("Stamped {} pages → {}", specs.len(), name(&path)));
-                    }
-                    _ => {}
-                }
-            }
-            Err(e) => {
-                self.mode = Mode::Message { title: format!("Can’t save {}", name(&path)), text: e.to_string() };
             }
         }
     }
@@ -8061,6 +8650,7 @@ impl App {
         self.remember();
         self.halt();
         self.studio.open = false;
+        self.save_menu = false;
         self.redact = RedactState::default();
         self.diff = None;
         self.book = None;
@@ -8885,5 +9475,70 @@ mod tests {
         app.draw(&mut px);
         app.key(&Key::Named(NamedKey::Escape), None);
         assert!(app.diff.is_none());
+    }
+
+    #[test]
+    fn save_submenu_and_in_memory_studio_edits() {
+        let pdf = b"%PDF-1.7\n\
+            1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+            2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj\n\
+            3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n\
+            4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n\
+            5 0 obj << /Length 44 >> stream\nBT /F1 18 Tf 72 700 Td (Secret Token 123) Tj ET\nendstream endobj\n";
+        let doc = Document::from_bytes(pdf.to_vec()).unwrap();
+        let mut app = App::new(Arc::new(|_| {}));
+        app.resize(1200, 800, 1.0);
+        app.show(PathBuf::from("work.pdf"), doc);
+
+        // Save button is always visible in PDF mode and opens the Save / Save As submenu
+        assert!(app.save_button_area().is_some());
+        assert_eq!(app.save_disabled_reason(), None);
+        app.click(Button::Save);
+        assert!(app.save_menu);
+        app.key(&Key::Named(NamedKey::Escape), None);
+        assert!(!app.save_menu);
+
+        // 1) Watermark stamp applies in-memory (undoable -> Save remains enabled!)
+        app.studio.wm_text = "DRAFT".into();
+        app.apply_stamp_in_memory();
+        assert!(app.book.as_ref().unwrap().dirty);
+        assert_eq!(app.save_disabled_reason(), None);
+        app.org_undo();
+        assert!(!app.book.as_ref().unwrap().dirty);
+
+        // 2) Lossless optimization keeps Save enabled; lossy downsample disables Save with reason
+        app.studio.apply_preset(tools_ui::OptPreset::Lossless);
+        app.apply_optimize_in_memory();
+        assert!(app.book.as_ref().unwrap().dirty);
+        assert_eq!(app.save_disabled_reason(), None);
+
+        app.studio.apply_preset(tools_ui::OptPreset::Compact);
+        app.apply_optimize_in_memory();
+        assert!(app.save_disabled_reason().unwrap().contains("irreversible"));
+
+        // 3) Metadata scrub & AES-256 encryption apply in-memory without saving, and disable Save
+        app.book.as_mut().unwrap().pending = PendingStudio::default();
+        app.toggle_scrub_metadata_in_memory();
+        assert!(app.save_disabled_reason().unwrap().contains("metadata"));
+        app.toggle_scrub_metadata_in_memory();
+        assert_eq!(app.save_disabled_reason(), None);
+
+        app.studio.user_pw = "pass123".into();
+        app.apply_encrypt_in_memory();
+        assert!(app.save_disabled_reason().unwrap().contains("Encrypting"));
+        assert!(app.studio.user_pw.is_empty());
+
+        // 4) Permanent redaction applies in-memory without saving, wipes page text, and disables Save!
+        app.enter_redact_mode();
+        app.point(Some((380.0, 130.0)));
+        app.press(true, false);
+        app.point(Some((760.0, 220.0)));
+        app.press(false, false);
+        assert_eq!(app.redact.total_count(), 1);
+        app.apply_redactions_in_memory();
+        assert!(!app.redact.active);
+        assert_eq!(app.redact.total_count(), 0);
+        assert!(app.book.as_ref().unwrap().dirty);
+        assert!(app.save_disabled_reason().unwrap().contains("redactions"));
     }
 }

@@ -460,6 +460,8 @@ fn snapshot(args: &[String]) {
             }
             "tools" => app.open_tools_tab(v),
             "redact" => app.enter_redact_mode(),
+            "apply_redactions" => app.apply_redactions_in_memory(),
+            "save_menu" => app.open_save_menu(),
             "diff" => app.open_diff_path(Path::new(v)),
             "diff_mode" => app.set_diff_mode(v),
             "end" => app.key(&Key::Named(NamedKey::End), None),

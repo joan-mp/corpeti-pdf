@@ -8,6 +8,7 @@ use crate::paint::{
     pack, Area, Fonts, Frame, Icon, Painter, Rgb, Style, ACCENT, ALERT, BAR, CANVAS, DIM, EDGE, OK, RAISED, TEXT,
 };
 use crate::view::Placed;
+use corpeti_core::crypt::EncryptConfig;
 use corpeti_core::diff::{render_visual_diff, DiffLine, DiffSummary};
 use corpeti_core::geom::Rect;
 use corpeti_core::render::{Cancel, Renderer};
@@ -92,6 +93,148 @@ pub enum OptPreset {
     Lossless,
     Balanced,
     Compact,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PendingOptimize {
+    pub recompress_streams: bool,
+    pub dedup_objects: bool,
+    pub strip_metadata: bool,
+    pub downsample_dpi: Option<u32>,
+}
+
+/// Document Studio edits applied in-memory to the current PDF/DjVu and written on Save / Save As….
+#[derive(Default, Clone)]
+pub struct PendingStudio {
+    /// Permanent redactions applied in memory (irreversible!).
+    pub redacted: bool,
+    /// Metadata & EXIF scrub staged for write (irreversible!).
+    pub scrub_metadata: bool,
+    /// AES-256 R6 encryption staged for write (irreversible!).
+    pub encrypt: Option<EncryptConfig>,
+    /// Explicitly remove password protection from an encrypted source PDF.
+    pub unlock: bool,
+    /// Optimize/compress settings staged for write.
+    pub optimize: Option<PendingOptimize>,
+}
+
+impl PendingStudio {
+    pub fn has_any(&self) -> bool {
+        self.redacted
+            || self.scrub_metadata
+            || self.encrypt.is_some()
+            || self.unlock
+            || self.optimize.is_some()
+    }
+
+    /// Short explanation if overwriting the original file via `Save` must be disabled.
+    pub fn save_disabled_reason(&self, is_djvu: bool) -> Option<&'static str> {
+        if is_djvu {
+            return Some("DjVu edits export to PDF — use Save As instead.");
+        }
+        if self.redacted {
+            return Some("Permanent redactions cannot be undone — use Save As.");
+        }
+        if self.encrypt.is_some() {
+            return Some("Encrypting locks the original file — use Save As.");
+        }
+        if self.optimize.is_some_and(|o| o.downsample_dpi.is_some()) {
+            return Some("Image downsampling is irreversible — use Save As.");
+        }
+        if self.scrub_metadata || self.optimize.is_some_and(|o| o.strip_metadata) {
+            return Some("Scrubbed metadata cannot be restored — use Save As.");
+        }
+        None
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SaveMenuHit {
+    Save,
+    SaveAs,
+    Inside,
+    Outside,
+}
+
+pub fn save_menu_areas(anchor: Area, win_w: f32) -> (Area, Area, Area) {
+    let mw = 196.0;
+    let mh = 76.0;
+    let x = anchor.x.clamp(8.0, (win_w - mw - 8.0).max(8.0));
+    let y = anchor.y + anchor.h + 5.0;
+    let card = Area::new(x, y, mw, mh);
+    let r_save = Area::new(x + 5.0, y + 5.0, mw - 10.0, 31.0);
+    let r_save_as = Area::new(x + 5.0, y + 40.0, mw - 10.0, 31.0);
+    (card, r_save, r_save_as)
+}
+
+pub fn save_menu_hit(anchor: Area, win_w: f32, x: f32, y: f32) -> SaveMenuHit {
+    let (card, r_save, r_save_as) = save_menu_areas(anchor, win_w);
+    if r_save.has(x, y) {
+        SaveMenuHit::Save
+    } else if r_save_as.has(x, y) {
+        SaveMenuHit::SaveAs
+    } else if card.has(x, y) {
+        SaveMenuHit::Inside
+    } else {
+        SaveMenuHit::Outside
+    }
+}
+
+pub fn draw_save_menu(
+    p: &mut Painter,
+    anchor: Area,
+    win_w: f32,
+    disabled_reason: Option<&str>,
+    pointer: Option<(f32, f32)>,
+) {
+    let (card, r_save, r_save_as) = save_menu_areas(anchor, win_w);
+
+    // Subtle elevation border + dark-glass surface
+    p.rect(Area::new(card.x - 1.0, card.y - 1.0, card.w + 2.0, card.h + 3.0), 9.0, EDGE, 0.85);
+    p.rect(card, 8.0, SURFACE, 1.0);
+    p.stroke_rect(card, 8.0, 1.0, BORDER_SOFT, 0.85);
+
+    let save_disabled = disabled_reason.is_some();
+    let hov_save = hovered(pointer, r_save);
+    let hov_as = hovered(pointer, r_save_as);
+
+    // Row 1: Save
+    if hov_save && !save_disabled {
+        p.rect(r_save, 6.0, RAISED, 1.0);
+    } else if hov_save && save_disabled {
+        p.rect(r_save, 6.0, CARD_BG, 0.65);
+    }
+    let save_fg = if save_disabled { [0x68, 0x6b, 0x74] } else { TEXT };
+    let sc_fg = if save_disabled { [0x54, 0x57, 0x60] } else { DIM };
+    p.text("Save", r_save.x + 10.0, r_save.y + 20.0, 13.0, save_fg);
+    let sw = p.fonts.width("Ctrl+S", 11.2);
+    p.text("Ctrl+S", r_save.x + r_save.w - sw - 10.0, r_save.y + 19.5, 11.2, sc_fg);
+
+    // Subtle hairline separator
+    p.rect(Area::new(card.x + 10.0, card.y + 38.0, card.w - 20.0, 1.0), 0.0, EDGE, 0.7);
+
+    // Row 2: Save As…
+    if hov_as {
+        p.rect(r_save_as, 6.0, RAISED, 1.0);
+    }
+    p.text("Save As…", r_save_as.x + 10.0, r_save_as.y + 20.0, 13.0, TEXT);
+    let aw = p.fonts.width("Ctrl+Shift+S", 11.2);
+    p.text("Ctrl+Shift+S", r_save_as.x + r_save_as.w - aw - 10.0, r_save_as.y + 19.5, 11.2, DIM);
+
+    // Hover explanation card when pointer is over the greyed-out Save item
+    if let Some(reason) = disabled_reason.filter(|_| hov_save) {
+        let tw = p.fonts.width(reason, 11.8) + 22.0;
+        let tip_x = if card.x + card.w + 8.0 + tw <= win_w - 8.0 {
+            card.x + card.w + 8.0
+        } else {
+            (card.x - tw - 8.0).max(8.0)
+        };
+        let tip = Area::new(tip_x, r_save.y + 1.0, tw, 29.0);
+        p.rect(Area::new(tip.x - 1.0, tip.y - 1.0, tip.w + 2.0, tip.h + 2.0), 7.5, EDGE, 0.85);
+        p.rect(tip, 6.5, CARD_BG, 1.0);
+        p.stroke_rect(tip, 6.5, 1.0, ACCENT, 0.65);
+        p.label(reason, tip, 11.8, TEXT);
+    }
 }
 
 pub struct StudioState {
@@ -714,6 +857,7 @@ pub fn draw_studio(
     w: f32,
     h: f32,
     state: &StudioState,
+    pending: &PendingStudio,
     has_book: bool,
     is_pdf: bool,
     has_md: bool,
@@ -798,8 +942,13 @@ pub fn draw_studio(
             p.stroke_rect(stat, 9.0, 1.0, BORDER_SOFT, 0.65);
             p.text_styled(Style::Bold, "Staged Redaction Marks", stat.x + 16.0, stat.y + 26.0, 13.0, TEXT);
             if redact_count == 0 {
-                p.text("No redaction regions staged yet.", stat.x + 16.0, stat.y + 52.0, 12.5, DIM);
-                p.text("Click 'Draw Redactions' to drag boxes on pages or redact selected text.", stat.x + 16.0, stat.y + 74.0, 11.8, [0x88, 0x8b, 0x94]);
+                if pending.redacted {
+                    draw_pill(p, stat.x + 16.0, stat.y + 40.0, "Permanent redactions applied — use Save As…", [0x45, 0x22, 0x24], [0xff, 0xa8, 0xa8]);
+                    p.text("Redacted regions are scrubbed in memory. Click Save → Save As… when ready.", stat.x + 16.0, stat.y + 84.0, 11.8, DIM);
+                } else {
+                    p.text("No redaction regions staged yet.", stat.x + 16.0, stat.y + 52.0, 12.5, DIM);
+                    p.text("Click 'Draw Redactions' to drag boxes on pages or redact selected text.", stat.x + 16.0, stat.y + 74.0, 11.8, [0x88, 0x8b, 0x94]);
+                }
             } else {
                 let msg = format!(
                     "{redact_count} {} staged across {redact_pages} {}",
@@ -807,15 +956,15 @@ pub fn draw_studio(
                     if redact_pages == 1 { "page" } else { "pages" }
                 );
                 draw_pill(p, stat.x + 16.0, stat.y + 40.0, &msg, [0x45, 0x22, 0x24], [0xff, 0xa8, 0xa8]);
-                p.text("Click 'Apply & Save…' to permanently sanitize affected pages to a new PDF.", stat.x + 16.0, stat.y + 84.0, 11.8, DIM);
+                p.text("Click 'Apply Redactions' to scrub pages in-place, then Save As… when ready.", stat.x + 16.0, stat.y + 84.0, 11.8, DIM);
             }
 
             // Workflow steps mini-guide
             let gy = cy + 244.0;
             for (i, step) in [
                 "1. Enter Redact Mode and drag crimson boxes over sensitive content.",
-                "2. Or select text first and press 'Redact Selection' in the top bar.",
-                "3. Apply permanently — Corpeti saves a clean, sanitized copy.",
+                "2. Click 'Apply Redactions' to permanently scrub text, vectors & pixels.",
+                "3. Use the header Save menu → Save As… to write the sanitized PDF.",
             ]
             .into_iter()
             .enumerate()
@@ -828,7 +977,7 @@ pub fn draw_studio(
             draw_button(
                 p,
                 Area::new(cx + 214.0, btn_y, 174.0, 38.0),
-                "Apply & Save…",
+                "Apply Redactions",
                 false,
                 true,
                 redact_count == 0,
@@ -853,9 +1002,20 @@ pub fn draw_studio(
             p.stroke_rect(mc, 9.0, 1.0, BORDER_SOFT, 0.65);
             p.text_styled(Style::Bold, "Metadata Inspector", mc.x + 14.0, mc.y + 25.0, 13.2, TEXT);
             let scrub_btn = Area::new(cx + cw - 168.0, cy + 14.0, 154.0, 32.0);
-            draw_button(p, scrub_btn, "Scrub & Save…", false, false, false, pointer);
+            draw_button(
+                p,
+                scrub_btn,
+                if pending.scrub_metadata { "Scrub Staged ✓" } else { "Scrub Metadata" },
+                false,
+                false,
+                false,
+                pointer,
+            );
 
-            if let Some(m) = &state.meta {
+            if pending.scrub_metadata {
+                draw_pill(p, mc.x + 14.0, mc.y + 42.0, "Staged — /Info, XMP & EXIF will be stripped on save", [0x1f, 0x35, 0x28], OK);
+                p.text("Click 'Scrub Staged ✓' again to cancel before saving.", mc.x + 14.0, mc.y + 82.0, 11.4, DIM);
+            } else if let Some(m) = &state.meta {
                 let has_any = !m.info.is_empty() || m.xmp_bytes > 0 || m.exif_images > 0;
                 if !has_any {
                     draw_pill(p, mc.x + 14.0, mc.y + 42.0, "Clean — No metadata detected", [0x1f, 0x35, 0x28], OK);
@@ -892,11 +1052,21 @@ pub fn draw_studio(
                 p.rect(uc, 9.0, [0x1d, 0x2f, 0x25], 1.0);
                 p.stroke_rect(uc, 9.0, 1.0, OK, 0.5);
                 p.text_styled(Style::Bold, "Encrypted PDF Unlocked", uc.x + 14.0, uc.y + 23.0, 12.8, OK);
-                p.text("Save a decrypted copy with no password.", uc.x + 14.0, uc.y + 41.0, 11.5, DIM);
+                p.text(
+                    if pending.unlock {
+                        "Password will be removed when you save."
+                    } else {
+                        "Remove password protection on save."
+                    },
+                    uc.x + 14.0,
+                    uc.y + 41.0,
+                    11.5,
+                    DIM,
+                );
                 draw_button(
                     p,
                     Area::new(cx + cw - 196.0, y + 11.0, 182.0, 32.0),
-                    "Save Unlocked Copy…",
+                    if pending.unlock { "Unlock Staged ✓" } else { "Remove Password" },
                     false,
                     false,
                     false,
@@ -969,11 +1139,18 @@ pub fn draw_studio(
                 );
             }
 
-            let can_enc = !state.user_pw.is_empty() || !state.owner_pw.is_empty();
+            let can_enc = !state.user_pw.is_empty() || !state.owner_pw.is_empty() || pending.encrypt.is_some();
+            if pending.encrypt.is_some() {
+                draw_pill(p, cx, card.y + card.h - 48.0, "AES-256 encryption staged for save", [0x38, 0x30, 0x24], ACCENT);
+            }
             draw_button(
                 p,
                 Area::new(cx + cw - 178.0, card.y + card.h - 56.0, 178.0, 36.0),
-                "Encrypt & Save…",
+                if pending.encrypt.is_some() && state.user_pw.is_empty() && state.owner_pw.is_empty() {
+                    "Clear Encryption"
+                } else {
+                    "Apply Encryption"
+                },
                 true,
                 false,
                 !can_enc,
@@ -1041,10 +1218,13 @@ pub fn draw_studio(
                 ry += 44.0;
             }
 
+            if pending.optimize.is_some() {
+                draw_pill(p, cx, card.y + card.h - 48.0, "Optimization staged for save", [0x1f, 0x35, 0x28], OK);
+            }
             draw_button(
                 p,
                 Area::new(cx + cw - 178.0, card.y + card.h - 56.0, 178.0, 36.0),
-                "Optimize & Save…",
+                "Apply Optimization",
                 true,
                 false,
                 false,
@@ -1145,7 +1325,7 @@ pub fn draw_studio(
             draw_button(
                 p,
                 Area::new(cx + cw - 178.0, card.y + card.h - 56.0, 178.0, 36.0),
-                "Apply & Save…",
+                "Apply Stamp",
                 true,
                 false,
                 !can_stamp,
@@ -1376,7 +1556,7 @@ pub fn draw_redact_bar(
     if has_selection {
         draw_button(p, l.sel_btn, "Redact Selection", false, false, false, pointer);
     }
-    draw_button(p, l.apply_btn, "Apply & Save…", false, true, staged_count == 0, pointer);
+    draw_button(p, l.apply_btn, "Apply Redactions", false, true, staged_count == 0, pointer);
     draw_button(p, l.clear_btn, "Clear", false, false, staged_count == 0, pointer);
     draw_button(p, l.done_btn, "Done", false, false, false, pointer);
 }
