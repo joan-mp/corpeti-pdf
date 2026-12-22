@@ -549,6 +549,21 @@ const TILE: [i32; 2] = [640, 512];
 /// Size of the sample that tells if tiles are any good.
 const SAMPLE: [i32; 2] = [320, 256];
 
+/// Pixels of the picture that stands in for a page too large to draw whole.
+const SMALL: f64 = 2e6;
+
+/// All of a page of this size at this scale, in about `SMALL` pixels. It is
+/// the same at any scale.
+fn small(page: usize, scale: f64, (w, h): (i32, i32)) -> (Part, (i32, i32)) {
+    let (pw, ph) = (w as f64 / scale, h as f64 / scale);
+    // To three digits: sizes come in whole pixels.
+    let s = (SMALL / (pw * ph)).sqrt();
+    let unit = 10f64.powf(s.log10().floor() - 2.0);
+    let s = (s / unit).round() * unit;
+    let size = (((pw * s).round() as i32).max(1), ((ph * s).round() as i32).max(1));
+    (Part { page, scale: s, part: [0, 0, size.0, size.1] }, size)
+}
+
 impl App {
     pub fn new(tell: Tell) -> App {
         App {
@@ -5041,6 +5056,9 @@ impl App {
 
     /// Ask for the pages in sight, then for the ones next to them.
     fn want(&mut self, now: Instant) {
+        if let Some(b) = &self.book {
+            b.pool.stir();
+        }
         if let Some(z) = self.zoomed.filter(|_| !self.eager) {
             let until = z + Duration::from_millis(70);
             if now < until {
@@ -5099,6 +5117,15 @@ impl App {
                     let i1 = (x + w - 1) / TILE[0];
                     let j0 = y / TILE[1];
                     let j1 = (y + h - 1) / TILE[1];
+                    // Scrolling may be faster than tiles are drawn: a small picture
+                    // of all of the page shows until they are there. Smaller
+                    // pages that are slow get theirs from the pool.
+                    if all > WHOLE {
+                        let (k, size) = small(p.page, v.scale, (p.w, p.h));
+                        if !b_pool.stand_in(&k) {
+                            wants.push((k, size));
+                        }
+                    }
                     let mut tiles = Vec::new();
                     for j in j0..=j1 {
                         for i in i0..=i1 {
@@ -5114,8 +5141,8 @@ impl App {
                     let max_i = (p.w - 1) / TILE[0];
                     let max_j = (p.h - 1) / TILE[1];
                     let mut ring = Vec::new();
-                    for j in j0.saturating_sub(1)..=(j1 + 1).min(max_j) {
-                        for i in i0.saturating_sub(1)..=(i1 + 1).min(max_i) {
+                    for j in (j0 - 1).max(0)..=(j1 + 1).min(max_j) {
+                        for i in (i0 - 1).max(0)..=(i1 + 1).min(max_i) {
                             if i >= i0 && i <= i1 && j >= j0 && j <= j1 {
                                 continue;
                             }
@@ -5454,11 +5481,13 @@ impl App {
                         }));
                     }
                     Some(s) => {
-                        picture(f, &s, &at, on, *scale);
-                        for t in b.pool.exact(p.page, *scale) {
-                            if !Arc::ptr_eq(&t, &s) {
-                                copy(f, &t, &at, on);
-                            }
+                        let exact = b.pool.exact(p.page, *scale);
+                        // Not where it would be painted over.
+                        for [y, h] in uncovered(&exact, &at, on) {
+                            picture(f, &s, &at, [on[0], y, on[2], h], *scale);
+                        }
+                        for t in exact {
+                            copy(f, &t, &at, on);
                         }
                     }
                     None => {
@@ -9171,6 +9200,35 @@ fn browse(uri: &str) {
     platform::open_uri(uri);
 }
 
+/// The bands of `on` (top and height) that these parts of a page do not cover
+/// from side to side.
+fn uncovered(parts: &[Arc<Shot>], at: &Placed, on: [i32; 4]) -> Vec<[i32; 2]> {
+    let (left, right, bottom) = (on[0] - at.x, on[0] - at.x + on[2], on[1] + on[3]);
+    let mut boxes: Vec<[i32; 4]> = parts.iter().map(|s| s.key.part).filter(|b| b[0] < right && b[0] + b[2] > left).collect();
+    boxes.sort_unstable();
+    let mut edges = vec![on[1], bottom];
+    edges.extend(boxes.iter().flat_map(|b| [at.y + b[1], at.y + b[1] + b[3]]).filter(|y| (on[1]..bottom).contains(y)));
+    edges.sort_unstable();
+    edges.dedup();
+    let mut out: Vec<[i32; 2]> = Vec::new();
+    for e in edges.windows(2) {
+        // From left to right, how far they reach without a gap.
+        let mut x = left;
+        for b in boxes.iter().filter(|b| at.y + b[1] <= e[0] && at.y + b[1] + b[3] >= e[1]) {
+            if b[0] <= x {
+                x = x.max(b[0] + b[2]);
+            }
+        }
+        if x < right {
+            match out.last_mut().filter(|l| l[0] + l[1] == e[0]) {
+                Some(l) => l[1] += e[1] - e[0],
+                None => out.push([e[0], e[1] - e[0]]),
+            }
+        }
+    }
+    out
+}
+
 /// Put what there is of a picture where it goes, as it is.
 fn copy(f: &mut Frame, s: &Shot, at: &Placed, on: [i32; 4]) {
     let [px, py, pw, ph] = s.key.part;
@@ -9216,20 +9274,41 @@ fn picture(f: &mut Frame, s: &Shot, at: &Placed, on: [i32; 4], scale: f64) {
         let g = ((a & 0xff00) * (256 - t) + (b & 0xff00) * t) >> 8 & 0xff00;
         rb | g
     };
+    const BAND: usize = 64;
     let (w, rows) = (f.w, on[1] as usize..(on[1] + on[3]) as usize);
-    let line = |(i, row): (usize, &mut [u32])| {
-        let row = &mut row[on[0] as usize..(on[0] + on[2]) as usize];
-        let Some((y, ty)) = place(((on[1] - at.y + i as i32) as f64 + 0.5) * ky - 0.5, py, ph) else { return row.fill(0xffffff) };
-        let a = &s.px[y as usize * pw as usize..][..pw as usize];
-        let b = &s.px[(y as i32 + 1).min(ph - 1) as usize * pw as usize..][..pw as usize];
-        for (d, c) in row.iter_mut().zip(&cols) {
-            *d = match *c {
-                None => 0xffffff,
-                Some((x, tx)) => {
-                    let (x, n) = (x as usize, (x as usize + 1).min(pw as usize - 1));
-                    mix(mix(a[x], a[n], tx), mix(b[x], b[n], tx), ty)
-                }
+    // A row of the picture, as wide as on screen.
+    let widen = |y: usize, to: &mut Vec<u32>| {
+        let a = &s.px[y * pw as usize..][..pw as usize];
+        to.clear();
+        to.extend(cols.iter().map(|c| match *c {
+            None => 0xffffff,
+            Some((x, t)) => mix(a[x as usize], a[(x as usize + 1).min(pw as usize - 1)], t),
+        }));
+    };
+    // Some rows on screen. Many lie between the same two of the picture.
+    let band = |(n, band): (usize, &mut [u32])| {
+        let (mut above, mut below) = ((usize::MAX, Vec::new()), (usize::MAX, Vec::new()));
+        for (i, row) in band.chunks_exact_mut(w).enumerate() {
+            let row = &mut row[on[0] as usize..(on[0] + on[2]) as usize];
+            let Some((y, t)) = place(((on[1] - at.y + (n * BAND + i) as i32) as f64 + 0.5) * ky - 0.5, py, ph) else {
+                row.fill(0xffffff);
+                continue;
             };
+            let (y, next) = (y as usize, (y as usize + 1).min(ph as usize - 1));
+            if above.0 != y {
+                std::mem::swap(&mut above, &mut below);
+                if above.0 != y {
+                    widen(y, &mut above.1);
+                    above.0 = y;
+                }
+            }
+            if below.0 != next {
+                widen(next, &mut below.1);
+                below.0 = next;
+            }
+            for ((d, &a), &b) in row.iter_mut().zip(&above.1).zip(&below.1) {
+                *d = mix(a, b, t);
+            }
         }
     };
     let px = &mut f.px[rows.start * w..rows.end * w];
@@ -9237,8 +9316,8 @@ fn picture(f: &mut Frame, s: &Shot, at: &Placed, on: [i32; 4], scale: f64) {
     // the window would stand still.
     static WINDOW: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     match WINDOW.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(4).thread_name(|_| "window".into()).build().ok()) {
-        Some(p) => p.install(|| px.par_chunks_exact_mut(w).enumerate().with_min_len(32).for_each(line)),
-        None => px.chunks_exact_mut(w).enumerate().for_each(line),
+        Some(p) => p.install(|| px.par_chunks_mut(w * BAND).enumerate().for_each(band)),
+        None => px.chunks_mut(w * BAND).enumerate().for_each(band),
     }
 }
 
@@ -9258,6 +9337,65 @@ fn insert(list: &mut Vec<OutlineItem>, open: &mut HashSet<usize>, id: ObjRef, it
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn a_stretched_picture_is_mixed_from_its_four_nearest() {
+        let (sw, sh) = (7usize, 5usize);
+        let px: Vec<u32> = (0..sw * sh).map(|i| (i as u32 * 0x2b4d1f) & 0xffffff).collect();
+        let shot = Shot { key: Part { page: 0, scale: 1.0, part: [0, 0, 7, 5] }, full: (7, 5), px: px.clone() };
+        for (w, h, y) in [(200, 150, -20), (4, 3, 0), (300, 40, 3)] {
+            let at = Placed { page: 0, x: -3, y, w, h };
+            let (fw, fh) = (190usize, 140usize);
+            let on = [0, y.max(0), (w - 3).min(190), (y + h).min(140) - y.max(0)];
+            let mut got = vec![1u32; fw * fh];
+            picture(&mut Frame { px: &mut got, w: fw, h: fh }, &shot, &at, on, 9.0);
+            for (i, &g) in got.iter().enumerate() {
+                let (x, yy) = ((i % fw) as i32, (i / fw) as i32);
+                if x >= on[2] || yy < on[1] || yy >= on[1] + on[3] {
+                    assert_eq!(g, 1);
+                    continue;
+                }
+                let spot = |v: i32, n: usize, all: i32| {
+                    let v = ((v as f64 + 0.5) * (n as f64 / all as f64) - 0.5).clamp(0.0, (n - 1) as f64);
+                    (v as usize, (v as usize + 1).min(n - 1), v.fract())
+                };
+                let ((a, b, t), (c, d, u)) = (spot(x - at.x, sw, w), spot(yy - at.y, sh, h));
+                for bit in [0, 8, 16] {
+                    let p = |x: usize, y: usize| (px[y * sw + x] >> bit & 255) as f64;
+                    let want = (p(a, c) * (1.0 - t) + p(b, c) * t) * (1.0 - u) + (p(a, d) * (1.0 - t) + p(b, d) * t) * u;
+                    assert!((want - (g >> bit & 255) as f64).abs() <= 3.0, "{x} {yy}: {want} {g:x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_what_no_tile_covers_is_painted_below() {
+        let shot = |part: [i32; 4]| Arc::new(Shot { key: Part { page: 0, scale: 2.0, part }, full: (1000, 5000), px: Vec::new() });
+        let at = Placed { page: 0, x: 10, y: -500, w: 1000, h: 5000 };
+        let on = [10, 0, 1000, 1500];
+        let row = |y| [shot([0, y, 640, 512]), shot([640, y, 360, 512])];
+        // None, all, and one row of three.
+        assert_eq!(uncovered(&[], &at, on), [[0, 1500]]);
+        let all: Vec<_> = [0, 512, 1024, 1536].into_iter().flat_map(row).collect();
+        assert!(uncovered(&all, &at, on).is_empty());
+        assert_eq!(uncovered(&row(512), &at, on), [[0, 12], [524, 976]]);
+        // Half a row is as good as none; one shot of all is enough.
+        assert_eq!(uncovered(&row(512)[1..], &at, on), [[0, 1500]]);
+        assert!(uncovered(&[shot([0, 0, 1000, 5000])], &at, on).is_empty());
+    }
+
+    #[test]
+    fn the_small_picture_is_the_same_at_any_zoom() {
+        let (pw, ph) = (612.0, 9000.0);
+        let one = small(3, 2.0, (1224, 18000));
+        for z in [2.3f64, 4.7, 9.1, 33.3] {
+            assert_eq!(small(3, z, ((pw * z) as i32, (ph * z) as i32)), one);
+        }
+        let (k, (w, h)) = one;
+        assert_eq!(k.part, [0, 0, w, h]);
+        assert!((1.9e6..2.1e6).contains(&(w as f64 * h as f64)));
+    }
 
     #[test]
     fn entries_go_below_theirs() {

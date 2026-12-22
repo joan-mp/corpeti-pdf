@@ -6,12 +6,15 @@ panning and memory, on long, large and heavy files.
     session.py NAME... FILE... only these; any PDF will do
     session.py --save          record the results in session_results.json
     session.py --runs 3        medians of three (default 1; 45 s a file each)
+    session.py --against BIN   next to an older viewer, run in turns with this
+                               one: the way to tell small differences, or any
+                               when the computer is not as it was when recorded
 
 BIN is the viewer (default target/release/corpeti-pdf). What it does is in
 crates/viewer/src/session.rs. Nothing else should run meanwhile. The files
 stay out of the repository; those that are missing are left out.
 """
-import json, os, statistics, subprocess, sys
+import glob, json, os, statistics, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.expanduser("~/projects/corpeti-bench/")
@@ -35,6 +38,8 @@ ROWS = [
     ("scroll: longest frame, ms", "scroll frame_ms worst", 8),
     ("scroll: late frames", "scroll late", 3),
     ("scroll: blank, % of the pages", "scroll blank", 1),
+    ("scroll, after zooming: blank, %", "scroll_again blank", 1),
+    ("scroll, after zooming: late frames", "scroll_again late", 3),
     ("jump: sharp, ms", "jump sharp_ms median", 5),
     ("jump: slowest, ms", "jump sharp_ms worst", 15),
     ("20 jumps in a hurry: last sharp, ms", "hurry sharp_ms", 15),
@@ -63,8 +68,22 @@ def get(d, path):
     return d * 100 if path.split()[-1] in ("blank", "blurry") else d
 
 
+def middle(runs, where):
+    v = [get(g, where) for g in runs]
+    return None if None in v else round(statistics.median(v), 2)
+
+
+def on_battery():
+    try:
+        return any(open(f).read().strip() == "0" for f in glob.glob("/sys/class/power_supply/A*/online"))
+    except OSError:
+        return False
+
+
 def main():
-    args, save, runs = sys.argv[1:], False, 1
+    args, save, runs, against = sys.argv[1:], False, 1, None
+    if "--against" in args:
+        i = args.index("--against"); against = os.path.abspath(args[i + 1]); del args[i:i + 2]
     if "--save" in args:
         args.remove("--save"); save = True
     if "--runs" in args:
@@ -74,26 +93,33 @@ def main():
     old = json.load(open(OUT)) if os.path.exists(OUT) else {}
     known = old.get("files", {}) if old.get("size") == SIZE else {}
     new = {}
+    if on_battery():
+        print("On battery: slower than on mains." + ("" if against else " Do not compare with the recorded results; use --against."))
+        if save:
+            sys.exit("Not recorded.")
     for name, path in files.items():
         if not os.path.exists(path):
             print(f"\n{name}: {path} is missing")
             continue
-        got = []
-        for _ in range(runs):
-            r = subprocess.run([BIN, "--session", SIZE, path], capture_output=True, text=True, timeout=1800)
-            if r.returncode or not r.stdout.strip():
-                print(f"\n{name}: FAILED ({r.returncode}) {r.stderr.strip()[-300:]}")
-                break
-            got.append(json.loads(r.stdout.strip().splitlines()[-1]))
-        if len(got) < runs:
+        got, before = [], []
+        for i in range(runs):
+            turns = [(BIN, got)] + [(against, before)] * bool(against)
+            for exe, to in turns[::-1] if i % 2 else turns:
+                r = subprocess.run([exe, "--session", SIZE, path], capture_output=True, text=True, timeout=1800)
+                if r.returncode or not r.stdout.strip():
+                    print(f"\n{name}: {exe} FAILED ({r.returncode}) {r.stderr.strip()[-300:]}")
+                else:
+                    to.append(json.loads(r.stdout.strip().splitlines()[-1]))
+        if len(got) < runs or against and len(before) < runs:
             continue
+        if against:
+            known[name] = {w: middle(before, w) for _, w, _ in ROWS}
         new[name] = {"pages": got[0]["pages"], "mb": round(os.path.getsize(path) / 1e6, 1)}
-        print(f"\n{name}: {new[name]['pages']} pages, {new[name]['mb']} MB{'':14}{'now':>9} {'recorded':>9}")
+        print(f"\n{name}: {new[name]['pages']} pages, {new[name]['mb']} MB{'':14}{'now':>9} {'before' if against else 'recorded':>9}")
         for label, where, least in ROWS:
-            v = [get(g, where) for g in got]
-            if None in v:
+            v = middle(got, where)
+            if v is None:
                 continue
-            v = round(statistics.median(v), 2)
             new[name][where] = v
             was = known.get(name, {}).get(where)
             note = ""
@@ -102,7 +128,7 @@ def main():
             print(f"  {label:38}{v:9.1f} {'' if was is None else format(was, '9.1f')}{note}", flush=True)
     if save:
         # What was not run stays as it was.
-        json.dump({"size": SIZE, "files": {**known, **new}}, open(OUT, "w"), indent=1)
+        json.dump({"size": SIZE, "files": {**old.get("files", {}), **new}}, open(OUT, "w"), indent=1)
         print("\nrecorded in", OUT)
 
 

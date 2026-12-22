@@ -374,6 +374,8 @@ struct State {
     preview_want: Option<PreviewReq>,
     preview_running: Option<(PreviewReq, Cancel)>,
     preview: Option<Arc<PreviewShot>>,
+    /// When something was last drawn, or done by who reads.
+    stirred: Option<Instant>,
     closed: bool,
 }
 
@@ -813,6 +815,19 @@ impl Pool {
     /// together. None if it is slow, but a small sample has to tell.
     pub fn tiled(&self, page: usize, pixels: i64, sample: i64) -> Option<bool> {
         self.0.state.lock().tiled(page, pixels, sample)
+    }
+
+    /// Somebody is reading: not the time to give back memory.
+    pub fn stir(&self) {
+        self.0.state.lock().stirred = Some(Instant::now());
+    }
+
+    /// Whether there is a picture of the whole page, other than this one, that
+    /// is not much worse.
+    pub fn stand_in(&self, key: &Key) -> bool {
+        let s = self.0.state.lock();
+        let good = |k: &Key, full: (i32, i32)| k.page == key.page && k != key && k.part == [0, 0, full.0, full.1] && k.scale > key.scale * 0.7;
+        s.shots.iter().any(|t| !t.shot.px.is_empty() && good(&t.shot.key, t.shot.full)) || s.packed.iter().any(|p| good(&p.key, p.full))
     }
 
     pub fn has(&self, key: &Key) -> bool {
@@ -1368,9 +1383,20 @@ impl Shared {
                         s = self.state.lock();
                     }
                     Ok(None) if self.drew.load(Ordering::Relaxed) => {
-                        // Nothing to do for a while: give back memory.
-                        if self.work.wait_for(&mut s, REST).timed_out() && s.running.is_empty() && self.drew.swap(false, Ordering::Relaxed) {
+                        // Give back memory once nothing was drawn and nobody
+                        // did anything for a while. While fingers zoom, no
+                        // page is drawn, but all will be needed right after.
+                        let calm = s.stirred.map(|t| t + REST);
+                        if let Some(calm) = calm.filter(|&c| Instant::now() < c) {
+                            self.work.wait_until(&mut s, calm);
+                        } else if !s.running.is_empty() {
+                            self.work.wait_for(&mut s, REST);
+                        } else if self.drew.swap(false, Ordering::Relaxed) {
                             drop(s);
+                            let all: Vec<_> = self.renderers.lock().values().cloned().collect();
+                            for r in all {
+                                r.cache.shrink();
+                            }
                             corpeti_core::alloc::trim();
                             s = self.state.lock();
                         }
@@ -1393,6 +1419,7 @@ impl Shared {
             };
             let mut s = self.state.lock();
             s.running.retain(|r| !Arc::ptr_eq(&r.cancel.0, &cancel.0));
+            s.stirred = Some(Instant::now());
             if !cancel.is_set() {
                 if !batch.is_empty() {
                     if let Some(union_px) = px {
@@ -2223,6 +2250,22 @@ mod tests {
         start(&mut s, t);
         assert_eq!(s.next(t).err(), Some(t + SLOW));
         assert!(start(&mut s, t + SLOW).rough);
+    }
+
+    #[test]
+    fn memory_is_kept_while_somebody_reads() {
+        let doc = Document::from_bytes(b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj 3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]>>endobj trailer<</Root 1 0 R>>".to_vec()).unwrap();
+        let pool = Pool::new(doc, Box::new(|| {}));
+        pool.0.drew.store(true, Ordering::Relaxed);
+        // As with two fingers: nothing is drawn, for longer than a rest.
+        let t = Instant::now();
+        while t.elapsed() < REST + REST / 3 {
+            pool.stir();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pool.0.drew.load(Ordering::Relaxed));
+        std::thread::sleep(REST + REST / 3);
+        assert!(!pool.0.drew.load(Ordering::Relaxed));
     }
 
     #[test]

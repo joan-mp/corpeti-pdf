@@ -65,6 +65,23 @@ impl ResourceCache {
     }
 }
 
+impl ResourceCache {
+    /// Nobody is reading: keep only what was used last. Most of the rest is
+    /// of pages and sizes that are gone from sight, and all can be made again.
+    pub fn shrink(&self) {
+        self.images.lock().shrink(IMAGE_BUDGET / REST);
+        self.impostors.lock().shrink(IMPOSTOR_BUDGET / REST);
+        self.shadings.lock().shrink(SHADING_BUDGET / REST);
+        self.tiles.lock().shrink(TILE_BUDGET / REST);
+        self.glyphs.shrink(GLYPH_BUDGET / REST);
+        // Left there by drawings that were cancelled.
+        pool::clear();
+    }
+}
+
+/// At rest, caches keep this part of what they may otherwise.
+const REST: usize = 8;
+
 /// Rendered cells of colored tiling patterns.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct TileKey {
@@ -92,7 +109,10 @@ impl TileCache {
     }
     pub(crate) fn put(&mut self, k: TileKey, v: Arc<tiny_skia::Pixmap>) {
         self.list.push((k, v));
-        while self.list.len() > 256 || self.list.len() > 1 && self.list.iter().map(|e| e.1.data().len()).sum::<usize>() > TILE_BUDGET {
+        self.shrink(TILE_BUDGET);
+    }
+    fn shrink(&mut self, to: usize) {
+        while self.list.len() > 256 || self.list.len() > 1 && self.list.iter().map(|e| e.1.data().len()).sum::<usize>() > to {
             self.list.remove(0);
         }
     }
@@ -129,7 +149,10 @@ impl ShadingCache {
             return;
         }
         self.list.push((k, v));
-        while self.list.iter().map(|e| e.1.len()).sum::<usize>() > SHADING_BUDGET {
+        self.shrink(SHADING_BUDGET);
+    }
+    fn shrink(&mut self, to: usize) {
+        while self.list.iter().map(|e| e.1.len()).sum::<usize>() > to {
             self.list.remove(0);
         }
     }
@@ -185,6 +208,15 @@ impl Glyphs {
         }
         c.map.insert(k, v);
     }
+    /// They are not told apart by age.
+    fn shrink(&self, to: usize) {
+        for p in &self.0 {
+            let mut c = p.write();
+            if c.bytes > to / self.0.len() {
+                *c = GlyphCache::default();
+            }
+        }
+    }
 }
 
 /// Rendered isolated groups, keyed by form, resolution and inherited state.
@@ -224,7 +256,10 @@ impl ImpostorCache {
         if let Some((old, _)) = self.map.insert(k, (v, self.tick)) {
             self.bytes -= old.memory();
         }
-        while self.bytes > IMPOSTOR_BUDGET && self.map.len() > 1 {
+        self.shrink(IMPOSTOR_BUDGET);
+    }
+    fn shrink(&mut self, to: usize) {
+        while self.bytes > to && self.map.len() > 1 {
             let (&key, _) = self.map.iter().min_by_key(|(_, v)| v.1).unwrap();
             let (v, _) = self.map.remove(&key).unwrap();
             self.bytes -= v.memory();
@@ -256,8 +291,14 @@ impl ImageCache {
     pub(crate) fn put(&mut self, k: ImageKey, v: Arc<DecodedImage>) {
         self.tick += 1;
         self.bytes += v.rgba.len();
-        self.map.insert(k, (v, self.tick));
-        while self.bytes > IMAGE_BUDGET && self.map.len() > 1 {
+        // Two may have made the same one at a time.
+        if let Some((old, _)) = self.map.insert(k, (v, self.tick)) {
+            self.bytes -= old.rgba.len();
+        }
+        self.shrink(IMAGE_BUDGET);
+    }
+    fn shrink(&mut self, to: usize) {
+        while self.bytes > to && self.map.len() > 1 {
             let (&key, _) = self.map.iter().min_by_key(|(_, v)| v.1).unwrap();
             let (v, _) = self.map.remove(&key).unwrap();
             self.bytes -= v.rgba.len();
