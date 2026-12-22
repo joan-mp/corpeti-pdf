@@ -2,6 +2,7 @@
 
 use super::iw44::Wavelets;
 use super::jb2::{self, Bits, Blit, Picture};
+use super::notes::Show;
 use super::{u16_at, u24_at, Blob, Info, Pixels, Shapes, Tag};
 use std::sync::Arc;
 
@@ -18,6 +19,8 @@ pub struct Page {
     mask: Option<Bits>,
     ink: Ink,
     paper: Option<Pixels>,
+    /// How light each value is to be, if not as it is.
+    light: Option<Box<[f32; 256]>>,
 }
 
 impl Page {
@@ -54,7 +57,7 @@ impl Page {
             }
             bits = Some(m.bits);
         }
-        Some(Page { info, mask: bits, ink, paper })
+        Some(Page { info, mask: bits, ink, paper, light: info.light() })
     }
 
     /// About how many bytes it takes.
@@ -71,6 +74,11 @@ impl Page {
     /// The part `[x, y, w, h]` of the page drawn `full` pixels large and
     /// turned `turns` quarters to the left, as 0x00RRGGBB.
     pub fn draw(&self, full: (u32, u32), part: [u32; 4], turns: u32) -> Vec<u32> {
+        self.draw_some(full, part, turns, Show::ALL)
+    }
+
+    /// The same with only some of what makes the page.
+    pub fn draw_some(&self, full: (u32, u32), part: [u32; 4], turns: u32, show: Show) -> Vec<u32> {
         let turns = (self.info.turns + turns) % 4;
         let [x, y, w, h] = part.map(|v| v as usize);
         let (fw, fh) = (full.0 as usize, full.1 as usize);
@@ -83,7 +91,7 @@ impl Page {
             2 => ((fw, fh), [fw.saturating_sub(x + w), fh.saturating_sub(y + h), w, h], (-1, 0), (0, -1)),
             _ => ((fh, fw), [y, fw.saturating_sub(x + w), h, w], (0, -1), (1, 0)),
         };
-        let px = self.upright(size, from);
+        let px = self.upright(size, from, show);
         if turns == 0 {
             return px;
         }
@@ -97,21 +105,27 @@ impl Page {
         out
     }
 
-    fn upright(&self, full: (usize, usize), [x, y, w, h]: [usize; 4]) -> Vec<u32> {
+    fn upright(&self, full: (usize, usize), [x, y, w, h]: [usize; 4], show: Show) -> Vec<u32> {
+        // A photograph in black and white is still that photograph.
+        let paper = show.paper || self.mask.is_none() && show == Show::BLACK;
+        let light = |c: [f32; 3]| match &self.light {
+            Some(l) => c.map(|v| l[(v + 0.5) as usize & 255]),
+            None => c,
+        };
         let (pw, ph) = (self.info.w as f64, self.info.h as f64);
-        let mut paper = self.paper.as_ref().map(|p| Sampler::new(p, (pw, ph), full, (x, w), false));
+        let mut paper = self.paper.as_ref().filter(|_| paper).map(|p| Sampler::new(p, (pw, ph), full, (x, w), false));
         let mut ink = match &self.ink {
-            Ink::Picture(p) => Some(Sampler::new(p, (pw, ph), full, (x, w), true)),
+            Ink::Picture(p) if show.colours => Some(Sampler::new(p, (pw, ph), full, (x, w), true)),
             _ => None,
         };
         let plain = match &self.ink {
-            Ink::Plain(c) => c.map(f32::from),
+            Ink::Plain(c) if show.colours => light(c.map(f32::from)),
             _ => [0.0; 3],
         };
-        let mask = self.mask.as_ref().map(|m| (m, Across::new(m.w, full.0, x, w), m.h as f64 / full.1 as f64));
+        let mask = self.mask.as_ref().filter(|_| show.ink).map(|m| (m, Across::new(m.w, full.0, x, w), m.h as f64 / full.1 as f64));
         // Colours of shapes and how much of each pixel they cover.
         let mut each = match (&self.ink, &mask) {
-            (Ink::Each { .. }, Some(_)) => self.shapes(full, [x, y, w, h]),
+            (Ink::Each { .. }, Some(_)) if show.colours => self.shapes(full, [x, y, w, h]),
             _ => Vec::new(),
         };
         let mut out = Vec::with_capacity(w * h);
@@ -130,14 +144,14 @@ impl Page {
             let inked = cover.iter().any(|&c| c > 0.0);
             let ink = ink.as_mut().filter(|_| inked).map(|p| p.row(row));
             for i in 0..w {
-                let under = paper.map_or([255.0; 3], |p| p[i]);
+                let under = paper.map_or([255.0; 3], |p| light(p[i]));
                 let a = cover[i].min(1.0);
                 let c = if a <= 0.0 {
                     under
                 } else {
                     let over = match (ink, each.get_mut((row - y) * w + i)) {
-                        (Some(p), _) => p[i],
-                        (_, Some(&mut [r, g, b, n])) if n > 0.0 => [r / n, g / n, b / n],
+                        (Some(p), _) => light(p[i]),
+                        (_, Some(&mut [r, g, b, n])) if n > 0.0 => light([r / n, g / n, b / n]),
                         _ => plain,
                     };
                     std::array::from_fn(|k| under[k] + (over[k] - under[k]) * a)

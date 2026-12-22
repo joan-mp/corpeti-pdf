@@ -2,15 +2,21 @@
 //! the ink and one for the paper. Written after the public specification of
 //! the format (DjVu 3, LizardTech 2005); section numbers are its.
 
+mod from_pdf;
 mod iw44;
 mod jb2;
+mod notes;
 mod page;
+mod write;
 mod zp;
 
+pub use from_pdf::{from_pdf, zones};
+pub use jb2::Bits;
+pub use notes::{Area, Border, Notes, Shape, Show, Zoom};
 pub use page::Page;
+pub use write::{Book, Ink, Leaf, NewPage, Thumbnails};
 
 use crate::error::{Error, Result};
-use jb2::Bits;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -24,10 +30,18 @@ const MOST_PIXELS: usize = 1 << 27;
 const MOST_BYTES: usize = 64 << 20;
 
 /// Colours, rows from the bottom.
-struct Pixels {
-    w: usize,
-    h: usize,
-    px: Vec<u8>,
+#[derive(Clone)]
+pub struct Pixels {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<u8>,
+}
+
+impl Pixels {
+    /// From rows that begin at the top, three bytes a pixel.
+    pub fn from_top(w: usize, h: usize, rgb: &[u8]) -> Pixels {
+        Pixels { w, h, px: rgb.chunks_exact((3 * w).max(1)).take(h).rev().flatten().copied().collect() }
+    }
 }
 
 enum Source {
@@ -78,6 +92,11 @@ fn chunks(data: &[u8]) -> impl Iterator<Item = (Tag, Range<usize>)> + '_ {
     })
 }
 
+/// Whether a chunk goes on after the end of the data it was found in.
+fn cut(data: &[u8], r: &Range<usize>) -> bool {
+    data[r.start - 4..r.start].iter().fold(0usize, |n, &b| n << 8 | b as usize) > r.len()
+}
+
 fn u16_at(d: &[u8], at: usize) -> Option<usize> {
     Some(u16::from_be_bytes(d.get(at..at + 2)?.try_into().ok()?) as usize)
 }
@@ -92,9 +111,18 @@ struct File {
     id: String,
     name: String,
     title: String,
-    page: bool,
+    kind: Kind,
     /// The chunks in it, after its kind. If None, in a file of its own.
     data: Option<Blob>,
+    /// Whether all of it is there, as far as it is in this file.
+    whole: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Page,
+    Shared,
+    Thumbnails,
 }
 
 /// What the INFO chunk says (8.3.11).
@@ -106,6 +134,8 @@ pub struct Info {
     pub dpi: u32,
     /// Quarter turns to the left to be made to show it.
     pub turns: u32,
+    /// Ten times the gamma of the screen it was made for: 22 for most.
+    pub gamma: u8,
 }
 
 impl Info {
@@ -118,7 +148,13 @@ impl Info {
             5 => 3,
             _ => 0,
         };
-        (w > 0 && h > 0).then_some(Info { w, h, dpi: if (25..=6000).contains(&dpi) { dpi } else { 300 }, turns })
+        (w > 0 && h > 0).then_some(Info { w, h, dpi: if (25..=6000).contains(&dpi) { dpi } else { 300 }, turns, gamma: d.get(8).copied().unwrap_or(22) })
+    }
+
+    /// What values become on a screen of today.
+    fn light(&self) -> Option<Box<[f32; 256]>> {
+        let g = self.gamma.clamp(3, 50) as f64 / 22.0;
+        (self.gamma != 22).then(|| Box::new(std::array::from_fn(|i| (255.0 * (i as f64 / 255.0).powf(g)).round() as f32)))
     }
 
     /// In points as it is shown.
@@ -134,6 +170,8 @@ pub struct Bookmark {
     pub level: usize,
     /// Counted from 0.
     pub page: Option<usize>,
+    /// The address as it is in the file.
+    pub url: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -165,6 +203,10 @@ pub struct Document {
     files: Vec<File>,
     /// Which of the files are pages.
     pages: Vec<usize>,
+    /// The document goes on after the end of the file.
+    cut: bool,
+    /// For each page, the file with its thumbnail and which one it is there.
+    thumbnails: OnceLock<Vec<Option<(usize, usize)>>>,
     by_id: HashMap<String, usize>,
     /// Where the other files are.
     dir: Option<PathBuf>,
@@ -190,24 +232,39 @@ impl Document {
     }
 
     fn read(src: Source, dir: Option<PathBuf>) -> Result<Document> {
-        let (kind, all) = form(src).ok_or(Error::Syntax("not a DjVu file"))?;
-        let mut d = Document { files: Vec::new(), pages: Vec::new(), by_id: HashMap::new(), dir, outline: None, shapes: Default::default(), recent: Default::default() };
+        let (kind, all, cut_off) = form(src).ok_or(Error::Syntax("not a DjVu file"))?;
+        let mut d = Document {
+            files: Vec::new(),
+            pages: Vec::new(),
+            cut: cut_off,
+            thumbnails: OnceLock::new(),
+            by_id: HashMap::new(),
+            dir,
+            outline: None,
+            shapes: Default::default(),
+            recent: Default::default(),
+        };
         match &kind {
-            b"DJVU" | b"PM44" | b"BM44" => d.files.push(File { id: String::new(), name: String::new(), title: String::new(), page: true, data: Some(all) }),
+            b"DJVU" | b"PM44" | b"BM44" => d.files.push(File { id: String::new(), name: String::new(), title: String::new(), kind: Kind::Page, data: Some(all), whole: !cut_off }),
             b"DJVM" => {
                 let inner = all.bytes();
                 for (tag, r) in chunks(inner) {
                     match &tag {
-                        b"DIRM" => d.files = directory(&all, r).ok_or(Error::Syntax("damaged DjVu directory"))?,
+                        b"DIRM" if !cut(inner, &r) => d.files = directory(&all, r).unwrap_or_default(),
                         b"NAVM" => d.outline = Some(all.part(r)),
                         b"FORM" => break,
                         _ => {}
                     }
                 }
+                if !d.files.iter().any(|f| f.kind == Kind::Page) {
+                    // None, or one of a kind that is not used any more: the
+                    // pages are there one after the other.
+                    d.files = in_a_row(&all);
+                }
             }
             _ => return Err(Error::Unsupported("this kind of DjVu file".into())),
         }
-        d.pages = (0..d.files.len()).filter(|&i| d.files[i].page).collect();
+        d.pages = (0..d.files.len()).filter(|&i| d.files[i].kind == Kind::Page).collect();
         // The first of those with the same name counts.
         for (i, f) in d.files.iter().enumerate().rev() {
             d.by_id.insert(f.id.clone(), i);
@@ -222,25 +279,71 @@ impl Document {
         self.pages.len()
     }
 
+    /// What is in a file.
+    fn load(&self, file: usize) -> Option<(Blob, bool)> {
+        let f = self.files.get(file)?;
+        if let Some(d) = &f.data {
+            return Some((d.clone(), f.whole));
+        }
+        let (_, data, cut) = form(map(&self.dir.as_ref()?.join(f.beside()?)).ok()?)?;
+        Some((data, !cut))
+    }
+
+    /// The names of the files next to this one that are part of it.
+    pub fn others(&self) -> Vec<String> {
+        self.files.iter().filter(|f| f.data.is_none()).filter_map(|f| f.beside().map(str::to_string)).collect()
+    }
+
+    /// The file an INCL chunk is for.
+    fn included(&self, data: &[u8]) -> Option<usize> {
+        let id = String::from_utf8_lossy(data).trim_matches(['\0', '\n', '\r', ' ']).to_string();
+        self.by_id.get(&id).copied().or_else(|| {
+            // Without a directory they have no names.
+            let mut all = (0..self.files.len()).filter(|&i| self.files[i].kind == Kind::Shared && self.files[i].id.is_empty());
+            all.next().filter(|_| all.next().is_none())
+        })
+    }
+
+    /// Whether some of the document is not there yet, as while it is still
+    /// being downloaded.
+    pub fn is_partial(&self) -> bool {
+        self.cut || (0..self.files.len()).any(|i| !self.load(i).is_some_and(|f| f.1))
+    }
+
+    /// Whether all is there of what a page needs.
+    pub fn is_whole(&self, page: usize) -> bool {
+        let Some(&file) = self.pages.get(page) else { return false };
+        let mut todo = vec![file];
+        let mut at = 0;
+        while let Some(&i) = todo.get(at) {
+            at += 1;
+            let Some((data, true)) = self.load(i) else { return false };
+            for (_, r) in chunks(data.bytes()).filter(|c| &c.0 == b"INCL") {
+                todo.extend(self.included(&data.bytes()[r]).filter(|i| !todo.contains(i)));
+            }
+        }
+        true
+    }
+
+    /// Take over what an earlier look at the same document has decoded.
+    pub fn keep_from(&self, old: &Document) {
+        let mut mine = self.recent.lock();
+        for (page, slot) in old.recent.lock().iter().filter(|r| r.1.get().is_some() && old.is_whole(r.0)) {
+            if !mine.iter().any(|r| r.0 == *page) && self.pages.get(*page) == old.pages.get(*page) {
+                mine.push((*page, slot.clone()));
+            }
+        }
+    }
+
     /// The chunks of a file, those it includes in their place. Each file only
     /// once, or a small one could ask for a lot.
     fn collect(&self, file: usize, seen: &mut Vec<usize>, out: &mut Vec<(usize, Tag, Blob)>) -> Option<()> {
-        let f = self.files.get(file)?;
         seen.push(file);
-        let data = match &f.data {
-            Some(d) => d.clone(),
-            None => {
-                let name = if f.name.is_empty() { &f.id } else { &f.name };
-                // Only from beside the document, whatever the name says.
-                let plain = !name.is_empty() && !name.contains(['/', '\\', ':', '\0']) && name != "." && name != "..";
-                form(map(&self.dir.as_ref()?.join(plain.then_some(name)?)).ok()?)?.1
-            }
-        };
+        let data = self.load(file)?.0;
         for (tag, r) in chunks(data.bytes()) {
             let part = data.part(r);
             if &tag == b"INCL" {
-                let id = String::from_utf8_lossy(part.bytes()).trim_matches(['\0', '\n', '\r', ' ']).to_string();
-                if let Some(&i) = self.by_id.get(&id).filter(|i| seen.len() < 64 && !seen.contains(i)) {
+                if let Some(i) = self.included(part.bytes()).filter(|i| seen.len() < 64 && !seen.contains(i)) {
                     let _ = self.collect(i, seen, out);
                 }
             } else {
@@ -336,6 +439,63 @@ impl Document {
         }
     }
 
+    /// The text of the annotations of a page.
+    fn notes_text(&self, page: usize) -> Option<String> {
+        let mut out = String::new();
+        for (_, tag, data) in self.page_chunks(page)? {
+            match &tag {
+                b"ANTa" => out += &String::from_utf8_lossy(data.bytes()),
+                b"ANTz" => out += &String::from_utf8_lossy(&zp::unpack(data.bytes(), MOST_BYTES)),
+                _ => {}
+            }
+        }
+        Some(out)
+    }
+
+    /// Links and marks of a page.
+    pub fn notes(&self, page: usize) -> Notes {
+        self.notes_text(page).map_or(Notes::default(), |t| Notes::read(&t))
+    }
+
+    /// Whether pages have both something on them and something under it.
+    pub fn has_layers(&self) -> bool {
+        (0..self.page_count().min(12)).any(|p| {
+            let all = self.page_chunks(p).unwrap_or_default();
+            let has = |tags: &[&Tag]| all.iter().any(|c| tags.contains(&&c.1));
+            has(&[b"Sjbz", b"Smmr"]) && has(&[b"BG44", b"BGjp", b"FG44", b"FGjp", b"FGbz"])
+        })
+    }
+
+    /// The small picture of a page that comes with the document, as it is
+    /// shown: width, height and rows from the top as 0x00RRGGBB.
+    pub fn thumbnail(&self, page: usize) -> Option<(usize, usize, Vec<u32>)> {
+        let all = self.thumbnails.get_or_init(|| {
+            let mut out = Vec::new();
+            // Those of the pages that come next.
+            let mut next = std::collections::VecDeque::new();
+            for (i, f) in self.files.iter().enumerate() {
+                match f.kind {
+                    Kind::Page => out.push(next.pop_front()),
+                    Kind::Thumbnails => {
+                        let n = self.load(i).map_or(0, |(d, _)| chunks(d.bytes()).filter(|c| &c.0 == b"TH44").count());
+                        next = (0..n).map(|n| (i, n)).collect();
+                    }
+                    Kind::Shared => {}
+                }
+            }
+            out
+        });
+        let (file, n) = (*all.get(page)?)?;
+        let data = self.load(file)?.0;
+        let (_, r) = chunks(data.bytes()).filter(|c| &c.0 == b"TH44").nth(n)?;
+        if cut(data.bytes(), &r) {
+            return None;
+        }
+        let p = iw44::Wavelets::new(&data.bytes()[r]).filter(|w| w.count() <= 1 << 22)?.pixels();
+        let rows = p.px.chunks_exact(3 * p.w).rev().flatten().copied().collect::<Vec<u8>>();
+        Some((p.w, p.h, rows.as_chunks::<3>().0.iter().map(|c| u32::from_be_bytes([0, c[0], c[1], c[2]])).collect()))
+    }
+
     pub fn outline(&self) -> Vec<Bookmark> {
         let Some(data) = &self.outline else { return Vec::new() };
         let d = zp::unpack(data.bytes(), MOST_BYTES);
@@ -359,17 +519,21 @@ impl Document {
                 Some(String::from_utf8_lossy(s).into_owned())
             };
             let (Some(title), Some(url)) = (string(), string()) else { break };
-            out.push(Bookmark { title: title.split_whitespace().collect::<Vec<_>>().join(" "), level: open.len(), page: self.target(&url) });
+            out.push(Bookmark { title: title.split_whitespace().collect::<Vec<_>>().join(" "), level: open.len(), page: self.target(&url, None), url });
             open.push(children as usize);
         }
         out
     }
 
     /// The page an address within the document is for: a name or a number.
-    fn target(&self, url: &str) -> Option<usize> {
+    /// `from`: the page it is on, for those like `#+1`.
+    pub fn target(&self, url: &str, from: Option<usize>) -> Option<usize> {
         let to = url.trim().strip_prefix('#')?;
         let named = |f: &File| f.id == to || f.name == to || f.title == to;
-        self.pages.iter().position(|&i| !to.is_empty() && named(&self.files[i])).or_else(|| to.parse::<usize>().ok()?.checked_sub(1).filter(|&p| p < self.pages.len()))
+        self.pages.iter().position(|&i| !to.is_empty() && named(&self.files[i])).or_else(|| {
+            let far = to.strip_prefix('+').or(to.strip_prefix('-').and(Some(to)))?.parse::<isize>().ok()?;
+            from?.checked_add_signed(far).filter(|&p| p < self.pages.len())
+        }).or_else(|| to.parse::<usize>().ok()?.checked_sub(1).filter(|&p| p < self.pages.len()))
     }
 }
 
@@ -380,7 +544,7 @@ fn info_of(all: &[(usize, Tag, Blob)]) -> Option<Info> {
     // A picture on its own.
     let d = all.iter().find(|c| matches!(&c.1, b"PM44" | b"BM44"))?.2.bytes();
     let (w, h) = (u16_at(d, 4)? as u32, u16_at(d, 6)? as u32);
-    (w > 0 && h > 0).then_some(Info { w, h, dpi: 100, turns: 0 })
+    (w > 0 && h > 0).then_some(Info { w, h, dpi: 100, turns: 0, gamma: 22 })
 }
 
 fn map(path: &Path) -> std::io::Result<Source> {
@@ -393,14 +557,43 @@ fn map(path: &Path) -> std::io::Result<Source> {
     Ok(Source::Map(unsafe { memmap2::Mmap::map(&f)? }))
 }
 
-/// The kind of the one chunk a file consists of, and the chunks in it.
-fn form(src: Source) -> Option<(Tag, Blob)> {
+/// The kind of the one chunk a file consists of, the chunks in it, and whether
+/// they should go on.
+fn form(src: Source) -> Option<(Tag, Blob, bool)> {
     let data = src.bytes();
     let skip = if data.starts_with(b"AT&T") { 4 } else { 0 };
     let (tag, r) = chunks(&data[skip..]).next()?;
     let kind = data[skip..].get(r.start..r.start + 4).filter(|_| &tag == b"FORM" && r.len() >= 4)?.try_into().ok()?;
+    let cut = cut(&data[skip..], &r);
     let at = skip + r.start + 4..skip + r.end;
-    Some((kind, Blob { src: Arc::new(src), at }))
+    Some((kind, Blob { src: Arc::new(src), at }, cut))
+}
+
+/// The files of a document without a directory: what they are says what for.
+fn in_a_row(all: &Blob) -> Vec<File> {
+    let d = all.bytes();
+    let forms = chunks(d).filter(|(tag, r)| tag == b"FORM" && r.len() >= 4);
+    forms
+        .filter_map(|(_, r)| {
+            let kind = match &d[r.start..r.start + 4] {
+                b"DJVU" | b"PM44" | b"BM44" => Kind::Page,
+                b"DJVI" => Kind::Shared,
+                b"THUM" => Kind::Thumbnails,
+                _ => return None,
+            };
+            let whole = !cut(d, &r);
+            Some(File { id: String::new(), name: String::new(), title: String::new(), kind, data: Some(all.part(r.start + 4..r.end)), whole })
+        })
+        .collect()
+}
+
+impl File {
+    /// Its name next to the document. Only there, whatever the name says.
+    fn beside(&self) -> Option<&str> {
+        let name = if self.name.is_empty() { &self.id } else { &self.name };
+        let plain = !name.is_empty() && !name.contains(['/', '\\', ':', '\0']) && name != "." && name != "..";
+        plain.then_some(name)
+    }
 }
 
 /// The files a document consists of (8.3.2). `all`: what comes after "DJVM".
@@ -422,11 +615,17 @@ fn directory(all: &Blob, r: Range<usize>) -> Option<Vec<File>> {
             // Counted from the beginning of the file.
             let at = u32::from_be_bytes(d[3 + 4 * i..][..4].try_into().ok()?) as usize;
             let (tag, r) = chunks(whole.get(at..)?).next()?;
-            (&tag == b"FORM" && r.len() >= 4).then(|| Blob { src: all.src.clone(), at: at + r.start + 4..at + r.end })
+            let good = !cut(&whole[at..], &r);
+            (&tag == b"FORM" && r.len() >= 4).then(|| (Blob { src: all.src.clone(), at: at + r.start + 4..at + r.end }, good))
         });
         // One that is not where it should be is a page with nothing on it.
-        let data = data.map(|b| b.unwrap_or(all.part(0..0)));
-        out.push(File { id, name, title, page: flags & 0x3F == 1, data });
+        let (data, whole) = data.map_or((None, false), |b| b.map_or((Some(all.part(0..0)), false), |(d, w)| (Some(d), w)));
+        let kind = match flags & 0x3F {
+            1 => Kind::Page,
+            2 => Kind::Thumbnails,
+            _ => Kind::Shared,
+        };
+        out.push(File { id, name, title, kind, data, whole });
     }
     Some(out)
 }
@@ -601,8 +800,11 @@ mod tests {
         let look = |data: Vec<u8>| {
             let Ok(d) = Document::from_bytes(data) else { return };
             d.outline();
+            d.is_partial();
             for i in 0..d.page_count().min(8) {
                 d.text(i);
+                d.notes(i);
+                d.thumbnail(i);
                 if let Some(p) = d.page(i) {
                     p.draw((50, 40), [0, 0, 50, 40], 0);
                 }
@@ -612,8 +814,8 @@ mod tests {
             look(SMALL[..cut].to_vec());
         }
         let mut n = 1u64;
-        for _ in 0..60 {
-            let mut data = SMALL.to_vec();
+        for i in 0..90 {
+            let mut data = if i % 3 == 0 { include_bytes!("../../tests/data/sample.djvu").to_vec() } else { SMALL.to_vec() };
             for _ in 0..3 {
                 n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 let at = (n >> 33) as usize % data.len();
