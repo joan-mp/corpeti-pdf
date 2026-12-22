@@ -1143,7 +1143,8 @@ impl App {
             b.view.zoom(1.0, 0.0, 0.0);
             b.view.go_page(0);
         };
-        match n.zoom {
+        // Unless the reader has chosen something in the meantime.
+        match n.zoom.filter(|_| b.view.fit == Fit::Auto) {
             Some(Zoom::Width) => b.view.set_fit(Fit::Width),
             Some(Zoom::Page | Zoom::Stretch) => b.view.set_fit(Fit::Page),
             Some(Zoom::One) => to(b, d.dpi(0) / 72.0),

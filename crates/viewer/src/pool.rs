@@ -358,6 +358,9 @@ struct State {
     shots: Vec<Cached>,
     /// Off-screen shots queued for background compression into `packed` (never stalls UI thread).
     pack_queue: Vec<Arc<Shot>>,
+    /// Goes up when pictures are out of date: those being compressed at that
+    /// moment must not come back.
+    era: u64,
     /// Compressed off-screen shots; most recently used last.
     packed: Vec<PackedShot>,
     costs: HashMap<usize, Cost>,
@@ -508,6 +511,7 @@ impl Pool {
         }
         s.shots.clear();
         s.pack_queue.clear();
+        s.era += 1;
         s.packed.clear();
         s.texts.clear();
         s.costs.clear();
@@ -542,6 +546,7 @@ impl Pool {
         }
         s.shots.clear();
         s.pack_queue.clear();
+        s.era += 1;
         s.packed.clear();
         s.texts.clear();
         s.costs.clear();
@@ -578,6 +583,8 @@ impl Pool {
             s.shots.push(c);
         }
         s.shots.reverse();
+        s.pack_queue.retain(|q| !changed.contains(&q.key.page));
+        s.era += 1;
         s.packed.retain(|p| !changed.contains(&p.key.page));
         s.texts.retain(|p, _| !changed.contains(p));
         s.costs.retain(|p, _| !changed.contains(p));
@@ -934,6 +941,7 @@ impl Pool {
         }
         s.shots.clear();
         s.pack_queue.clear();
+        s.era += 1;
         s.packed.clear();
         s.thumbs.clear();
         s.texts.clear();
@@ -1315,7 +1323,7 @@ impl Shared {
         }
     }
 
-    fn drain_pack_queue(&self, to_pack: Vec<Arc<Shot>>) {
+    fn drain_pack_queue(&self, to_pack: Vec<Arc<Shot>>, era: u64) {
         if to_pack.is_empty() {
             return;
         }
@@ -1324,6 +1332,9 @@ impl Shared {
             .map(|shot| (pack_shot(&shot), shot))
             .collect();
         let mut s = self.state.lock();
+        if s.era != era {
+            return;
+        }
         for (maybe_p, raw) in packed {
             if s.wants.iter().any(|w| w.0 == raw.key) {
                 if !s.shots.iter().any(|t| t.shot.key == raw.key) {
@@ -1351,9 +1362,9 @@ impl Shared {
                 match s.next(Instant::now()) {
                     Ok(Some(job)) => break job,
                     Ok(None) if !s.pack_queue.is_empty() => {
-                        let to_pack = std::mem::take(&mut s.pack_queue);
+                        let (to_pack, era) = (std::mem::take(&mut s.pack_queue), s.era);
                         drop(s);
-                        self.drain_pack_queue(to_pack);
+                        self.drain_pack_queue(to_pack, era);
                         s = self.state.lock();
                     }
                     Ok(None) if self.drew.load(Ordering::Relaxed) => {
@@ -1415,8 +1426,9 @@ impl Shared {
                 }
                 let mut to_pack = s.take_demotable();
                 to_pack.extend(std::mem::take(&mut s.pack_queue));
+                let era = s.era;
                 drop(s);
-                self.drain_pack_queue(to_pack);
+                self.drain_pack_queue(to_pack, era);
                 self.work.notify_all();
                 (self.wake)();
             }
@@ -2144,6 +2156,27 @@ mod tests {
         let j = s.next(now).unwrap().unwrap();
         s.running.push(j.clone());
         j
+    }
+
+    /// Nothing of a page that has changed comes back, wherever it was kept.
+    #[test]
+    fn old_pictures_stay_away() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/data/sample.djvu");
+        let pool = Pool::new_djvu(DjvuDoc::open(&path).expect("opened"), Box::new(|| {}));
+        let shot = |p: usize| Arc::new(Shot { key: page(p, 1.0).0, full: (9, 9), px: vec![7; { let k = page(p, 1.0).0.part; (k[2] * k[3]) as usize }] });
+        let has = |p: usize| pool.0.state.lock().has(&page(p, 1.0).0);
+        let era = pool.0.state.lock().era;
+        pool.0.drain_pack_queue(vec![shot(3), shot(4)], era);
+        assert!(has(3) && has(4));
+        pool.grown(0, &[4]);
+        assert!(has(3) && !has(4));
+        // This one was being compressed all the while.
+        pool.0.drain_pack_queue(vec![shot(4)], era);
+        assert!(!has(4));
+        let era = pool.0.state.lock().era;
+        pool.set_layers([]);
+        pool.0.drain_pack_queue(vec![shot(3)], era);
+        assert!(!has(3));
     }
 
     #[test]
