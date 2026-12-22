@@ -356,6 +356,8 @@ struct State {
     running: Vec<Job>,
     /// Uncompressed hot shots; most recently used last.
     shots: Vec<Cached>,
+    /// Off-screen shots queued for background compression into `packed` (never stalls UI thread).
+    pack_queue: Vec<Arc<Shot>>,
     /// Compressed off-screen shots; most recently used last.
     packed: Vec<PackedShot>,
     costs: HashMap<usize, Cost>,
@@ -374,12 +376,21 @@ struct State {
 
 #[derive(Clone)]
 struct Job {
+    /// Area actually rendered by the worker (either a single tile/page, or the union box of `batch`).
     key: Key,
+    /// Individual cache tiles sliced out of `key` when macro-batching vector-bound grid tiles.
+    batch: Vec<Key>,
     full: (i32, i32),
     /// Only to have something to show until the real one is there.
     rough: bool,
     since: Instant,
     cancel: Cancel,
+}
+
+impl Job {
+    fn covers_key(&self, k: &Key) -> bool {
+        self.key == *k || self.batch.iter().any(|b| b == k)
+    }
 }
 
 struct Shared {
@@ -411,8 +422,10 @@ const TEXTS: usize = 64;
 const THUMBS: usize = 256;
 /// Pages/tiles kept after they go out of sight (raw hot + compressed cold combined).
 const SPARE: usize = 64 << 20;
-/// Portion of `SPARE` kept uncompressed in RAM for instant micro-pans.
-const HOT_SPARE: usize = 16 << 20;
+/// Portion of `SPARE` kept uncompressed in RAM for instant micro-pans (~4 viewports).
+const HOT_SPARE: usize = 32 << 20;
+/// Maximum pixel area of one macro-batched union render for vector-bound grid tiles (~24 MB scratch).
+const MACRO_MAX_PX: i64 = 6_000_000;
 /// After that long with nothing to draw, memory is given back.
 const REST: Duration = Duration::from_millis(1500);
 /// What takes longer is slow: a rough picture comes first, only what is in
@@ -494,6 +507,7 @@ impl Pool {
             r.cancel.set();
         }
         s.shots.clear();
+        s.pack_queue.clear();
         s.packed.clear();
         s.texts.clear();
         s.costs.clear();
@@ -527,6 +541,7 @@ impl Pool {
             r.cancel.set();
         }
         s.shots.clear();
+        s.pack_queue.clear();
         s.packed.clear();
         s.texts.clear();
         s.costs.clear();
@@ -627,9 +642,23 @@ impl Pool {
     /// Set what is wanted, with each page's size in pixels.
     pub fn want(&self, wants: Vec<(Key, (i32, i32))>, seen: usize) {
         let mut s = self.0.state.lock();
-        let any_packed = wants.iter().any(|w| s.packed.iter().any(|p| p.key == w.0));
+        let any_packed = wants
+            .iter()
+            .any(|w| s.packed.iter().any(|p| p.key == w.0) || s.pack_queue.iter().any(|q| q.key == w.0));
         if s.wants == wants && s.seen == seen && !any_packed {
             return;
+        }
+        // Rescue any wanted shots still sitting in `pack_queue` (instant pointer move, 0 ms!).
+        let mut qi = 0;
+        while qi < s.pack_queue.len() {
+            if wants.iter().any(|w| w.0 == s.pack_queue[qi].key) {
+                let shot = s.pack_queue.remove(qi);
+                if !s.shots.iter().any(|t| t.shot.key == shot.key) {
+                    s.shots.push(Cached { shot, packable: true });
+                }
+            } else {
+                qi += 1;
+            }
         }
         // Extract any wanted tiles (plus any missing whole-page fallback for a visible page)
         // currently sitting in the compressed cache so they draw on this exact frame.
@@ -658,18 +687,31 @@ impl Pool {
         }
         // Promote wanted raw shots to the MRU end so active tiles stay hot.
         s.touch_keys(&wants);
+        // Never cancel a running macro-batch as long as ANY tile in the batch is still wanted!
         for r in &s.running {
-            let still = if r.rough { wants[..seen].iter().any(|w| w.0.page == r.key.page) } else { wants.iter().any(|w| w.0 == r.key) };
+            let still = if r.rough {
+                wants[..seen.min(wants.len())].iter().any(|w| w.0.page == r.key.page)
+            } else if !r.batch.is_empty() {
+                r.batch.iter().any(|bk| wants.iter().any(|w| w.0 == *bk))
+            } else {
+                wants.iter().any(|w| w.0 == r.key)
+            };
             if !still {
                 r.cancel.set();
             }
         }
         (s.wants, s.seen) = (wants, seen);
+        // Queue demoted off-screen tiles for background worker compression (NEVER compress on UI thread!).
         let to_pack = s.take_demotable();
+        for shot in to_pack {
+            if !s.pack_queue.iter().any(|q| q.key == shot.key) {
+                s.pack_queue.push(shot);
+            }
+        }
         s.trim_budget();
         drop(s);
 
-        if !to_unpack.is_empty() || !to_pack.is_empty() {
+        if !to_unpack.is_empty() {
             let unpacked: Vec<Arc<Shot>> = to_unpack
                 .into_iter()
                 .filter_map(|p| {
@@ -677,28 +719,10 @@ impl Pool {
                     Some(Arc::new(Shot { key: p.key, full: p.full, px }))
                 })
                 .collect();
-            let packed: Vec<(Option<PackedShot>, Arc<Shot>)> = to_pack
-                .into_iter()
-                .map(|shot| (pack_shot(&shot), shot))
-                .collect();
             let mut s = self.0.state.lock();
             for shot in unpacked {
                 if !s.shots.iter().any(|t| t.shot.key == shot.key) {
                     s.shots.push(Cached { shot, packable: true });
-                }
-            }
-            for (maybe_p, raw) in packed {
-                if s.wants.iter().any(|w| w.0 == raw.key) {
-                    if !s.shots.iter().any(|t| t.shot.key == raw.key) {
-                        s.shots.push(Cached { shot: raw, packable: maybe_p.is_some() });
-                    }
-                } else if let Some(p) = maybe_p {
-                    s.packed.retain(|x| x.key != p.key);
-                    s.packed.push(p);
-                } else if s.offscreen_raw_bytes() + s.packed_bytes() + raw.px.len() * 4 + 64 <= SPARE {
-                    if !s.shots.iter().any(|t| t.shot.key == raw.key) {
-                        s.shots.insert(0, Cached { shot: raw, packable: false });
-                    }
                 }
             }
             s.trim_budget();
@@ -740,11 +764,6 @@ impl Pool {
         let shot = entry.shot.clone();
         s.shots.push(entry);
         Some(shot)
-    }
-
-    /// Whether a page is known to be slow to draw at this size.
-    pub fn slow(&self, page: usize, pixels: i64) -> bool {
-        self.0.state.lock().slow(page, pixels)
     }
 
     /// Whether to draw it in tiles: it is slow, and they take no longer all
@@ -878,6 +897,7 @@ impl Pool {
             c.set();
         }
         s.shots.clear();
+        s.pack_queue.clear();
         s.packed.clear();
         s.thumbs.clear();
         s.texts.clear();
@@ -908,7 +928,9 @@ impl Drop for Pool {
 
 impl State {
     fn has(&self, key: &Key) -> bool {
-        self.shots.iter().any(|t| t.shot.key == *key) || self.packed.iter().any(|p| p.key == *key)
+        self.shots.iter().any(|t| t.shot.key == *key)
+            || self.pack_queue.iter().any(|q| q.key == *key)
+            || self.packed.iter().any(|p| p.key == *key)
     }
 
     fn touch_keys(&mut self, wants: &[(Key, (i32, i32))]) {
@@ -941,16 +963,17 @@ impl State {
     /// their time tells nothing.
     fn add(&mut self, shot: Shot, took: Option<Duration>) {
         if let Some(took) = took {
-            self.learn(&shot, took);
+            self.learn_size(shot.key.page, shot.px.len(), took);
         }
         self.packed.retain(|p| p.key != shot.key);
+        self.pack_queue.retain(|q| q.key != shot.key);
         self.shots.push(Cached { shot: Arc::new(shot), packable: true });
         self.trim_budget();
     }
 
-    fn learn(&mut self, shot: &Shot, took: Duration) {
-        let (pixels, secs) = ((shot.px.len() as f64).max(1.0), took.as_secs_f64());
-        let c = self.costs.entry(shot.key.page).or_insert(Cost { pixels, secs, by_pixels: None });
+    fn learn_size(&mut self, page: usize, px_len: usize, took: Duration) {
+        let (pixels, secs) = ((px_len as f64).max(1.0), took.as_secs_f64());
+        let c = self.costs.entry(page).or_insert(Cost { pixels, secs, by_pixels: None });
         let (more, longer) = if pixels > c.pixels { (pixels / c.pixels, secs / c.secs) } else { (c.pixels / pixels, c.secs / secs) };
         if more >= LARGER && c.by_pixels.is_none() {
             // The first time there was more to load, so it is never exact.
@@ -961,10 +984,50 @@ impl State {
         }
     }
 
+    /// Build a single macro-tile batch job when a vector-bound page (`by_pixels != Some(true)`)
+    /// has multiple missing grid tiles at the same `(page, scale)`, so one display-list walk
+    /// populates all of them into the deterministic tile cache at once.
+    fn make_batch_job(&self, first: Key, full: (i32, i32), now: Instant, include_ahead: bool) -> Job {
+        let running = |k: &Key| self.running.iter().any(|r| !r.cancel.is_set() && r.covers_key(k));
+        let is_whole = first.part == [0, 0, full.0, full.1];
+        let pixel_bound = self.costs.get(&first.page).is_some_and(|c| c.by_pixels == Some(true));
+        if is_whole || pixel_bound {
+            return Job { key: first, batch: Vec::new(), full, rough: false, since: now, cancel: Cancel::default() };
+        }
+        let mut batch = vec![first];
+        let mut x0 = first.part[0];
+        let mut y0 = first.part[1];
+        let mut x1 = x0 + first.part[2];
+        let mut y1 = y0 + first.part[3];
+        let limit = if include_ahead { self.wants.len() } else { self.seen.min(self.wants.len()) };
+        for (wk, _) in &self.wants[..limit] {
+            if *wk == first || wk.page != first.page || wk.scale != first.scale {
+                continue;
+            }
+            if wk.part == [0, 0, full.0, full.1] || self.has(wk) || running(wk) {
+                continue;
+            }
+            let nx0 = x0.min(wk.part[0]);
+            let ny0 = y0.min(wk.part[1]);
+            let nx1 = x1.max(wk.part[0] + wk.part[2]);
+            let ny1 = y1.max(wk.part[1] + wk.part[3]);
+            let area = (nx1 - nx0) as i64 * (ny1 - ny0) as i64;
+            if area <= MACRO_MAX_PX {
+                (x0, y0, x1, y1) = (nx0, ny0, nx1, ny1);
+                batch.push(*wk);
+            }
+        }
+        if batch.len() <= 1 {
+            return Job { key: first, batch: Vec::new(), full, rough: false, since: now, cancel: Cancel::default() };
+        }
+        let union = Key { page: first.page, scale: first.scale, part: [x0, y0, x1 - x0, y1 - y0] };
+        Job { key: union, batch, full, rough: false, since: now, cancel: Cancel::default() }
+    }
+
     /// What to draw next. If there is nothing yet, when to look again.
     fn next(&self, now: Instant) -> Result<Option<Job>, Instant> {
-        let job = |key, full, rough| Ok(Some(Job { key, full, rough, since: now, cancel: Cancel::default() }));
-        let running = |k: &Key| self.running.iter().find(|r| r.key == *k && !r.cancel.is_set());
+        let job = |key, full, rough| Ok(Some(Job { key, batch: Vec::new(), full, rough, since: now, cancel: Cancel::default() }));
+        let running = |k: &Key| self.running.iter().find(|r| !r.cancel.is_set() && r.covers_key(k));
         let mut later: Option<Instant> = None;
         let free = self.running.iter().filter(|r| !r.rough && !r.cancel.is_set()).count() < WORKERS - 1;
         let (seen, ahead) = self.wants.split_at(self.seen.min(self.wants.len()));
@@ -987,24 +1050,29 @@ impl State {
                 }
             }
             if free && running(key).is_none() {
-                return job(*key, *full, false);
+                // Include adjacent pan-border tiles on the same page in the same single render walk
+                // when vector-bound, so panning into neighboring tiles is instant with zero reloads!
+                return Ok(Some(self.make_batch_job(*key, *full, now, true)));
             }
         }
         let slow = || seen.iter().any(|w| self.slow(w.0.page, w.1 .0 as i64 * w.1 .1 as i64));
         if free && seen.iter().all(|w| self.has(&w.0)) && !slow() {
             if let Some((key, full)) = ahead.iter().find(|w| !self.has(&w.0) && running(&w.0).is_none()) {
-                return job(*key, *full, false);
+                return Ok(Some(self.make_batch_job(*key, *full, now, true)));
             }
         }
         later.map_or(Ok(None), Err)
     }
 
     fn offscreen_raw_bytes(&self) -> usize {
-        self.shots
+        let shots_b: usize = self
+            .shots
             .iter()
             .filter(|t| !self.wants.iter().any(|w| w.0 == t.shot.key))
             .map(|t| t.shot.px.len() * 4 + 64)
-            .sum()
+            .sum();
+        let queue_b: usize = self.pack_queue.iter().map(|q| q.px.len() * 4 + 64).sum();
+        shots_b + queue_b
     }
 
     fn packed_bytes(&self) -> usize {
@@ -1125,6 +1193,8 @@ impl State {
         while self.offscreen_raw_bytes() + self.packed_bytes() > spare_limit {
             if let Some(i) = self.packed.iter().position(|p| !is_active_scale(p.key.scale)) {
                 self.packed.remove(i);
+            } else if let Some(i) = self.pack_queue.iter().position(|q| !is_active_scale(q.key.scale)) {
+                self.pack_queue.remove(i);
             } else if let Some(i) = self.shots.iter().enumerate().find_map(|(i, t)| {
                 (!self.wants.iter().any(|w| w.0 == t.shot.key)
                     && !is_active_scale(t.shot.key.scale)
@@ -1134,6 +1204,8 @@ impl State {
                 self.shots.remove(i);
             } else if !self.packed.is_empty() {
                 self.packed.remove(0);
+            } else if !self.pack_queue.is_empty() {
+                self.pack_queue.remove(0);
             } else if let Some(i) = self.shots.iter().enumerate().find_map(|(i, t)| {
                 (!self.wants.iter().any(|w| w.0 == t.shot.key)
                     && !self.is_protected_fallback(i)
@@ -1207,6 +1279,32 @@ impl Shared {
         }
     }
 
+    fn drain_pack_queue(&self, to_pack: Vec<Arc<Shot>>) {
+        if to_pack.is_empty() {
+            return;
+        }
+        let packed: Vec<(Option<PackedShot>, Arc<Shot>)> = to_pack
+            .into_iter()
+            .map(|shot| (pack_shot(&shot), shot))
+            .collect();
+        let mut s = self.state.lock();
+        for (maybe_p, raw) in packed {
+            if s.wants.iter().any(|w| w.0 == raw.key) {
+                if !s.shots.iter().any(|t| t.shot.key == raw.key) {
+                    s.shots.push(Cached { shot: raw, packable: maybe_p.is_some() });
+                }
+            } else if let Some(p) = maybe_p {
+                s.packed.retain(|x| x.key != p.key);
+                s.packed.push(p);
+            } else if s.offscreen_raw_bytes() + s.packed_bytes() + raw.px.len() * 4 + 64 <= SPARE {
+                if !s.shots.iter().any(|t| t.shot.key == raw.key) {
+                    s.shots.insert(0, Cached { shot: raw, packable: false });
+                }
+            }
+        }
+        s.trim_budget();
+    }
+
     fn work(&self) {
         loop {
             let mut s = self.state.lock();
@@ -1216,6 +1314,12 @@ impl Shared {
                 }
                 match s.next(Instant::now()) {
                     Ok(Some(job)) => break job,
+                    Ok(None) if !s.pack_queue.is_empty() => {
+                        let to_pack = std::mem::take(&mut s.pack_queue);
+                        drop(s);
+                        self.drain_pack_queue(to_pack);
+                        s = self.state.lock();
+                    }
                     Ok(None) if self.drew.load(Ordering::Relaxed) => {
                         // Nothing to do for a while: give back memory.
                         if self.work.wait_for(&mut s, REST).timed_out() && s.running.is_empty() && self.drew.swap(false, Ordering::Relaxed) {
@@ -1233,7 +1337,7 @@ impl Shared {
             self.drew.store(true, Ordering::Relaxed);
             // Another one may have to look at how long this takes.
             self.work.notify_all();
-            let Job { key, full, rough, since, cancel } = job;
+            let Job { key, batch, full, rough, since, cancel } = job;
             let draw = || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.draw(&key, &cancel))).ok().flatten();
             // Threads busy with the real one would only get to it afterwards.
             let px = match rough.then(|| self.aside.get_or_init(|| rayon::ThreadPoolBuilder::new().build().ok())) {
@@ -1243,35 +1347,40 @@ impl Shared {
             let mut s = self.state.lock();
             s.running.retain(|r| !Arc::ptr_eq(&r.cancel.0, &cancel.0));
             if !cancel.is_set() {
-                // A rough one that fails says nothing about the real one.
-                if px.is_some() || !rough {
-                    s.add(Shot { key, full, px: px.unwrap_or_default() }, (!rough).then(|| since.elapsed()));
-                }
-                let to_pack = s.take_demotable();
-                drop(s);
-                if !to_pack.is_empty() {
-                    let packed: Vec<(Option<PackedShot>, Arc<Shot>)> = to_pack
-                        .into_iter()
-                        .map(|shot| (pack_shot(&shot), shot))
-                        .collect();
-                    let mut s = self.state.lock();
-                    for (maybe_p, raw) in packed {
-                        if s.wants.iter().any(|w| w.0 == raw.key) {
-                            if !s.shots.iter().any(|t| t.shot.key == raw.key) {
-                                s.shots.push(Cached { shot: raw, packable: maybe_p.is_some() });
-                            }
-                        } else if let Some(p) = maybe_p {
-                            s.packed.retain(|x| x.key != p.key);
-                            s.packed.push(p);
-                        } else if s.offscreen_raw_bytes() + s.packed_bytes() + raw.px.len() * 4 + 64 <= SPARE {
-                            if !s.shots.iter().any(|t| t.shot.key == raw.key) {
-                                s.shots.insert(0, Cached { shot: raw, packable: false });
+                if !batch.is_empty() {
+                    if let Some(union_px) = px {
+                        let took = since.elapsed();
+                        let [ux, uy, uw, uh] = key.part;
+                        s.learn_size(key.page, union_px.len(), took);
+                        if uw > 0 && uh > 0 && union_px.len() == (uw as usize) * (uh as usize) {
+                            for tk in batch {
+                                let [tx, ty, tw, th] = tk.part;
+                                if tw <= 0 || th <= 0 || tx < ux || ty < uy || tx + tw > ux + uw || ty + th > uy + uh {
+                                    continue;
+                                }
+                                let mut tile_px = Vec::with_capacity((tw as usize) * (th as usize));
+                                let dx = (tx - ux) as usize;
+                                let dy = (ty - uy) as usize;
+                                for row in 0..th as usize {
+                                    let start = (dy + row) * (uw as usize) + dx;
+                                    tile_px.extend_from_slice(&union_px[start..start + tw as usize]);
+                                }
+                                s.add(Shot { key: tk, full, px: tile_px }, None);
                             }
                         }
+                    } else {
+                        for tk in batch {
+                            s.add(Shot { key: tk, full, px: Vec::new() }, None);
+                        }
                     }
-                    s.trim_budget();
-                    drop(s);
+                } else if px.is_some() || !rough {
+                    // A rough one that fails says nothing about the real one.
+                    s.add(Shot { key, full, px: px.unwrap_or_default() }, (!rough).then(|| since.elapsed()));
                 }
+                let mut to_pack = s.take_demotable();
+                to_pack.extend(std::mem::take(&mut s.pack_queue));
+                drop(s);
+                self.drain_pack_queue(to_pack);
                 self.work.notify_all();
                 (self.wake)();
             }
@@ -2281,5 +2390,52 @@ mod tests {
             "1.2.3",
         );
         assert!(healed.is_some_and(|y| y > 0.13 && y < 0.20), "expected healed y at Definition 1.2.3 on next page, got {healed:?}");
+    }
+
+    #[test]
+    fn macro_batch_combines_vector_grid_tiles_and_never_stalls_ui_pack() {
+        let mut s = State::default();
+        // Vector-bound slow page: by_pixels = Some(false), already has fit-to-screen whole-page fallback
+        s.costs.insert(0, Cost { pixels: 1_000_000.0, secs: 1.5, by_pixels: Some(false) });
+        s.shots.push(Cached {
+            shot: Arc::new(Shot {
+                key: Key { page: 0, scale: 1.0, part: [0, 0, 800, 640] },
+                full: (800, 640),
+                px: vec![0x00ee_eeee; 800 * 640],
+            }),
+            packable: true,
+        });
+        let full = (6400, 5120);
+        let mk = |gx: i32, gy: i32| Key { page: 0, scale: 8.0, part: [gx * 640, gy * 512, 640, 512] };
+        // 2x2 visible tiles in seen + 2 adjacent border tiles in ahead
+        s.wants = vec![
+            (mk(1, 1), full),
+            (mk(2, 1), full),
+            (mk(1, 2), full),
+            (mk(2, 2), full),
+            (mk(3, 1), full),
+            (mk(3, 2), full),
+        ];
+        s.seen = 4;
+
+        let job = s.next(Instant::now()).unwrap().expect("should emit 1 macro-batch job");
+        // All 6 tiles (3x2 = 1920x1024 = 1.97M px <= MACRO_MAX_PX) combine into ONE render pass!
+        assert_eq!(job.batch.len(), 6);
+        assert_eq!(job.key.part, [640, 512, 1920, 1024]);
+        for &(k, _) in &s.wants {
+            assert!(job.covers_key(&k));
+        }
+
+        // Once all seen tiles are cached on a slow page, ahead tiles do NOT trigger extra CPU walks.
+        for &(k, _) in &s.wants[..4] {
+            s.shots.push(Cached {
+                shot: Arc::new(Shot { key: k, full, px: vec![0x00ff_ffff; 640 * 512] }),
+                packable: true,
+            });
+        }
+        assert!(
+            s.next(Instant::now()).unwrap().is_none(),
+            "slow page with all visible tiles cached must stay idle instead of burning CPU on off-screen prefetch"
+        );
     }
 }

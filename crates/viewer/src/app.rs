@@ -4798,7 +4798,13 @@ impl App {
         let Some(b) = &mut self.book else { return };
         let mut wants = Vec::new();
         let mut parts = HashMap::new();
-        let collect_view = |v: &View, b_pool: &Pool, old_parts: &HashMap<usize, Part>, wants: &mut Vec<(Part, (i32, i32))>, parts: &mut HashMap<usize, Part>| {
+        let mut border_ahead = Vec::new();
+        let collect_view = |v: &View,
+                            b_pool: &Pool,
+                            old_parts: &HashMap<usize, Part>,
+                            wants: &mut Vec<(Part, (i32, i32))>,
+                            border: &mut Vec<(Part, (i32, i32))>,
+                            parts: &mut HashMap<usize, Part>| {
             let seen = v.visible();
             let middle = (v.h / 2.0) as i32;
             let mut order = seen.clone();
@@ -4820,39 +4826,74 @@ impl App {
                 let [x, y, w, h] = grow(0, 0);
                 let tile = |i: i32, j: i32, [tw, th]: [i32; 2]| [i * tw, j * th, tw.min(p.w - i * tw), th.min(p.h - j * th)];
                 let key = |part| Part { page: p.page, scale: v.scale, part };
-                match b_pool.tiled(p.page, all, SAMPLE[0] as i64 * SAMPLE[1] as i64) {
-                    _ if old.is_some_and(|o| b_pool.has(&key(o))) => {}
-                    Some(false) => {}
-                    Some(true) => {
-                        let mut tiles = Vec::new();
-                        for j in y / TILE[1]..=(y + h - 1) / TILE[1] {
-                            for i in x / TILE[0]..=(x + w - 1) / TILE[0] {
-                                let off = ((i * 2 + 1) * TILE[0] / 2 - x - w / 2, (j * 2 + 1) * TILE[1] / 2 - y - h / 2);
-                                tiles.push((off.0.abs() + off.1.abs(), tile(i, j, TILE)));
-                            }
-                        }
-                        tiles.sort_by_key(|t| t.0);
-                        wants.extend(tiles.into_iter().map(|(_, part)| (key(part), (p.w, p.h))));
-                        continue;
-                    }
-                    None => {
-                        wants.push((key(tile((x + w / 2) / SAMPLE[0], (y + h / 2) / SAMPLE[1], SAMPLE)), (p.w, p.h)));
-                        continue;
-                    }
+
+                // If an existing whole-page or covering shot already satisfies the viewport, keep it!
+                if let Some(o) = old.filter(|o| b_pool.has(&key(*o))) {
+                    let k = key(o);
+                    parts.insert(p.page, k);
+                    wants.push((k, (p.w, p.h)));
+                    continue;
                 }
-                let part = old.unwrap_or_else(|| match all <= WHOLE && !b_pool.slow(p.page, all) {
-                    true => [0, 0, p.w, p.h],
-                    false => grow(vw / 8, vh / 3),
-                });
-                let key = key(part);
-                parts.insert(p.page, key);
-                wants.push((key, (p.w, p.h)));
+
+                // Whenever zoomed beyond WHOLE, OR on a pixel-bound slow page, ALWAYS use a
+                // deterministic fixed tile grid (never floating scroll-aligned crops!) so panning
+                // back and forth gets 100% cache hits. Vector-bound pages batch missing grid tiles
+                // into a single display-list walk inside Pool::work().
+                let tiled_mode = b_pool.tiled(p.page, all, SAMPLE[0] as i64 * SAMPLE[1] as i64);
+                let use_grid = all > WHOLE || tiled_mode == Some(true);
+                if use_grid {
+                    let i0 = x / TILE[0];
+                    let i1 = (x + w - 1) / TILE[0];
+                    let j0 = y / TILE[1];
+                    let j1 = (y + h - 1) / TILE[1];
+                    let mut tiles = Vec::new();
+                    for j in j0..=j1 {
+                        for i in i0..=i1 {
+                            let off = ((i * 2 + 1) * TILE[0] / 2 - x - w / 2, (j * 2 + 1) * TILE[1] / 2 - y - h / 2);
+                            tiles.push((off.0.abs() + off.1.abs(), tile(i, j, TILE)));
+                        }
+                    }
+                    tiles.sort_by_key(|t| t.0);
+                    wants.extend(tiles.into_iter().map(|(_, part)| (key(part), (p.w, p.h))));
+
+                    // 1-tile pan buffer ring around the viewport (queued in low-priority `ahead`
+                    // so vector-bound macro-batches include it for free & panning feels instant!).
+                    let max_i = (p.w - 1) / TILE[0];
+                    let max_j = (p.h - 1) / TILE[1];
+                    let mut ring = Vec::new();
+                    for j in j0.saturating_sub(1)..=(j1 + 1).min(max_j) {
+                        for i in i0.saturating_sub(1)..=(i1 + 1).min(max_i) {
+                            if i >= i0 && i <= i1 && j >= j0 && j <= j1 {
+                                continue;
+                            }
+                            let off = ((i * 2 + 1) * TILE[0] / 2 - x - w / 2, (j * 2 + 1) * TILE[1] / 2 - y - h / 2);
+                            ring.push((off.0.abs() + off.1.abs(), tile(i, j, TILE)));
+                        }
+                    }
+                    ring.sort_by_key(|t| t.0);
+                    border.extend(ring.into_iter().map(|(_, part)| (key(part), (p.w, p.h))));
+                    continue;
+                }
+                if tiled_mode.is_none() {
+                    wants.push((key(tile((x + w / 2) / SAMPLE[0], (y + h / 2) / SAMPLE[1], SAMPLE)), (p.w, p.h)));
+                    continue;
+                }
+
+                // Whole page fits within WHOLE (<= 12M px) and is NOT pixel-bound: render the
+                // whole page ONCE so panning anywhere on the page is 100% cache-hit with 0 reloads!
+                let k = key([0, 0, p.w, p.h]);
+                parts.insert(p.page, k);
+                wants.push((k, (p.w, p.h)));
             }
             seen
         };
-        let seen_left = collect_view(&b.view, &b.pool, &b.parts, &mut wants, &mut parts);
-        let seen_right = b.split_view.as_ref().map(|sv| collect_view(sv, &b.pool, &b.parts, &mut wants, &mut parts));
+        let seen_left = collect_view(&b.view, &b.pool, &b.parts, &mut wants, &mut border_ahead, &mut parts);
+        let seen_right = b
+            .split_view
+            .as_ref()
+            .map(|sv| collect_view(sv, &b.pool, &b.parts, &mut wants, &mut border_ahead, &mut parts));
         let in_sight = wants.len();
+        wants.extend(border_ahead);
         let active_v = b.active_view();
         let seen = if b.split_active { seen_right.as_deref().unwrap_or(&seen_left) } else { &seen_left };
         if let (Some(first), Some(last)) = (seen.first(), seen.last()) {
