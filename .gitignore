@@ -26,10 +26,12 @@ venv/
 /bench/out/
 *.corpeti.tmp
 
-# Local AI / session directories
+# Local AI / session & planning notes
 /.remember/
 /.claude/
 /.gemini/
+/HANDOFF.md
+/ROADMAP.md
 
 # OS & editor files
 .DS_Store
