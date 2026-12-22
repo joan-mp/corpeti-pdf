@@ -59,6 +59,9 @@ pub struct Book {
     /// Those with a page go there, the others to their address.
     pub outline: Vec<Bookmark>,
     pub thumbnails: Thumbnails,
+    /// Leaves made anew from a page of another document: links to that page
+    /// lead to them.
+    pub instead: Vec<(usize, Arc<Document>, usize)>,
 }
 
 impl NewPage {
@@ -226,7 +229,10 @@ impl Writer<'_> {
         let to = url.trim().strip_prefix('#')?;
         // Those relative to the page stay, if they still are right.
         let target = doc.target(url, page)?;
-        let is = |i: usize| matches!(&self.book.leaves[i], Leaf::Copy { doc: d, page: p, .. } if Arc::ptr_eq(d, doc) && *p == target);
+        let is = |i: usize| {
+            matches!(&self.book.leaves[i], Leaf::Copy { doc: d, page: p, .. } if Arc::ptr_eq(d, doc) && *p == target)
+                || self.book.instead.iter().any(|(leaf, d, p)| *leaf == i && Arc::ptr_eq(d, doc) && *p == target)
+        };
         if to.starts_with(['+', '-']) {
             let there = to.trim_start_matches('+').parse().ok().and_then(|n| own.checked_add_signed(n)).filter(|&i| i < self.pages.len());
             if there.is_some_and(is) {
@@ -351,7 +357,7 @@ impl Book {
         let small = match &self.thumbnails {
             Thumbnails::None => Vec::new(),
             Thumbnails::Given(p) => p.iter().map(small).collect::<Option<_>>().ok_or(Error::Syntax("empty picture"))?,
-            Thumbnails::Drawn(size) => draw(&Document::from_bytes(join(&w.parts, &[])?)?, *size),
+            Thumbnails::Drawn(size) => draw(&Document::from_bytes(join(&w.parts, &[])?)?, *size, &self.leaves),
         };
         if small.len() != self.leaves.len() {
             if !small.is_empty() {
@@ -410,11 +416,17 @@ fn small(p: &Pixels) -> Option<Vec<u8>> {
     Some(iw44::encode(p, &[90])?.swap_remove(0))
 }
 
-fn draw(d: &Document, size: u32) -> Vec<Vec<u8>> {
+fn draw(d: &Document, size: u32, leaves: &[Leaf]) -> Vec<Vec<u8>> {
     use rayon::prelude::*;
     // Few at once: pages are large.
     let pages: Vec<usize> = (0..d.page_count()).collect();
     let one = |&i: &usize| {
+        // Those that are there already, if the page is as it was.
+        if let Leaf::Copy { doc, page, turns: 0, .. } = &leaves[i] {
+            if let Some(t) = doc.thumbnail_data(*page) {
+                return Some(t.bytes().to_vec());
+            }
+        }
         let p = d.page(i)?;
         let (w, h) = if p.info.turns % 2 == 1 { (p.info.h, p.info.w) } else { (p.info.w, p.info.h) };
         let k = size as f64 / w.max(h) as f64;

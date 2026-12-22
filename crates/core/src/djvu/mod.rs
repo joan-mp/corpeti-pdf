@@ -10,7 +10,7 @@ mod page;
 mod write;
 mod zp;
 
-pub use from_pdf::{from_pdf, zones};
+pub use from_pdf::{from_pdf, from_pdf_as, zones};
 pub use jb2::Bits;
 pub use notes::{Area, Border, Notes, Shape, Show, Zoom};
 pub use page::Page;
@@ -215,6 +215,8 @@ pub struct Document {
     shapes: Mutex<HashMap<(usize, usize), Later<Shapes>>>,
     /// Pages decoded lately, the last one first.
     recent: Mutex<Vec<(usize, Later<Arc<Page>>)>>,
+    /// Those of them that were decoded before all of them was there.
+    partly: Mutex<Vec<usize>>,
 }
 
 /// How many bytes of decoded pages are kept, and how many pages at least.
@@ -225,6 +227,13 @@ impl Document {
     pub fn open(path: impl AsRef<Path>) -> Result<Document> {
         let path = path.as_ref();
         Self::read(map(path)?, path.parent().map(Path::to_path_buf))
+    }
+
+    /// The same with the file in memory, not looked at in its place: it may
+    /// still be changing.
+    pub fn open_copy(path: impl AsRef<Path>) -> Result<Document> {
+        let path = path.as_ref();
+        Self::read(Source::Bytes(std::fs::read(path)?), path.parent().map(Path::to_path_buf))
     }
 
     pub fn from_bytes(data: Vec<u8>) -> Result<Document> {
@@ -243,6 +252,7 @@ impl Document {
             outline: None,
             shapes: Default::default(),
             recent: Default::default(),
+            partly: Default::default(),
         };
         match &kind {
             b"DJVU" | b"PM44" | b"BM44" => d.files.push(File { id: String::new(), name: String::new(), title: String::new(), kind: Kind::Page, data: Some(all), whole: !cut_off }),
@@ -328,7 +338,8 @@ impl Document {
     /// Take over what an earlier look at the same document has decoded.
     pub fn keep_from(&self, old: &Document) {
         let mut mine = self.recent.lock();
-        for (page, slot) in old.recent.lock().iter().filter(|r| r.1.get().is_some() && old.is_whole(r.0)) {
+        let partly = old.partly.lock().clone();
+        for (page, slot) in old.recent.lock().iter().filter(|r| r.1.get().is_some() && !partly.contains(&r.0)) {
             if !mine.iter().any(|r| r.0 == *page) && self.pages.get(*page) == old.pages.get(*page) {
                 mine.push((*page, slot.clone()));
             }
@@ -391,6 +402,10 @@ impl Document {
         // Others wait here for the one who decodes it, which therefore must
         // not wait for rayon: that could give it one of the others to do.
         slot.get_or_init(|| {
+            // Asked first: files of their own may arrive at any time.
+            if !self.is_whole(page) {
+                self.partly.lock().push(page);
+            }
             let all = self.page_chunks(page)?;
             let info = info_of(&all)?;
             let shared: Vec<_> = all.iter().filter(|c| &c.1 == b"Djbz").collect();
@@ -469,6 +484,13 @@ impl Document {
     /// The small picture of a page that comes with the document, as it is
     /// shown: width, height and rows from the top as 0x00RRGGBB.
     pub fn thumbnail(&self, page: usize) -> Option<(usize, usize, Vec<u32>)> {
+        let data = self.thumbnail_data(page)?;
+        let p = iw44::Wavelets::new(data.bytes()).filter(|w| w.count() <= 1 << 22)?.pixels();
+        let rows = p.px.chunks_exact(3 * p.w).rev().flatten().copied().collect::<Vec<u8>>();
+        Some((p.w, p.h, rows.as_chunks::<3>().0.iter().map(|c| u32::from_be_bytes([0, c[0], c[1], c[2]])).collect()))
+    }
+
+    fn thumbnail_data(&self, page: usize) -> Option<Blob> {
         let all = self.thumbnails.get_or_init(|| {
             let mut out = Vec::new();
             // Those of the pages that come next.
@@ -488,12 +510,7 @@ impl Document {
         let (file, n) = (*all.get(page)?)?;
         let data = self.load(file)?.0;
         let (_, r) = chunks(data.bytes()).filter(|c| &c.0 == b"TH44").nth(n)?;
-        if cut(data.bytes(), &r) {
-            return None;
-        }
-        let p = iw44::Wavelets::new(&data.bytes()[r]).filter(|w| w.count() <= 1 << 22)?.pixels();
-        let rows = p.px.chunks_exact(3 * p.w).rev().flatten().copied().collect::<Vec<u8>>();
-        Some((p.w, p.h, rows.as_chunks::<3>().0.iter().map(|c| u32::from_be_bytes([0, c[0], c[1], c[2]])).collect()))
+        (!cut(data.bytes(), &r)).then(|| data.part(r))
     }
 
     pub fn outline(&self) -> Vec<Bookmark> {

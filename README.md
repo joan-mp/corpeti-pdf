@@ -1,11 +1,12 @@
 # Corpeti PDF
 
-A fast, lightweight, pure-Rust desktop reader and document studio for **PDF**, **DjVu**, and **Markdown + LaTeX** — offline, low-memory, and zero external runtime dependencies.
+A fast, lightweight, pure-Rust desktop reader and document studio for **PDF**, **DjVu**, and **Markdown + LaTeX** — offline, low-memory, and zero external runtime dependencies. (Only if you give it a web address does it go online, through the system's `curl`.)
 
 ## Features
 
 - **Fast PDF & DjVu reading** — multi-threaded rendering with a 64 MB tile cache, kinetic scrolling, PDF Layers (OCGs), Two-Page Spread, Split-Document view, and floating cross-reference hover previews (`Ctrl+Click` opens target in the opposite split pane).
-- **Page organizer** — thumbnail sidebar (`F9`) with drag-to-reorder, rotate, duplicate, delete, merge/insert PDFs, cross-window page drag or copy/paste, and range/burst/chapter split.
+- **DjVu, all of it** — a decoder and encoder of our own: links, marks and notes, layers (text / paper / colours), gamma, built-in thumbnails, multi-file and directory-less documents, and pages that sharpen while the file is still arriving. Edit and save as DjVu, or convert to and from PDF.
+- **Page organizer** — thumbnail sidebar (`F9`) with drag-to-reorder, rotate, duplicate, delete, merge/insert PDF and DjVu, cross-window page drag or copy/paste, and range/burst/chapter split.
 - **Annotations, Forms & Signing** — highlights with attached notes, underline/strikethrough, sticky notes, free-text with font/color/background styling, freehand ink, shapes (`Shift` constrains squares/circles/45° arrows/aspect ratio), interactive AcroForms, and drawn/imported signatures.
 - **Document Studio (`Ctrl+Shift+T`)** — true permanent redaction, metadata & EXIF inspector/scrubber, AES-256 (R6) encryption & unlock, PDF optimization/compression, vector watermarks & page numbers with live preview, PDF ↔ Markdown conversion, and visual/text PDF diff.
 - **Markdown + LaTeX editor** — Read, Edit, and synchronized Split preview with native LaTeX math, Mermaid diagrams, syntax highlighting, GFM extensions, and searchable PDF export (`Ctrl+Shift+E`).
@@ -54,6 +55,8 @@ corpeti scrub in.pdf clean.pdf
 corpeti stamp in.pdf out.pdf --watermark "DRAFT" --footer "Page {page} of {total}"
 corpeti pdf2md in.pdf out.md
 corpeti diff v1.pdf v2.pdf
+corpeti djvu out.djvu scan.png book.pdf:1-3 old.djvu   # make, combine and edit DjVu
+corpeti-pdf https://example.org/book.djvu              # read while it loads
 ```
 
 ## License

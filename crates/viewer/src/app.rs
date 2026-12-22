@@ -23,6 +23,8 @@ use crate::tools_ui::{
     StudioField, StudioHit, StudioState, StudioTab, SUB_BAR_H,
 };
 use crate::view::{Fit, Placed, Spot, Spread, View};
+use crate::{djvu_save, djvu_ui, fetch};
+use corpeti_core::djvu::{Area as DjvuArea, Notes, Shape, Show, Zoom};
 use corpeti_core::annot::{existing_notes, form_fields, Annotation, FormKind, FormUpdate, FormValue};
 use corpeti_core::crypt::{EncryptConfig, Permissions};
 use corpeti_core::diff::{diff_documents_text, DiffSummary};
@@ -57,6 +59,10 @@ pub enum Event {
     Opened { seq: u64, path: PathBuf, result: Opened },
     OpenedMd { seq: u64, path: PathBuf, result: Result<String, String> },
     OpenedDjvu { seq: u64, path: PathBuf, result: Result<(Arc<DjvuDoc>, Vec<DjvuOutline>), String> },
+    /// A download has ended without anything to show until then.
+    Fetched { seq: u64, path: PathBuf, result: Result<(), String> },
+    /// More has come of these pages.
+    Grown { doc: Arc<DjvuDoc>, pages: Vec<usize> },
     SigFileChosen(PathBuf),
     ToolSaveChosen { path: PathBuf, action: ToolSaveAction },
     DiffChosen(PathBuf),
@@ -246,6 +252,12 @@ struct Book {
     layers: Vec<LayerItem>,
     default_layers: Vec<bool>,
     links: HashMap<usize, Vec<Link>>,
+    /// The DjVu document that was opened.
+    djvu: Option<Arc<DjvuDoc>>,
+    /// How it wants to be shown at first is not known yet.
+    first_view: bool,
+    /// When to look whether more of it has come.
+    next_look: Option<Instant>,
     back: Vec<Spot>,
     ahead: Vec<Spot>,
     /// What was last asked for of each page in sight.
@@ -444,7 +456,18 @@ struct SideLook {
     active_md_heading: Option<usize>,
 }
 
+/// A link under the mouse.
+struct LinkHit {
+    target: Target,
+    dest_name: Option<String>,
+    /// As it is in a PDF document.
+    link: Option<Link>,
+}
+
 pub struct App {
+    /// The document on screen, if it came from the web, and the next one.
+    download: Option<fetch::Download>,
+    coming: Option<fetch::Download>,
     tell: Tell,
     book: Option<Book>,
     md: Option<MdDoc>,
@@ -573,6 +596,8 @@ impl App {
             asks: Vec::new(),
             dirty: true,
             wake_at: None,
+            download: None,
+            coming: None,
             eager: false,
         }
     }
@@ -744,7 +769,7 @@ impl App {
             }
             Event::SaveChosen(p) => {
                 if self.book.is_some() {
-                    self.write_pdf_to(p);
+                    self.write_book_to(p);
                 } else {
                     self.write_markdown_to(p);
                 }
@@ -770,6 +795,17 @@ impl App {
                 }
             },
             Event::Toast(msg) => self.show_toast(msg),
+            Event::Fetched { seq, path, result } => {
+                if seq != self.seq {
+                    return;
+                }
+                self.opening = None;
+                match result {
+                    Ok(()) => self.open(&path, ""),
+                    Err(text) => self.mode = Mode::Message { title: format!("Can’t download {}", name(&path)), text },
+                }
+            }
+            Event::Grown { doc, pages } => self.grown(doc, pages),
             Event::SigFileChosen(path) => {
                 if let Some(img) = annot_ui::import_signature_file(&path, self.fonts) {
                     if let Some(b) = &mut self.book {
@@ -965,6 +1001,9 @@ impl App {
             layers,
             default_layers,
             links: HashMap::new(),
+            djvu: None,
+            first_view: false,
+            next_look: None,
             back: Vec::new(),
             ahead: Vec::new(),
             parts: HashMap::new(),
@@ -984,6 +1023,7 @@ impl App {
             }
             b.view.go(Spot { page: s.page, y: s.y });
         }
+        self.forget_download();
         self.remember();
     }
 
@@ -1008,6 +1048,7 @@ impl App {
             view.fit = s.fit;
         }
         let has_outline = !djvu_outline.is_empty();
+        let layers = if djvu.doc().has_layers() { djvu_layers(djvu.show()) } else { Vec::new() };
         let pool = Pool::new_djvu(djvu.clone(), Box::new(move || tell(Event::Wake)));
         self.book = Some(Book {
             path,
@@ -1028,9 +1069,12 @@ impl App {
             outline: Vec::new(),
             djvu_outline,
             open: HashSet::new(),
-            layers: Vec::new(),
-            default_layers: Vec::new(),
+            default_layers: layers.iter().map(|l| l.visible).collect(),
+            layers,
             links: HashMap::new(),
+            first_view: seen.is_none(),
+            djvu: Some(djvu),
+            next_look: None,
             back: Vec::new(),
             ahead: Vec::new(),
             parts: HashMap::new(),
@@ -1050,7 +1094,118 @@ impl App {
             }
             b.view.go(Spot { page: s.page, y: s.y });
         }
+        self.first_view();
+        self.forget_download();
         self.remember();
+    }
+
+    /// Open a document from the web.
+    pub fn open_url(&mut self, url: &str) {
+        self.seq += 1;
+        self.mode = Mode::Read;
+        self.dirty = true;
+        match fetch::start(url, self.seq, self.tell.clone()) {
+            Ok((d, path)) => {
+                self.opening = Some((path, Instant::now()));
+                self.coming = Some(d);
+            }
+            Err(text) => self.mode = Mode::Message { title: "Can’t download it".into(), text },
+        }
+    }
+
+    /// Whether a file will be gone once it is closed.
+    fn is_download(&self, path: &Path) -> bool {
+        self.download.iter().chain(&self.coming).any(|d| path.starts_with(&d.dir))
+    }
+
+    /// Keep the download that is shown, end all others.
+    fn forget_download(&mut self) {
+        let path = self.book.as_ref().map(|b| b.path.clone()).or_else(|| self.md.as_ref().and_then(|m| m.path.clone())).unwrap_or_default();
+        let is = |d: &Option<fetch::Download>| d.as_ref().is_some_and(|d| path.starts_with(&d.dir));
+        if is(&self.coming) {
+            self.download = self.coming.take();
+        } else if !is(&self.download) {
+            self.download = None;
+        }
+    }
+
+    /// What a DjVu document asks for the first time it is opened.
+    fn first_view(&mut self) {
+        let k = self.k as f64;
+        let Some(b) = &mut self.book else { return };
+        let Some(d) = b.djvu.clone().filter(|d| b.first_view && !d.is_coming(0)) else { return };
+        b.first_view = false;
+        let n = d.notes(0);
+        b.view.align = n.align.unwrap_or_default();
+        let to = |b: &mut Book, scale: f64| {
+            b.view.fit = Fit::Free;
+            b.view.scale = scale;
+            b.view.zoom(1.0, 0.0, 0.0);
+            b.view.go_page(0);
+        };
+        match n.zoom {
+            Some(Zoom::Width) => b.view.set_fit(Fit::Width),
+            Some(Zoom::Page | Zoom::Stretch) => b.view.set_fit(Fit::Page),
+            Some(Zoom::One) => to(b, d.dpi(0) / 72.0),
+            Some(Zoom::Percent(n)) => to(b, n as f64 / 75.0 * k),
+            None => {}
+        }
+        b.view.measure();
+        if let Some(show) = n.show.filter(|&s| s != d.show()) {
+            if !b.layers.is_empty() {
+                b.layers = djvu_layers(show);
+                self.apply_layers();
+            }
+        }
+    }
+
+    /// Look for more of a document that is still being loaded.
+    fn look_for_more(&mut self, now: Instant) {
+        let Some(b) = &mut self.book else { return };
+        let Some(d) = b.djvu.clone().filter(|d| d.is_partial()) else { return };
+        let next = *b.next_look.get_or_insert(now + d.pause());
+        if now < next {
+            return self.wait(next);
+        }
+        b.next_look = Some(now + d.pause());
+        let tell = self.tell.clone();
+        let _ = std::thread::Builder::new().name("more".into()).spawn(move || {
+            let pages = d.look_again();
+            tell(if pages.is_empty() { Event::Wake } else { Event::Grown { doc: d, pages } });
+        });
+    }
+
+    fn grown(&mut self, doc: Arc<DjvuDoc>, pages: Vec<usize>) {
+        let Some(b) = &mut self.book else { return };
+        if !b.djvu.as_ref().is_some_and(|d| Arc::ptr_eq(d, &doc)) {
+            return;
+        }
+        // Without a directory there is no telling how many pages will come.
+        let had = b.pages.iter().filter(|e| e.doc_id == 0).count();
+        if doc.page_count() > had && b.undo.is_empty() && b.pages.len() == had {
+            b.pages.extend((had..doc.page_count()).map(|p| PageEntry::djvu(doc.clone(), 0, p, 0)));
+            *b.plan_arc.write() = b.pages.clone();
+            b.pool.set_plan(b.pages.clone());
+            b.view.count = b.pages.len();
+            if let Some(v) = &mut b.split_view {
+                v.count = b.pages.len();
+            }
+        }
+        b.pool.grown(0, &pages);
+        b.parts.clear();
+        b.view.measure();
+        if let Some(v) = &mut b.split_view {
+            v.measure();
+        }
+        if b.djvu_outline.is_empty() {
+            b.djvu_outline = doc.outline();
+        }
+        if b.layers.is_empty() && doc.doc().has_layers() {
+            b.layers = djvu_layers(doc.show());
+            b.default_layers = vec![true; b.layers.len()];
+        }
+        self.first_view();
+        (self.side_cache, self.bar_cache, self.dirty) = (None, None, true);
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
@@ -1276,6 +1431,17 @@ impl App {
         let mut added: Vec<PageEntry> = Vec::new();
         let mut failed: Option<String> = None;
         for path in paths {
+            if djvu::is_djvu_file(path) {
+                match DjvuDoc::open(path) {
+                    Ok(d) => {
+                        let doc_id = b.next_doc_id;
+                        b.next_doc_id += 1;
+                        added.extend((0..d.page_count()).map(|p| PageEntry::djvu(d.clone(), doc_id, p, 0)));
+                    }
+                    Err(e) => failed = Some(format!("Can’t read {e}")),
+                }
+                continue;
+            }
             match Document::open(path) {
                 Ok(doc) if doc.pages.count() > 0 => {
                     let doc_id = b.next_doc_id;
@@ -1375,15 +1541,14 @@ impl App {
             let Some(b) = &self.book else { return };
             let is_djvu = b.doc.is_none();
             let blocked = b.pending.save_disabled_reason(is_djvu);
-            if !save_as && blocked.is_none() {
+            let kept = !self.is_download(&b.path);
+            if !save_as && blocked.is_none() && kept {
                 let path = b.path.clone();
-                self.write_pdf_to(path);
+                self.write_book_to(path);
                 return;
             }
             let stem = b.path.file_stem().and_then(|s| s.to_str()).unwrap_or("document");
-            let suffix = if is_djvu {
-                "_annotated"
-            } else if b.pending.redacted {
+            let suffix = if b.pending.redacted {
                 "_redacted"
             } else if b.pending.encrypt.is_some() {
                 "_protected"
@@ -1398,11 +1563,13 @@ impl App {
             } else {
                 ""
             };
-            let suggested = if suffix.is_empty() {
+            let end = if is_djvu && !b.pending.needs_pdf() { "djvu" } else { "pdf" };
+            let suggested = if suffix.is_empty() && !is_djvu {
                 b.path.clone()
             } else {
-                b.path.with_file_name(format!("{stem}{suffix}.pdf"))
+                b.path.with_file_name(format!("{stem}{suffix}.{end}"))
             };
+            let suggested = if kept { suggested } else { PathBuf::from(suggested.file_name().unwrap_or_default()) };
             (is_djvu, blocked, suggested)
         };
         if !save_as {
@@ -1417,8 +1584,9 @@ impl App {
                 "--file-selection",
                 "--save",
                 "--confirm-overwrite",
-                if is_djvu { "--title=Export PDF" } else { "--title=Save PDF As" },
-                "--file-filter=PDF documents | *.pdf *.PDF",
+                if is_djvu { "--title=Save As DjVu or PDF" } else { "--title=Save PDF As" },
+                if is_djvu { "--file-filter=DjVu & PDF documents | *.djvu *.DJVU *.djv *.pdf *.PDF" } else { "--file-filter=PDF documents | *.pdf *.PDF" },
+                "--file-filter=DjVu documents | *.djvu *.DJVU *.djv",
                 "--file-filter=All files | *",
             ]);
             c.arg(format!("--filename={}", suggested.display()));
@@ -1428,6 +1596,89 @@ impl App {
                 tell(Event::SaveChosen(PathBuf::from(String::from_utf8_lossy(path).into_owned())));
             }
         });
+    }
+
+    /// Save as what the name says, or else as what it is.
+    pub fn write_book_to(&mut self, path: PathBuf) {
+        let end = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let is_djvu = self.book.as_ref().is_some_and(|b| b.doc.is_none());
+        if end == "djvu" || end == "djv" || is_djvu && end != "pdf" {
+            self.write_djvu_to(path);
+        } else {
+            self.write_pdf_to(path);
+        }
+    }
+
+    fn write_djvu_to(&mut self, path: PathBuf) {
+        let Some(b) = &mut self.book else { return };
+        b.annot.commit_note_edit();
+        b.annot.commit_form_edit();
+        if b.pending.needs_pdf() {
+            return self.show_toast("DjVu has no encryption or optimizing — save it as a PDF");
+        }
+        if b.pages.iter().any(|e| matches!(&e.source, PageSource::Djvu(d) if d.is_coming(e.page))) {
+            return self.show_toast("The document is still loading");
+        }
+        let mut forms: HashMap<usize, Vec<FormUpdate>> = HashMap::new();
+        for (&(page, annot_index), value) in &b.annot.form_values {
+            forms.entry(page).or_default().push(FormUpdate { annot_index, value: value.clone() });
+        }
+        let annotations = b.annot.per_page.iter().filter(|a| !a.1.is_empty()).map(|(&p, a)| (p, a.clone())).collect();
+        let job = djvu_save::Job { pages: b.pages.clone(), annotations, forms };
+        let write = move |path: &Path| job.write().and_then(|data| djvu_save::replace(path, &data).map_err(|e| e.to_string()));
+        if b.doc.is_some() {
+            // Another kind of document made from this one, which takes a while.
+            let tell = self.tell.clone();
+            self.show_toast(format!("Making {}…", name(&path)));
+            std::thread::spawn(move || {
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(&path))).unwrap_or_else(|_| Err("it can’t be converted".into()));
+                tell(Event::Toast(match done {
+                    Ok(()) => format!("Saved {}", name(&path)),
+                    Err(e) => format!("Can’t save {}: {e}", name(&path)),
+                }));
+            });
+            return;
+        }
+        let show = b.djvu.as_ref().map_or(Show::ALL, |d| d.show());
+        let opened = write(&path).and_then(|_| DjvuDoc::open(&path));
+        let doc = match opened {
+            Ok(d) => d,
+            Err(text) => {
+                self.mode = Mode::Message { title: format!("Can’t save {}", name(&path)), text };
+                self.dirty = true;
+                return;
+            }
+        };
+        doc.set_show(show);
+        let cur = b.view.current();
+        // It is document 0 again: links and bookmarks are its own.
+        let pages: Vec<PageEntry> = (0..doc.page_count()).map(|p| PageEntry::djvu(doc.clone(), 0, p, 0)).collect();
+        b.path = path.clone();
+        b.djvu_outline = doc.outline();
+        b.djvu = Some(doc);
+        b.first_view = false;
+        b.pages = pages.clone();
+        *b.plan_arc.write() = pages.clone();
+        b.pool.reset_after_save(pages);
+        b.parts.clear();
+        b.undo.clear();
+        b.redo.clear();
+        b.annot.per_page.clear();
+        b.annot.form_values.clear();
+        b.annot.form_fields.clear();
+        b.annot.existing_notes.clear();
+        b.annot.selected = None;
+        b.annot.undo.clear();
+        b.annot.redo.clear();
+        b.pending = PendingStudio::default();
+        b.dirty = false;
+        b.view.go_page(cur.min(b.pages.len().saturating_sub(1)));
+        (self.bar_cache, self.side_cache) = (None, None);
+        self.forget_download();
+        self.remember();
+        self.recent.save();
+        self.show_toast(format!("Saved {}", name(&path)));
+        self.dirty = true;
     }
 
     fn write_pdf_to(&mut self, path: PathBuf) {
@@ -1498,6 +1749,8 @@ impl App {
                             .map(|p| PageEntry::pdf(doc.clone(), doc_id, p, 0))
                             .collect();
                         b.path = path.clone();
+                        (b.djvu, b.layers, b.default_layers) = (None, Vec::new(), Vec::new());
+                        b.djvu_outline.clear();
                         b.doc = Some(doc);
                         b.pages = pages.clone();
                         *b.plan_arc.write() = pages.clone();
@@ -1518,6 +1771,7 @@ impl App {
                     }
                     self.bar_cache = None;
                     self.side_cache = None;
+                    self.forget_download();
                     self.remember();
                     self.recent.save();
                 } else if let Some(b) = &mut self.book {
@@ -1566,8 +1820,8 @@ impl App {
                 "--file-selection",
                 "--multiple",
                 "--separator=\n",
-                "--title=Insert / Merge PDF(s)",
-                "--file-filter=PDF documents | *.pdf *.PDF *.Pdf",
+                "--title=Insert / Merge Documents",
+                "--file-filter=PDF & DjVu documents | *.pdf *.PDF *.Pdf *.djvu *.DJVU *.djv",
                 "--file-filter=All files | *",
             ]);
             if let Some(d) = dir {
@@ -1725,6 +1979,9 @@ impl App {
 
     /// Note where the reader is, for next time.
     pub fn remember(&mut self) {
+        if self.book.as_ref().is_some_and(|b| self.is_download(&b.path)) {
+            return;
+        }
         if let Some(b) = &self.book {
             let s = b.view.spot();
             self.recent.put(Seen { path: b.path.clone(), page: s.page, y: s.y, fit: b.view.fit, scale: b.view.scale / self.k as f64 });
@@ -1949,6 +2206,13 @@ impl App {
         if let Some(b) = &mut self.book {
             let overrides: Vec<(ObjRef, bool)> = b.layers.iter().filter_map(|l| l.id.map(|id| (id, l.visible))).collect();
             b.parts.clear();
+            let on = |i: usize| b.layers.get(i).is_none_or(|l| l.visible);
+            let show = Show { ink: on(0), paper: on(1), colours: on(2) };
+            for e in &b.pages {
+                if let (PageSource::Djvu(d), true) = (&e.source, b.djvu.is_some()) {
+                    d.set_show(show);
+                }
+            }
             b.pool.set_layers(overrides);
             self.side_cache = None;
             self.dirty = true;
@@ -2852,11 +3116,36 @@ impl App {
         }
     }
 
-    fn link_at(&mut self, x: f32, y: f32) -> Option<Link> {
-        self.link_hit_at(x, y).map(|(_, l)| l)
+    fn link_at(&mut self, x: f32, y: f32) -> Option<Target> {
+        self.link_hit_at(x, y).map(|(_, l)| l.target)
     }
 
-    fn link_hit_at(&mut self, x: f32, y: f32) -> Option<(usize, Link)> {
+    /// The marked place of a DjVu page at a point: page, number and where it
+    /// leads to.
+    fn djvu_area_at(&self, x: f32, y: f32) -> Option<(usize, usize, Arc<Notes>, Option<Target>)> {
+        self.book.as_ref()?.djvu.as_ref()?;
+        let (vpage, placed, crop, rot, pane, _) = self.pdf_hit_page(x, y)?;
+        let e = &self.book.as_ref()?.pages[vpage];
+        let PageSource::Djvu(d) = &e.source else { return None };
+        let notes = d.notes(e.page);
+        if notes.areas.is_empty() {
+            return None;
+        }
+        let spot = djvu_ui::Spot { placed: &placed, crop, rot, pane, k: self.k, dpi: d.dpi(e.page) };
+        let i = djvu_ui::at(&spot, &notes.areas, x, y)?;
+        let url = &notes.areas[i].url;
+        let target = match d.doc().target(url, Some(e.page)) {
+            Some(index) => Some(Target::Page { index, x: None, y: None }),
+            None if url.contains(':') => Some(Target::Uri(url.clone())),
+            None => None,
+        };
+        Some((vpage, i, notes, target))
+    }
+
+    fn link_hit_at(&mut self, x: f32, y: f32) -> Option<(usize, LinkHit)> {
+        if let Some((page, _, _, Some(target))) = self.djvu_area_at(x, y) {
+            return Some((page, LinkHit { target, dest_name: None, link: None }));
+        }
         let (left, right) = self.book_panes();
         let b = self.book.as_mut()?;
         let (a, scale, visible) = match right {
@@ -2889,7 +3178,8 @@ impl App {
                 u >= r.x0 && u <= r.x1 && v >= r.y0 && v <= r.y1
             })
             .cloned()?;
-        Some((at.page, link))
+        let target = link.target(doc)?;
+        Some((at.page, LinkHit { target, dest_name: link.dest_name(doc), link: Some(link) }))
     }
 
     /// Extract text inside a link's bounding rect plus a short prefix on the same line for smart reference typing.
@@ -2944,10 +3234,9 @@ impl App {
         let found = if valid_area {
             self.link_hit_at(x, y).and_then(|(src_page, l)| {
                 let b = self.book.as_ref()?;
-                let doc = b.doc.as_ref()?;
-                let Target::Page { index, x: tx, y: ty } = l.target(doc)? else { return None };
-                let dest_name = l.dest_name(doc);
-                let (lt, pref) = self.link_source_text(src_page, &l);
+                let Target::Page { index, x: tx, y: ty } = l.target else { return None };
+                let dest_name = l.dest_name;
+                let (lt, pref) = l.link.as_ref().map_or_else(Default::default, |l| self.link_source_text(src_page, l));
                 let text_kind = classify_link_text(&lt, &pref);
                 let dest_kind = dest_name.as_deref().map_or(RefKind::General, classify_dest_name);
                 // Prefer link text when it's more specific (e.g. "definition 1.2.3" over generic LaTeX "thm.1.2.3").
@@ -3497,7 +3786,6 @@ impl App {
                 if let Some(t) = self
                     .link_at(x, y)
                     .filter(|_| !middle)
-                    .and_then(|l| l.target(self.book.as_ref()?.doc.as_ref()?))
                 {
                     // If the active preview already healed a LaTeX page-break orphan anchor to page N+1,
                     // jump straight to the healed location instead of the blank bottom of page N!
@@ -3809,13 +4097,14 @@ impl App {
             }
             // PDF / DjVu Outline click
             if let Some(r) = self.row_at(x, y) {
-                if let Some(target_page) = self
-                    .book
-                    .as_ref()
-                    .and_then(|b| (!b.djvu_outline.is_empty()).then(|| b.djvu_outline.get(r).and_then(|o| o.page)))
-                    .flatten()
-                {
-                    self.jump(|v| v.go_page(target_page));
+                let mark = self.book.as_ref().and_then(|b| b.djvu_outline.get(r)).map(|o| (o.page, o.url.clone()));
+                if let Some((page, url)) = mark {
+                    let of = |p| self.book.as_ref()?.pages.iter().position(|e| e.doc_id == 0 && e.page == p);
+                    match page.map(of) {
+                        Some(Some(p)) => self.jump(|v| v.go_page(p)),
+                        Some(None) => {}
+                        None => browse(&url),
+                    }
                     return;
                 }
                 if let Some(&i) = self.rows().get(r) {
@@ -4989,10 +5278,16 @@ impl App {
                 }
             }
         }
+        self.look_for_more(now);
         self.want(now);
         let mut f = Frame { px, w: self.w, h: self.h };
         let a = self.area();
-        f.fill([a[0], a[1], a[2], a[3]], pack(CANVAS));
+        // DjVu documents may say what is around their pages.
+        let around = self.book.as_ref().filter(|_| self.diff.is_none()).and_then(|b| match &b.pages.get(b.active_view().current())?.source {
+            PageSource::Djvu(d) => d.notes(b.pages[b.active_view().current()].page).background,
+            PageSource::Pdf(_) => None,
+        });
+        f.fill([a[0], a[1], a[2], a[3]], pack(around.unwrap_or(CANVAS)));
         if self.diff.is_some() {
             let area = Area::new(
                 a[0] as f32 / self.k,
@@ -5143,7 +5438,8 @@ impl App {
                 match shot {
                     Some(s) if s.px.is_empty() => {
                         f.fill(on, 0xffffff);
-                        broken = Some(on);
+                        let coming = b.pages.get(p.page).is_some_and(|e| matches!(&e.source, PageSource::Djvu(d) if d.is_coming(e.page)));
+                        broken = Some((on, if coming { "Still loading…" } else { "This page can’t be drawn" }));
                     }
                     Some(s) => {
                         picture(f, &s, &at, on, *scale);
@@ -5171,7 +5467,9 @@ impl App {
                 let has_forms = b.annot.form_fields.get(&p.page).is_some_and(|v| !v.is_empty());
                 let has_redacts = self.redact.boxes.get(&p.page).is_some_and(|v| !v.is_empty())
                     || self.redact.draft.is_some_and(|d| d.0 == p.page);
-                if has_anns || has_draft || has_forms || has_redacts {
+                let djvu = b.pages.get(p.page).and_then(|e| if let PageSource::Djvu(d) = &e.source { Some((d.clone(), e.page)) } else { None });
+                let marks = djvu.map(|(d, page)| (d.notes(page), d.dpi(page))).filter(|n| !n.0.areas.is_empty());
+                if has_anns || has_draft || has_forms || has_redacts || marks.is_some() {
                     if let Some((crop_box, rot)) = b.pages.get(p.page).and_then(|e| e.page_box_and_rot()) {
                         let clip_area = Area::new(
                             on[0] as f32 / k,
@@ -5180,6 +5478,11 @@ impl App {
                             on[3] as f32 / k,
                         );
                         let mut painter = Painter::new(clip_area, k, fonts);
+                        if let Some((notes, dpi)) = &marks {
+                            let spot = djvu_ui::Spot { placed: p, crop: crop_box, rot, pane: *a, k, dpi: *dpi };
+                            let over = pointer.filter(|&(x, y)| clip_area.has(x, y)).and_then(|(x, y)| djvu_ui::at(&spot, &notes.areas, x, y));
+                            djvu_ui::draw(&mut painter, &spot, &notes.areas, over);
+                        }
                         if has_forms {
                             let fields = &b.annot.form_fields[&p.page];
                             annot_ui::draw_page_forms(
@@ -5263,8 +5566,8 @@ impl App {
             p.label(text, area, 14.0, [0x77, 0x77, 0x7c]);
             f.over(&p.pix, (area.x * k) as i32, (area.y * k) as i32);
         };
-        if let Some(on) = broken {
-            note("This page can’t be drawn", on);
+        if let Some((on, text)) = broken {
+            note(text, on);
         }
         match missing {
             None => self.missing = None,
@@ -6063,10 +6366,14 @@ impl App {
                 if let Some((x, y)) = self.pointer.filter(|_| self.drag == Drag::None) {
                     if x >= self.side() && !(self.header_shown() && y < HEADER) {
                         let uri = if self.book.is_some() {
-                            self.link_at(x, y).and_then(|l| match l.target(self.book.as_ref()?.doc.as_ref()?)? {
-                                Target::Uri(u) => Some(u),
-                                _ => None,
-                            })
+                            // Marks may have something to say, links or not.
+                            let said = self.djvu_area_at(x, y).filter(|a| !matches!(&a.2.areas[a.1].shape, Shape::Text(_)));
+                            let said = said.map(|a| a.2.areas[a.1].comment.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty());
+                            let uri = self.link_at(x, y).and_then(|t| if let Target::Uri(u) = t { Some(u) } else { None });
+                            match (said, uri) {
+                                (Some(s), Some(u)) => Some(format!("{s} — {u}")),
+                                (s, u) => s.or(u),
+                            }
                         } else if let Some(r) = self.md_panes().1.filter(|r| r.has(x, y)) {
                             let fonts = self.fonts;
                             self.md.as_mut().and_then(|md| {
@@ -6882,6 +7189,20 @@ impl App {
             if dirty {
                 self.bar_cache = None;
             }
+            return true;
+        }
+
+        // Pins of DjVu documents open the same way.
+        let pin = self.djvu_area_at(x, y).filter(|a| a.0 == page).and_then(|(_, i, notes, _)| {
+            let a: &DjvuArea = &notes.areas[i];
+            let Shape::Text([_, _, r, t]) = a.shape else { return None };
+            let k = 72.0 / self.book.as_ref()?.pages.get(page).and_then(|e| if let PageSource::Djvu(d) = &e.source { Some(d.dpi(e.page)) } else { None })?;
+            let left = a.shape.bounds()[0] as f64 * k;
+            let rect = corpeti_core::geom::Rect::new(left, t as f64 * k - 18.0, (left + 20.0).min(r as f64 * k), t as f64 * k);
+            a.pin.then(|| corpeti_core::annot::ExistingNote { rect, text: a.comment.clone(), author: String::new() })
+        });
+        if let (Some(note), Some(b)) = (pin, &mut self.book) {
+            b.annot.viewing_note = Some((page, note));
             return true;
         }
 
@@ -8560,12 +8881,19 @@ impl App {
         };
         let mut specs = Vec::with_capacity(b.pages.len());
         for (vpage, e) in b.pages.iter().enumerate() {
+            // Those that came with a DjVu document.
+            let mut marks = Vec::new();
             let base_doc = match &e.source {
                 PageSource::Pdf(doc) => (doc.clone(), e.page),
                 PageSource::Djvu(dj) => {
-                    let Some(pdf) = dj.page_as_pdf_doc(e.page) else {
+                    if dj.is_coming(e.page) {
+                        return Err("The document is still loading".into());
+                    }
+                    let (own, links) = djvu_ui::to_annotations(&dj.notes(e.page).areas, dj.dpi(e.page));
+                    let Some(pdf) = dj.page_as_pdf_doc(e.page, 150.0, &links) else {
                         continue;
                     };
+                    marks = own;
                     (pdf, 0)
                 }
             };
@@ -8582,8 +8910,9 @@ impl App {
             };
             if !apply_redactions || self.redact.boxes.get(&vpage).is_none_or(Vec::is_empty) {
                 if let Some(anns) = b.annot.per_page.get(&vpage) {
-                    spec.annotations = anns.clone();
+                    marks.extend(anns.iter().cloned());
                 }
+                spec.annotations = marks;
                 for (&(fp, aidx), val) in &b.annot.form_values {
                     if fp == vpage {
                         spec.form_updates.push(FormUpdate { annot_index: aidx, value: val.clone() });
@@ -8673,6 +9002,12 @@ impl App {
         self.side_cache = None;
         self.show_toast("Extracted to Markdown — Ctrl+S to save");
     }
+}
+
+/// What can be switched on and off in a DjVu document.
+fn djvu_layers(show: Show) -> Vec<LayerItem> {
+    let one = |n: u32, name: &str, visible| LayerItem { id: Some(ObjRef::new(n, 0)), name: name.into(), level: 0, visible, locked: false };
+    vec![one(1, "Text and drawings", show.ink), one(2, "Paper and pictures", show.paper), one(3, "Colours of the text", show.colours)]
 }
 
 fn make_plan_sizer(plan: Arc<RwLock<Vec<PageEntry>>>) -> Box<dyn Fn(usize) -> (f64, f64)> {

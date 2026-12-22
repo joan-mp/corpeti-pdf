@@ -193,7 +193,7 @@ fn main() {
     pages.push(s.page());
 
     // 3: stored on its side. The places of links are those of the page as shown.
-    let mut s = Sheet { notes: String::new(), paper: soft([1.0, 0.95, 0.95], [1.0, 1.0, 0.92]), ..Default::default() };
+    let mut s = Sheet { notes: view.into(), paper: soft([1.0, 0.95, 0.95], [1.0, 1.0, 0.92]), ..Default::default() };
     s.title("3  A page stored on its side");
     s.lines(36.0, 485.0, &[
         "The file has this page turned by a quarter and says so. Its text can be",
@@ -267,7 +267,7 @@ fn main() {
         mark("About DjVu (web)", 0, None, "https://en.wikipedia.org/wiki/DjVu"),
     ];
     let leaves = pages.into_iter().map(|p| Leaf::New(Box::new(p))).collect();
-    let data = Book { leaves, outline, thumbnails: Thumbnails::Given(small) }.write().expect("written");
+    let data = Book { leaves, outline, thumbnails: Thumbnails::Given(small), ..Default::default() }.write().expect("written");
     std::fs::write(&out[0], &data).expect("saved");
 
     // Two pages one after the other and nothing that says so.

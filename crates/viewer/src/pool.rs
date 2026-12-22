@@ -536,6 +536,42 @@ impl Pool {
         self.0.work.notify_all();
     }
 
+    /// More has come of these pages of a DjVu document. What there was of them
+    /// is shown until they are drawn again.
+    pub fn grown(&self, doc_id: usize, pages: &[usize]) {
+        let changed: Vec<usize> = {
+            let plan = self.0.plan.read();
+            (0..plan.len()).filter(|&i| plan[i].doc_id == doc_id && pages.contains(&plan[i].page)).collect()
+        };
+        let mut s = self.0.state.lock();
+        for r in s.running.iter().filter(|r| changed.contains(&r.key.page)) {
+            r.cancel.set();
+        }
+        let shots = std::mem::take(&mut s.shots);
+        let mut kept = Vec::new();
+        for mut c in shots.into_iter().rev() {
+            if changed.contains(&c.shot.key.page) {
+                if c.shot.px.is_empty() || kept.contains(&c.shot.key.page) {
+                    continue;
+                }
+                kept.push(c.shot.key.page);
+                // Not exactly the scale that is wanted: good enough until then.
+                let mut key = c.shot.key;
+                key.scale *= 1.0 - 1e-6;
+                c.shot = Arc::new(Shot { key, full: c.shot.full, px: c.shot.px.clone() });
+            }
+            s.shots.push(c);
+        }
+        s.shots.reverse();
+        s.packed.retain(|p| !changed.contains(&p.key.page));
+        s.texts.retain(|p, _| !changed.contains(p));
+        s.costs.retain(|p, _| !changed.contains(p));
+        s.thumbs.retain(|t| t.doc_id != doc_id || !pages.contains(&t.src_page));
+        s.preview = None;
+        drop(s);
+        self.0.work.notify_all();
+    }
+
     /// The text of a page, once it has been read.
     pub fn text(&self, page: usize) -> Option<Arc<PageText>> {
         let mut s = self.0.state.lock();
@@ -1734,6 +1770,9 @@ impl Shared {
                             return Some((w, h, px));
                         }
                         if let Some(dj) = self.djvus.lock().get(&doc_id).cloned() {
+                            if let Some(small) = dj.small_picture(src_page, (max_w, max_h), rotate_delta) {
+                                return Some(small);
+                            }
                             let (pw, ph) = dj.page_size_pt(src_page);
                             let (ew, eh) = if rotate_delta.rem_euclid(180) == 90 { (ph, pw) } else { (pw, ph) };
                             if ew <= 0.0 || eh <= 0.0 {

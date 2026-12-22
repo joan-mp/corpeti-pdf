@@ -12,6 +12,11 @@ use std::sync::Arc;
 /// Draw a page. `to` is told a page of the PDF and gives its place in the new
 /// document, both from 0.
 pub fn from_pdf(r: &Renderer, page: &Page, dpi: u16, to: &dyn Fn(usize) -> Option<usize>) -> Result<NewPage> {
+    from_pdf_as(r, page, dpi, to, &r.doc, page)
+}
+
+/// The same with the links of another page, which this one was made of.
+pub fn from_pdf_as(r: &Renderer, page: &Page, dpi: u16, to: &dyn Fn(usize) -> Option<usize>, doc: &crate::Document, links: &Page) -> Result<NewPage> {
     let cancel = Cancel::default();
     let failed = || Error::Unsupported("this page in DjVu".into());
     let draw = |dpi: u16| {
@@ -32,8 +37,8 @@ pub fn from_pdf(r: &Renderer, page: &Page, dpi: u16, to: &dyn Fn(usize) -> Optio
     let text = r.text(page, &cancel).unwrap_or_default();
     p.text = zones(&text, p.w as i32, p.h as i32, k);
     let m = page_matrix(page, k).0;
-    for l in nav::links(&r.doc, page) {
-        let url = match l.target(&r.doc) {
+    for l in nav::links(doc, links) {
+        let url = match l.target(doc) {
             Some(Target::Uri(u)) => u,
             Some(Target::Page { index, .. }) => match to(index) {
                 Some(n) => format!("#{}", n + 1),
@@ -118,6 +123,20 @@ impl Area {
             pin: false,
         }
     }
+
+    /// For the same page with `k` times as many pixels a side.
+    pub fn scaled(&self, k: f64) -> Area {
+        let of = |v: i32| (v as f64 * k).round() as i32;
+        let point = |p: &(i32, i32)| (of(p.0), of(p.1));
+        let shape = match &self.shape {
+            Shape::Rect(r) => Shape::Rect(r.map(of)),
+            Shape::Oval(r) => Shape::Oval(r.map(of)),
+            Shape::Text(r) => Shape::Text(r.map(of)),
+            Shape::Poly(p) => Shape::Poly(p.iter().map(point).collect()),
+            Shape::Line(a, b) => Shape::Line(point(a), point(b)),
+        };
+        Area { shape, width: of(self.width).max(1), ..self.clone() }
+    }
 }
 
 impl Book {
@@ -143,6 +162,11 @@ impl Book {
     pub fn keep_outline(&mut self, doc: &Arc<Document>) {
         let of: Vec<Option<usize>> = self.leaves.iter().map(|l| if let Leaf::Copy { doc: d, page, .. } = l { Arc::ptr_eq(d, doc).then_some(*page) } else { None }).collect();
         self.add_outline(doc.outline(), |p| of.iter().position(|&o| o == Some(p)));
+    }
+
+    /// The same, `to` giving the new place of each page.
+    pub fn keep_outline_as(&mut self, doc: &Document, to: &dyn Fn(usize) -> Option<usize>) {
+        self.add_outline(doc.outline(), to);
     }
 
     /// The same for a PDF document.
