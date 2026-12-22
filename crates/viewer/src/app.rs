@@ -1617,8 +1617,14 @@ impl App {
         if b.pending.needs_pdf() {
             return self.show_toast("DjVu has no encryption or optimizing — save it as a PDF");
         }
-        if b.pages.iter().any(|e| matches!(&e.source, PageSource::Djvu(d) if d.is_coming(e.page))) {
-            return self.show_toast("The document is still loading");
+        let missing = b.pages.iter().find_map(|e| match &e.source {
+            PageSource::Djvu(d) if d.is_coming(e.page) => Some(d.is_arriving()),
+            _ => None,
+        });
+        match missing {
+            Some(true) => return self.show_toast("The document is still loading"),
+            Some(false) => return self.show_toast("Part of this file is missing — save what there is as a PDF"),
+            None => {}
         }
         let mut forms: HashMap<usize, Vec<FormUpdate>> = HashMap::new();
         for (&(page, annot_index), value) in &b.annot.form_values {
@@ -5480,8 +5486,15 @@ impl App {
                 match shot {
                     Some(s) if s.px.is_empty() => {
                         f.fill(on, 0xffffff);
-                        let coming = b.pages.get(p.page).is_some_and(|e| matches!(&e.source, PageSource::Djvu(d) if d.is_coming(e.page)));
-                        broken = Some((on, if coming { "Still loading…" } else { "This page can’t be drawn" }));
+                        let missing = b.pages.get(p.page).and_then(|e| match &e.source {
+                            PageSource::Djvu(d) if d.is_coming(e.page) => Some(d.is_arriving()),
+                            _ => None,
+                        });
+                        broken = Some((on, match missing {
+                            Some(true) => "Still loading…",
+                            Some(false) => "This page is missing from the file",
+                            None => "This page can’t be drawn",
+                        }));
                     }
                     Some(s) => {
                         picture(f, &s, &at, on, *scale);
@@ -8928,12 +8941,14 @@ impl App {
             let base_doc = match &e.source {
                 PageSource::Pdf(doc) => (doc.clone(), e.page),
                 PageSource::Djvu(dj) => {
-                    if dj.is_coming(e.page) {
+                    if dj.is_coming(e.page) && dj.is_arriving() {
                         return Err("The document is still loading".into());
                     }
                     let (own, links) = djvu_ui::to_annotations(&dj.notes(e.page).areas, dj.dpi(e.page));
-                    let Some(pdf) = dj.page_as_pdf_doc(e.page, 150.0, &links) else {
-                        continue;
+                    // One that can't be drawn stays as an empty page, or those
+                    // after it would be taken for others.
+                    let Some(pdf) = dj.page_as_pdf_doc(e.page, 150.0, &links).or_else(|| dj.empty_pdf_doc(e.page)) else {
+                        return Err(format!("Page {} can’t be drawn", vpage + 1));
                     };
                     marks = own;
                     (pdf, 0)
@@ -8941,6 +8956,14 @@ impl App {
             };
             let mut spec = if apply_redactions {
                 if let Some(rects) = self.redact.boxes.get(&vpage).filter(|v| !v.is_empty()) {
+                    let mut base_doc = base_doc;
+                    if !marks.is_empty() {
+                        // As a part of the picture, where the boxes cover them.
+                        let mut spec = PageSpec::new(base_doc.0, base_doc.1);
+                        spec.annotations = std::mem::take(&mut marks);
+                        let flat = build_pdf(&[spec]).and_then(Document::from_bytes);
+                        base_doc = (flat.map_err(|err| format!("Redacting page {}: {err}", vpage + 1))?, 0);
+                    }
                     let red_doc = redact_page_to_pdf_doc(&base_doc.0, base_doc.1, e.rotate_delta, rects)
                         .map_err(|err| format!("Redacting page {}: {err}", vpage + 1))?;
                     PageSpec::new(red_doc, 0)
@@ -9861,6 +9884,95 @@ mod tests {
         app.draw(&mut px);
         app.key(&Key::Named(NamedKey::Escape), None);
         assert!(app.diff.is_none());
+    }
+
+    fn djvu_app(path: &Path) -> App {
+        let mut app = App::new(Arc::new(|_| {}));
+        app.resize(1200, 800, 1.0);
+        let d = DjvuDoc::open(path).expect("opened");
+        let outline = d.outline();
+        app.show_djvu(path.to_path_buf(), d, outline);
+        app
+    }
+
+    #[test]
+    fn djvu_is_redacted_and_saved_in_place() {
+        let dir = std::env::temp_dir().join(format!("corpeti-redact-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let sample = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/data/sample.djvu")).expect("the sample");
+        let path = dir.join("a.djvu");
+        std::fs::write(&path, &sample).expect("written");
+
+        // What was under a box is nowhere, and marks beside it still show.
+        for end in ["djvu", "pdf"] {
+            let mut app = djvu_app(&path);
+            let k = 72.0 / 200.0;
+            let hide = [[90.0, 430.0, 910.0, 620.0], [90.0, 960.0, 360.0, 1050.0]];
+            let boxes = hide.map(|r| RedactionRect { rect: corpeti_core::geom::Rect::new(r[0] * k, r[1] * k, r[2] * k, r[3] * k), color: [0.0; 3], label: None });
+            app.redact.boxes.insert(1, boxes.to_vec());
+            app.apply_redactions_in_memory();
+            assert!(app.book.as_ref().is_some_and(|b| b.pending.redacted), "{end}");
+            let to = dir.join(format!("out.{end}"));
+            app.write_book_to(to.clone());
+            assert!(matches!(app.mode, Mode::Read));
+            let of = |app: &App, x: f64, y: f64| {
+                let e = &app.book.as_ref().expect("a book").pages[1];
+                // Where that is from the top, at one pixel for each of the original.
+                let (w, h) = e.size_pt();
+                let at = [(x * w) as i32, (y * h) as i32, 1, 1];
+                match &e.source {
+                    PageSource::Djvu(d) => d.render_page(e.page, 1.0, at, 0).expect("drawn").0[0],
+                    PageSource::Pdf(d) => {
+                        let page = d.pages.page(d, e.page).expect("a page");
+                        let img = corpeti_core::render::Renderer::new(d.clone()).render(&page, w as u32, h as u32, &Cancel::default()).expect("drawn");
+                        let p = img.pixmap.data().as_chunks::<4>().0[at[1] as usize * w as usize + at[0] as usize];
+                        u32::from_be_bytes([0, p[0], p[1], p[2]])
+                    }
+                }
+            };
+            let (w, h) = app.book.as_ref().expect("a book").pages[1].size_pt();
+            let see = |x: f64, y: f64| of(&app, x * k / w, 1.0 - y * k / h);
+            assert_eq!([see(500.0, 560.0), see(200.0, 1000.0)], [0, 0], "{end}");
+            let yellow = see(894.0, 890.0);
+            assert!(yellow >> 16 > 200 && yellow & 255 < 160, "{end} {yellow:06x}");
+            if end == "djvu" {
+                let d = corpeti_core::djvu::Document::open(&to).expect("opened");
+                let (text, notes) = (d.text(1).map(|t| t.0).unwrap_or_default(), d.notes(1));
+                let said: String = notes.areas.iter().map(|a| a.text()).collect();
+                assert!(!said.contains("pin was") && !said.contains("I am") && !said.contains("wikipedia") && !text.contains("pin"), "{said} {text}");
+            } else {
+                let d = Document::open(&to).expect("opened");
+                let page = d.pages.page(&d, 1).expect("a page");
+                assert!(nav::links(&d, &page).is_empty() && corpeti_core::annot::existing_notes(&d, &page).is_empty());
+                assert_eq!(corpeti_core::render::Renderer::new(d.clone()).text(&page, &Cancel::default()).map_or(0, |t| t.chars.len()), 0);
+            }
+        }
+
+        // Ctrl+S writes into the file itself, and the mark is there afterwards.
+        let mut app = djvu_app(&path);
+        let mark = Annotation::Arrow { from: (10.0, 10.0), to: (60.0, 40.0), color: [0.0, 0.0, 1.0], width: 2.0 };
+        let b = app.book.as_mut().expect("a book");
+        b.annot.per_page.insert(0, vec![mark]);
+        b.dirty = true;
+        app.set_modifiers(true, false, false);
+        app.key(&Key::Character("s".into()), None);
+        assert!(app.book.as_ref().is_some_and(|b| !b.dirty && b.path == path));
+        let d = DjvuDoc::open(&path).expect("opened");
+        assert!(d.notes(0).areas.iter().any(|a| a.arrow && a.line == [0, 0, 255]) && d.page_count() == 5 && d.outline().len() == 8);
+
+        // A file that was cut off long ago: nothing will come, but what there
+        // is can be saved, with every page in its place.
+        std::fs::write(&path, &sample[..sample.len() / 2]).expect("written");
+        assert!(DjvuDoc::open(&path).expect("opened").is_arriving());
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(86400);
+        std::fs::File::options().write(true).open(&path).and_then(|f| f.set_modified(long_ago)).expect("set");
+        let mut app = djvu_app(&path);
+        let d = app.book.as_ref().and_then(|b| b.djvu.clone()).expect("a document");
+        assert!(d.is_coming(4) && !d.is_arriving());
+        let to = dir.join("rest.pdf");
+        app.write_book_to(to.clone());
+        assert_eq!(Document::open(&to).expect("opened").pages.count(), 5);
+        std::fs::remove_dir_all(&dir).expect("removed");
     }
 
     #[test]

@@ -92,7 +92,7 @@ impl Shared {
     /// Bring files, one after the other, and call `look` now and then.
     fn run(&self, files: &[(String, PathBuf)], mut look: impl FnMut()) -> Result<(), String> {
         let mut c = Command::new("curl");
-        c.args(["--silent", "--show-error", "--fail", "--location", "--max-redirs", "10", "--connect-timeout", "20"]);
+        c.args(["--globoff", "--silent", "--show-error", "--fail", "--location", "--max-redirs", "10", "--connect-timeout", "20"]);
         c.args(["--proto", "=http,https", "--proto-redir", "=http,https"]);
         if files.len() > 1 {
             c.args(["--parallel", "--parallel-max", "4"]);
@@ -143,6 +143,7 @@ pub fn start(url: &str, seq: u64, tell: Tell) -> Result<(Download, PathBuf), Str
         let try_open = |open: &mut Option<Arc<DjvuDoc>>| {
             if open.is_none() && has_magic(&to) {
                 if let Ok(d) = DjvuDoc::open(&to) {
+                    *d.loading.lock() = Some(true);
                     *open = Some(d.clone());
                     let outline = d.outline();
                     tell(Event::OpenedDjvu { seq, path: to.clone(), result: Ok((d, outline)) });
@@ -153,9 +154,16 @@ pub fn start(url: &str, seq: u64, tell: Tell) -> Result<(Download, PathBuf), Str
         if shared.stopped() {
             return;
         }
+        let finished = |d: &DjvuDoc| {
+            *d.loading.lock() = Some(false);
+            tell(Event::Wake);
+        };
         match (done, open) {
             (Err(e), None) => return tell(Event::Fetched { seq, path: to.clone(), result: Err(e) }),
-            (Err(e), Some(_)) => return tell(Event::Toast(format!("The download stopped: {e}"))),
+            (Err(e), Some(d)) => {
+                finished(&d);
+                tell(Event::Toast(format!("The download stopped: {e}")));
+            }
             (Ok(()), None) => return tell(Event::Fetched { seq, path: to.clone(), result: Ok(()) }),
             (Ok(()), Some(d)) => {
                 // Its pages may be files of their own.
@@ -165,16 +173,21 @@ pub fn start(url: &str, seq: u64, tell: Tell) -> Result<(Download, PathBuf), Str
                 }
                 let others = d.others();
                 let dir = to.parent().unwrap_or(Path::new("")).to_path_buf();
+                let mut failed = None;
                 for some in others.chunks(32) {
                     let files: Vec<_> = some.iter().filter(|n| Some(n.as_str()) != to.file_name().and_then(|n| n.to_str())).map(|n| (beside(&url, n), dir.join(n))).collect();
                     if let Err(e) = shared.run(&files, || {}) {
-                        if !shared.stopped() {
-                            tell(Event::Toast(format!("The download stopped: {e}")));
+                        if shared.stopped() {
+                            return;
                         }
-                        return;
+                        // The others may still be there.
+                        failed = Some(e);
                     }
                 }
-                tell(Event::Wake);
+                finished(&d);
+                if let Some(e) = failed {
+                    tell(Event::Toast(format!("Part of it can’t be downloaded: {e}")));
+                }
             }
         }
     };

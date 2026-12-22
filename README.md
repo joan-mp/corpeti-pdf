@@ -5,7 +5,7 @@ A fast, lightweight, pure-Rust desktop reader and document studio for **PDF**, *
 ## Features
 
 - **Fast PDF & DjVu reading** — multi-threaded rendering with a 64 MB tile cache, kinetic scrolling, PDF Layers (OCGs), Two-Page Spread, Split-Document view, and floating cross-reference hover previews (`Ctrl+Click` opens target in the opposite split pane).
-- **DjVu, all of it** — a decoder and encoder of our own: links, marks and notes, layers (text / paper / colours), gamma, built-in thumbnails, multi-file and directory-less documents, and pages that sharpen while the file is still arriving. Edit and save as DjVu, or convert to and from PDF.
+- **DjVu, read and written** — a decoder and encoder of our own, no DjVuLibre needed: links, marks and notes, layers (text / paper / colours), gamma, built-in thumbnails, multi-file and directory-less documents, and pages that sharpen while the file is still arriving. Edit and save as DjVu, or convert to and from PDF.
 - **Page organizer** — thumbnail sidebar (`F9`) with drag-to-reorder, rotate, duplicate, delete, merge/insert PDF and DjVu, cross-window page drag or copy/paste, and range/burst/chapter split.
 - **Annotations, Forms & Signing** — highlights with attached notes, underline/strikethrough, sticky notes, free-text with font/color/background styling, freehand ink, shapes (`Shift` constrains squares/circles/45° arrows/aspect ratio), interactive AcroForms, and drawn/imported signatures.
 - **Document Studio (`Ctrl+Shift+T`)** — true permanent redaction, metadata & EXIF inspector/scrubber, AES-256 (R6) encryption & unlock, PDF optimization/compression, vector watermarks & page numbers with live preview, PDF ↔ Markdown conversion, and visual/text PDF diff.

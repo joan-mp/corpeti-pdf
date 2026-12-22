@@ -46,6 +46,10 @@ pub struct DjvuDoc {
     /// Some of it is not there yet.
     partial: AtomicBool,
     looking: AtomicBool,
+    /// Whether our own download of it goes on, if it is one.
+    pub loading: Mutex<Option<bool>>,
+    /// More of it has come since it was opened.
+    grew: AtomicBool,
     /// How long the file was and when it was written, and since when.
     stamp: Mutex<(Option<(u64, SystemTime)>, Instant)>,
 }
@@ -68,6 +72,8 @@ impl DjvuDoc {
             show: Mutex::new(Show::ALL),
             notes: Mutex::default(),
             looking: AtomicBool::new(false),
+            loading: Mutex::new(None),
+            grew: AtomicBool::new(false),
             stamp: Mutex::new((stamp, Instant::now())),
         }))
     }
@@ -99,6 +105,16 @@ impl DjvuDoc {
 
     pub fn is_partial(&self) -> bool {
         self.partial.load(Ordering::Relaxed)
+    }
+
+    /// Whether more is likely to come, and it is not just an incomplete file.
+    pub fn is_arriving(&self) -> bool {
+        const LATELY: Duration = Duration::from_secs(60);
+        let (stamp, since) = *self.stamp.lock();
+        let lately = |t: SystemTime| t.elapsed().is_ok_and(|e| e < LATELY);
+        let guess = || stamp.is_some_and(|s| lately(s.1)) || self.grew.load(Ordering::Relaxed) && since.elapsed() < LATELY;
+        let loading = *self.loading.lock();
+        self.is_partial() && loading.unwrap_or_else(guess)
     }
 
     /// Whether a page is still to come, or some of it.
@@ -141,6 +157,7 @@ impl DjvuDoc {
         new.keep_from(&old);
         if self.stamp.lock().0 != now || !changed.is_empty() {
             *self.stamp.lock() = (now, Instant::now());
+            self.grew.store(true, Ordering::Relaxed);
         }
         *self.whole.lock() = whole;
         *self.doc.write() = Arc::new(new);
@@ -259,6 +276,12 @@ impl DjvuDoc {
         };
         let px = decoded.draw_some((full.0 as u32, full.1 as u32), part.map(|v| v as u32), (4 - quarters) % 4, show);
         Some((px, full))
+    }
+
+    /// A white page of its size.
+    pub fn empty_pdf_doc(&self, page: usize) -> Option<Arc<corpeti_core::Document>> {
+        let (w, h) = self.page_size_pt(page);
+        corpeti_core::edit::pdf_from_rgb_image(w, h, 1, 1, &[255; 3]).ok()
     }
 
     /// Rasterize a page into a PDF of its own, to print or to edit it, with
