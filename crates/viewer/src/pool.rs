@@ -93,6 +93,8 @@ pub enum RefKind {
     Equation,
     Citation,
     Section,
+    Definition,
+    Theorem,
     Footnote,
 }
 
@@ -105,9 +107,62 @@ impl RefKind {
             RefKind::Equation => Some("Equation"),
             RefKind::Citation => Some("Reference"),
             RefKind::Section => Some("Section"),
+            RefKind::Definition => Some("Definition"),
+            RefKind::Theorem => Some("Theorem"),
             RefKind::Footnote => Some("Footnote"),
         }
     }
+}
+
+/// Pack a short reference number/token (e.g. `"1.2.3"` from `"thm.1.2.3"` or `"definition 1.2.3"`)
+/// into a fixed `Copy` byte array for orphan-anchor healing across page breaks.
+pub fn extract_ref_hint(dest_name: Option<&str>, link_text: &str) -> [u8; 12] {
+    let mut out = [0u8; 12];
+    let pick_num = |s: &str| -> Option<String> {
+        // Find the last numeric dotted token like "1.2.3", "3.2", "12"
+        let mut best: Option<&str> = None;
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit() {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                    i += 1;
+                }
+                let tok = s[start..i].trim_end_matches('.');
+                if !tok.is_empty() && tok.len() <= 12 {
+                    best = Some(tok);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        best.map(str::to_string)
+    };
+    let chosen = pick_num(link_text).or_else(|| dest_name.and_then(pick_num));
+    if let Some(tok) = chosen {
+        let b = tok.as_bytes();
+        let n = b.len().min(out.len());
+        out[..n].copy_from_slice(&b[..n]);
+    }
+    out
+}
+
+fn hint_str(hint: &[u8; 12]) -> &str {
+    let len = hint.iter().position(|&b| b == 0).unwrap_or(hint.len());
+    std::str::from_utf8(&hint[..len]).unwrap_or("")
+}
+
+fn contains_token(hay: &str, tok: &str) -> bool {
+    if tok.is_empty() {
+        return false;
+    }
+    hay.match_indices(tok).any(|(idx, _)| {
+        let before_ok = idx == 0 || !hay.as_bytes()[idx - 1].is_ascii_alphanumeric();
+        let after = idx + tok.len();
+        let after_ok = after >= hay.len() || !hay.as_bytes()[after].is_ascii_alphanumeric();
+        before_ok && after_ok
+    })
 }
 
 /// Classify a PDF named destination string (e.g. LaTeX hyperref `"figure.1"`, `"cite.foo"`).
@@ -135,20 +190,11 @@ pub fn classify_dest_name(name: &str) -> RefKind {
         RefKind::Citation
     } else if has_prefix(&["hfootnote.", "footnote.", "fn.", "foot."]) {
         RefKind::Footnote
-    } else if has_prefix(&[
-        "section.",
-        "subsection.",
-        "subsubsection.",
-        "chapter.",
-        "appendix.",
-        "theorem.",
-        "lemma.",
-        "proposition.",
-        "corollary.",
-        "definition.",
-        "algorithm.",
-        "part.",
-    ]) {
+    } else if has_prefix(&["definition.", "defn.", "def."]) {
+        RefKind::Definition
+    } else if has_prefix(&["theorem.", "thm.", "lemma.", "lem.", "proposition.", "prop.", "corollary.", "cor."]) {
+        RefKind::Theorem
+    } else if has_prefix(&["section.", "subsection.", "subsubsection.", "chapter.", "appendix.", "algorithm.", "part."]) {
         RefKind::Section
     } else {
         RefKind::General
@@ -185,10 +231,13 @@ pub fn classify_link_text(link_text: &str, left_ctx: &str) -> RefKind {
     if contains_word(&ctx_low, &["footnote", "footnotes"]) {
         return RefKind::Footnote;
     }
-    if contains_word(
-        &ctx_low,
-        &["section", "sections", "sec", "chapter", "appendix", "theorem", "lemma", "corollary", "definition", "proposition", "algorithm"],
-    ) {
+    if contains_word(&ctx_low, &["definition", "definitions", "def", "defn"]) {
+        return RefKind::Definition;
+    }
+    if contains_word(&ctx_low, &["theorem", "theorems", "lemma", "lemmas", "proposition", "propositions", "corollary", "corollaries"]) {
+        return RefKind::Theorem;
+    }
+    if contains_word(&ctx_low, &["section", "sections", "sec", "chapter", "appendix", "algorithm"]) {
         return RefKind::Section;
     }
     // Bracketed citations like "[12]", "[1, 2]", or bare number right after '[' / ',' inside brackets
@@ -219,12 +268,18 @@ pub struct PreviewReq {
     /// Normalized vertical target inside the page (0 = top, 1000 = bottom).
     pub focus_y_milli: u16,
     pub kind: RefKind,
+    /// Optional short numeric label (e.g. `"1.2.3"`) used to heal LaTeX page-break orphan anchors.
+    pub hint_num: [u8; 12],
     pub width: u32,
     pub height: u32,
 }
 
 pub struct PreviewShot {
     pub req: PreviewReq,
+    /// Actual page rendered (may be `req.page + 1` when healing a LaTeX page-break orphan anchor).
+    pub page: usize,
+    /// Normalized target y on `self.page` (`0.0..=1.0`).
+    pub resolved_y: f64,
     /// Refined semantic reference kind (after optional target-page text analysis).
     pub kind: RefKind,
     pub w: u32,
@@ -1381,13 +1436,16 @@ fn analyze_preview_frame(
         }
         RefKind::Equation => 0.46,
         RefKind::Citation | RefKind::Footnote => 0.16,
-        RefKind::Section | RefKind::General => 0.14,
+        RefKind::Section | RefKind::Definition | RefKind::Theorem | RefKind::General => 0.14,
     };
 
     // 4) Smart horizontal framing (margin-trimmed & column-aware for high readability)
     let pad = 0.032;
     let (span_x0, span_x1) = if is_two_col
-        && matches!(kind, RefKind::Citation | RefKind::Section | RefKind::Footnote | RefKind::Equation | RefKind::General)
+        && matches!(
+            kind,
+            RefKind::Citation | RefKind::Section | RefKind::Definition | RefKind::Theorem | RefKind::Footnote | RefKind::Equation | RefKind::General
+        )
         && focus_x.is_some()
     {
         let fx = focus_x.unwrap();
@@ -1420,22 +1478,119 @@ fn analyze_preview_frame(
     PreviewFrame { kind, span_x0, span_x1, anchor_frac }
 }
 
+/// Detect classic LaTeX `hyperref` + `amsthm` page-break orphan anchors:
+/// `\refstepcounter` emits the PDF destination at the blank bottom margin of page `N`,
+/// then TeX pushes the entire Definition/Theorem/Proposition onto the top of page `N + 1`.
+/// Returns `Some(y_on_next_page)` when the target actually lives at the top of `next_ptxt`.
+fn heal_orphan_pagebreak_anchor(
+    cur_ptxt: Option<&PageText>,
+    cur_pw: f64,
+    cur_ph: f64,
+    next_ptxt: Option<&PageText>,
+    next_pw: f64,
+    next_ph: f64,
+    focus_y: f64,
+    kind: RefKind,
+    hint: &str,
+) -> Option<f64> {
+    if kind == RefKind::Figure || focus_y < 0.68 {
+        return None;
+    }
+    let next_lines = extract_norm_lines(next_ptxt?, next_pw, next_ph);
+    if next_lines.is_empty() {
+        return None;
+    }
+    let cur_lines = cur_ptxt.map(|t| extract_norm_lines(t, cur_pw, cur_ph)).unwrap_or_default();
+
+    // If the target label (e.g. "1.2.3") already appears near/below `focus_y` on the current page, keep it!
+    if !hint.is_empty()
+        && cur_lines
+            .iter()
+            .any(|(ly, _, _, s)| *ly >= focus_y - 0.05 && *ly <= focus_y + 0.25 && contains_token(s, hint))
+    {
+        return None;
+    }
+
+    // 1) Exact match: target number token appears near the top of the next page (skipping running header at y < 0.12
+    //    unless it actually starts with a statement/section keyword).
+    if !hint.is_empty() {
+        if let Some((ly, _, _, _)) = next_lines.iter().find(|(ly, _, _, s)| {
+            *ly >= 0.11
+                && *ly <= 0.45
+                && contains_token(s, hint)
+                && (starts_with_caption(
+                    s,
+                    &["definition", "theorem", "proposition", "lemma", "corollary", "remark", "example", "table", "section"],
+                ) || *ly >= 0.13)
+        }) {
+            return Some(*ly);
+        }
+    }
+
+    // 2) Fallback for unlabeled links: anchor sits in blank bottom margin (`focus_y > 0.76`) with zero
+    //    non-footer content lines below it on the current page -> jump to first body line on the next page.
+    let has_content_below = cur_lines.iter().any(|(ly, _, _, s)| {
+        let tr = s.trim();
+        *ly > focus_y + 0.015 && !(*ly > 0.88 && tr.len() <= 6)
+    });
+    if focus_y > 0.76 && !has_content_below {
+        if let Some((ly, _, _, _)) = next_lines.iter().find(|(ly, _, _, s)| *ly >= 0.12 && s.trim().len() >= 6) {
+            return Some(*ly);
+        }
+    }
+    None
+}
+
 impl Shared {
     fn render_preview_job(&self, req: PreviewReq, cancel: &Cancel) -> Option<PreviewShot> {
-        let entry = self.plan.read().get(req.page)?.clone();
-        let (pw, ph) = entry.size_pt();
+        let page_count = self.plan.read().len();
+        let mut target_page = req.page;
+        let mut entry = self.plan.read().get(target_page)?.clone();
+        let (mut pw, mut ph) = entry.size_pt();
         if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
             return None;
         }
         let out_w = req.width.max(32);
         let out_h = req.height.max(32);
         let focus_x = (req.focus_x_milli <= 1000).then(|| req.focus_x_milli as f64 / 1000.0);
-        let focus_y = (req.focus_y_milli as f64 / 1000.0).clamp(0.0, 1.0);
+        let mut focus_y = (req.focus_y_milli as f64 / 1000.0).clamp(0.0, 1.0);
 
-        let ptxt = self.text_of(req.page, cancel);
+        let mut ptxt = self.text_of(target_page, cancel);
         if let Some(t) = &ptxt {
-            self.state.lock().texts.entry(req.page).or_insert_with(|| t.clone());
+            self.state.lock().texts.entry(target_page).or_insert_with(|| t.clone());
         }
+
+        // Heal classic LaTeX page-break orphan anchors where the PDF destination stays at the blank
+        // bottom of page N while the actual Definition/Theorem starts at the top of page N+1.
+        let hint = hint_str(&req.hint_num);
+        if focus_y >= 0.68 && req.kind != RefKind::Figure && target_page + 1 < page_count {
+            if let Some(next_entry) = self.plan.read().get(target_page + 1).cloned() {
+                let (npw, nph) = next_entry.size_pt();
+                let next_ptxt = self.text_of(target_page + 1, cancel);
+                if let Some(t) = &next_ptxt {
+                    self.state.lock().texts.entry(target_page + 1).or_insert_with(|| t.clone());
+                }
+                if let Some(healed_y) = heal_orphan_pagebreak_anchor(
+                    ptxt.as_deref(),
+                    pw,
+                    ph,
+                    next_ptxt.as_deref(),
+                    npw,
+                    nph,
+                    focus_y,
+                    req.kind,
+                    hint,
+                ) {
+                    target_page += 1;
+                    entry = next_entry;
+                    pw = npw;
+                    ph = nph;
+                    ptxt = next_ptxt;
+                    focus_y = healed_y;
+                }
+            }
+        }
+
         let frame = analyze_preview_frame(ptxt.as_deref(), pw, ph, focus_x, focus_y, req.kind);
 
         let span_w = (frame.span_x1 - frame.span_x0).clamp(0.42, 1.0);
@@ -1453,7 +1608,7 @@ impl Shared {
 
         let px = match &entry.source {
             PageSource::Pdf(_) => {
-                let (renderer, page) = self.resolve_page(req.page)?;
+                let (renderer, page) = self.resolve_page(target_page)?;
                 let m = page_matrix(&page, scale).0.then(&Matrix::translate(-crop_x as f64, -crop_y as f64));
                 let img = renderer.render_with(&page, m, crop_w as u32, crop_h as u32, cancel)?;
                 img.pixmap.data().as_chunks::<4>().0.iter().map(|p| u32::from_be_bytes(*p) >> 8).collect()
@@ -1463,7 +1618,16 @@ impl Shared {
                 px
             }
         };
-        Some(PreviewShot { req, kind: frame.kind, w: crop_w as u32, h: crop_h as u32, marker_y, px })
+        Some(PreviewShot {
+            req,
+            page: target_page,
+            resolved_y: focus_y,
+            kind: frame.kind,
+            w: crop_w as u32,
+            h: crop_h as u32,
+            marker_y,
+            px,
+        })
     }
 }
 
@@ -2051,5 +2215,37 @@ mod tests {
 
         let eq_frame = analyze_preview_frame(Some(&ptxt), 612.0, 792.0, None, 0.50, RefKind::Equation);
         assert!((eq_frame.anchor_frac - 0.46).abs() < 0.05, "Equation should be vertically centered: {eq_frame:?}");
+
+        // Orphan LaTeX page-break anchor: PDF dest points to blank bottom of page N (y=0.825),
+        // while "Definition 1.2.3." actually starts at the top of page N+1.
+        let mut next_text = String::new();
+        let mut next_chars = Vec::new();
+        let mut add_next = |line_no: u32, y_pt: f32, s: &str| {
+            for (i, c) in s.chars().enumerate() {
+                let at = next_text.len() as u32;
+                next_text.push(c);
+                next_chars.push(corpeti_core::text::TextChar {
+                    at,
+                    line: line_no,
+                    rect: [72.0 + i as f32 * 5.0, y_pt, 77.0 + i as f32 * 5.0, y_pt + 10.0],
+                });
+            }
+            next_text.push('\n');
+        };
+        add_next(0, 70.0, "1.2 THE TANGENT SPACE");
+        add_next(1, 130.0, "Definition 1.2.3. Consider a smooth manifold M and its tangent bundle TM.");
+        let next_ptxt = PageText { text: next_text, chars: next_chars };
+        let healed = heal_orphan_pagebreak_anchor(
+            Some(&ptxt),
+            595.0,
+            842.0,
+            Some(&next_ptxt),
+            595.0,
+            842.0,
+            0.825,
+            RefKind::Definition,
+            "1.2.3",
+        );
+        assert!(healed.is_some_and(|y| y > 0.13 && y < 0.20), "expected healed y at Definition 1.2.3 on next page, got {healed:?}");
     }
 }
