@@ -262,7 +262,7 @@ impl ApplicationHandler<Event> for Shell {
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.measure(),
             WindowEvent::ModifiersChanged(m) => {
                 let s = m.state();
-                (self.app.ctrl, self.app.alt, self.app.shift) = (s.control_key(), s.alt_key(), s.shift_key());
+                self.app.set_modifiers(s.control_key(), s.alt_key(), s.shift_key());
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.app.point(Some((position.x, position.y)));
@@ -413,7 +413,11 @@ fn snapshot(args: &[String]) {
             "hold" => app.press(true, false),
             "scroll" => app.wheel(0.0, -v.parse::<f64>().unwrap_or(0.0) * k / app.reach(), true, false),
             "ctrl" => {
-                app.ctrl = v == "1";
+                app.set_modifiers(v == "1", app.alt, app.shift);
+                continue;
+            }
+            "shift" => {
+                app.set_modifiers(app.ctrl, app.alt, v == "1");
                 continue;
             }
             "type" => v.chars().for_each(|c| app.key(&Key::Character(c.to_string().into()), Some(&c.to_string()))),

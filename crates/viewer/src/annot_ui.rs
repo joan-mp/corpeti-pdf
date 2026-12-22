@@ -55,9 +55,9 @@ impl AnnotTool {
             AnnotTool::Note => "Sticky Note  N",
             AnnotTool::FreeText => "Free-Text  T",
             AnnotTool::Ink => "Freehand Pen  P",
-            AnnotTool::Arrow => "Arrow  A",
-            AnnotTool::Rect => "Rectangle  R",
-            AnnotTool::Circle => "Circle / Ellipse  O",
+            AnnotTool::Arrow => "Arrow (Shift: 45°)  A",
+            AnnotTool::Rect => "Rectangle (Shift: Square)  R",
+            AnnotTool::Circle => "Circle / Ellipse (Shift: Circle)  O",
             AnnotTool::Sign => "Sign PDF  G",
         }
     }
@@ -145,7 +145,7 @@ pub enum AnnotDraft {
     Ink { page: usize, pts: Vec<(f64, f64)> },
     Shape { page: usize, from: (f64, f64), to: (f64, f64) },
     MoveAnnot { page: usize, index: usize, start: (f64, f64), last: (f64, f64), moved: bool, pushed_undo: bool },
-    ResizeRect { page: usize, index: usize, anchor: (f64, f64) },
+    ResizeRect { page: usize, index: usize, anchor: (f64, f64), orig_size: (f64, f64) },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1759,6 +1759,58 @@ pub fn text_boxes_to_quads(boxes: &[[f32; 4]], crop: Rect, rot: i32) -> Vec<[f64
     out
 }
 
+/// Apply Shift-key geometric constraints when drawing a shape or arrow:
+/// - `Arrow`: snaps angle to the nearest multiple of 45° while preserving length.
+/// - `Rect` / `Circle`: constrains to a perfect square or circle (circumference).
+pub fn constrain_shape_end(tool: AnnotTool, from: (f64, f64), pt: (f64, f64), shift: bool) -> (f64, f64) {
+    if !shift {
+        return pt;
+    }
+    let (dx, dy) = (pt.0 - from.0, pt.1 - from.1);
+    match tool {
+        AnnotTool::Arrow => {
+            let len = dx.hypot(dy);
+            if len <= 1e-6 {
+                return pt;
+            }
+            let step = std::f64::consts::FRAC_PI_4;
+            let ang = (dy.atan2(dx) / step).round() * step;
+            (from.0 + len * ang.cos(), from.1 + len * ang.sin())
+        }
+        AnnotTool::Rect | AnnotTool::Circle => {
+            let side = dx.abs().max(dy.abs());
+            let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+            let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+            (from.0 + sx * side, from.1 + sy * side)
+        }
+        _ => pt,
+    }
+}
+
+/// Compute resized rectangle from `anchor` toward `pt`, preserving `orig_size`
+/// aspect ratio when `keep_ratio` (Shift) is held.
+pub fn constrain_resize_rect(
+    anchor: (f64, f64),
+    pt: (f64, f64),
+    orig_size: (f64, f64),
+    keep_ratio: bool,
+) -> Rect {
+    let (ax, ay) = anchor;
+    let (dx, dy) = (pt.0 - ax, pt.1 - ay);
+    let (w, h) = if keep_ratio {
+        let ow = orig_size.0.max(1.0);
+        let oh = orig_size.1.max(1.0);
+        let min_s = (18.0 / ow).max(14.0 / oh);
+        let s = (dx.abs() / ow).max(dy.abs() / oh).max(min_s);
+        (ow * s, oh * s)
+    } else {
+        (dx.abs().max(18.0), dy.abs().max(14.0))
+    };
+    let ex = ax + if dx < 0.0 { -w } else { w };
+    let ey = ay + if dy > 0.0 { h } else { -h };
+    Rect::new(ax, ay, ex, ey)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1782,5 +1834,31 @@ mod tests {
         let map_r = |r: Rect| Area::new(r.x0 as f32, r.y0 as f32, r.width() as f32, r.height() as f32);
         draw_one_annotation(&mut p, &arrow, &map, &map_r, 1.0, false);
         assert!(hit_test_annotation(&arrow, (11.5, 11.0), 8.0));
+    }
+
+    #[test]
+    fn shift_constrains_shapes_arrows_and_aspect_ratio_resize() {
+        // 1) Square / Circle constraint
+        let sq = constrain_shape_end(AnnotTool::Rect, (100.0, 200.0), (180.0, 150.0), true);
+        assert!(((sq.0 - 100.0).abs() - (sq.1 - 200.0).abs()).abs() < 1e-6);
+        assert!((sq.0 - 180.0).abs() < 1e-6 && (sq.1 - 120.0).abs() < 1e-6);
+
+        let ci = constrain_shape_end(AnnotTool::Circle, (100.0, 200.0), (70.0, 290.0), true);
+        assert!(((ci.0 - 100.0).abs() - (ci.1 - 200.0).abs()).abs() < 1e-6);
+        assert!((ci.0 - 10.0).abs() < 1e-6 && (ci.1 - 290.0).abs() < 1e-6);
+
+        // 2) Arrow snaps to multiples of 45°
+        let a0 = constrain_shape_end(AnnotTool::Arrow, (0.0, 0.0), (100.0, 12.0), true);
+        assert!(a0.1.abs() < 1e-6 && a0.0 > 100.0);
+        let a45 = constrain_shape_end(AnnotTool::Arrow, (0.0, 0.0), (100.0, 82.0), true);
+        assert!((a45.0 - a45.1).abs() < 1e-6 && a45.0 > 0.0);
+        let a90 = constrain_shape_end(AnnotTool::Arrow, (0.0, 0.0), (-8.0, -100.0), true);
+        assert!(a90.0.abs() < 1e-6 && a90.1 < -100.0);
+
+        // 3) Aspect-ratio resize preserves original 2:1 ratio
+        let r = constrain_resize_rect((100.0, 300.0), (400.0, 250.0), (200.0, 100.0), true);
+        assert!((r.width() - 300.0).abs() < 1e-6);
+        assert!((r.height() - 150.0).abs() < 1e-6);
+        assert!((r.width() / r.height() - 2.0).abs() < 1e-6);
     }
 }

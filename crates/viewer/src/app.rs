@@ -5959,12 +5959,14 @@ impl App {
                     let bounds = ann.bounds();
                     let a = annot_ui::page_rect_to_area(&placed, crop, rot, pane, self.k, bounds);
                     let handle = Area::new(a.x + a.w - 6.0, a.y + a.h - 6.0, 14.0, 14.0);
-                    handle.has(x, y).then_some((bounds.x0, bounds.y1))
+                    handle
+                        .has(x, y)
+                        .then_some(((bounds.x0, bounds.y1), (bounds.width().max(1.0), bounds.height().max(1.0))))
                 });
-                if let Some(anchor) = resize_hit {
+                if let Some((anchor, orig_size)) = resize_hit {
                     if let Some(b) = &mut self.book {
                         b.annot.push_undo();
-                        b.annot.draft = Some(AnnotDraft::ResizeRect { page, index: sidx, anchor });
+                        b.annot.draft = Some(AnnotDraft::ResizeRect { page, index: sidx, anchor, orig_size });
                     }
                     self.drag = Drag::Annot;
                     return true;
@@ -6116,9 +6118,22 @@ impl App {
         false
     }
 
+    pub fn set_modifiers(&mut self, ctrl: bool, alt: bool, shift: bool) {
+        let shift_changed = self.shift != shift;
+        (self.ctrl, self.alt, self.shift) = (ctrl, alt, shift);
+        if shift_changed && matches!(self.drag, Drag::Annot) {
+            if let Some((x, y)) = self.pointer {
+                self.annot_drag_to(x, y);
+                self.dirty = true;
+            }
+        }
+    }
+
     fn annot_drag_to(&mut self, x: f32, y: f32) {
+        let shift = self.shift;
         let Some((page, _, _, _, _, pt)) = self.pdf_hit_page(x, y) else { return };
         let Some(b) = &mut self.book else { return };
+        let tool = b.annot.tool;
         let Some(draft) = &mut b.annot.draft else { return };
         match draft {
             AnnotDraft::TextMarkup { page: dp, end, .. } if *dp == page => *end = pt,
@@ -6127,7 +6142,9 @@ impl App {
                     pts.push(pt);
                 }
             }
-            AnnotDraft::Shape { page: dp, to, .. } if *dp == page => *to = pt,
+            AnnotDraft::Shape { page: dp, from, to } if *dp == page => {
+                *to = annot_ui::constrain_shape_end(tool, *from, pt, shift);
+            }
             AnnotDraft::MoveAnnot { page: dp, index, start, last, moved, pushed_undo } if *dp == page => {
                 if !*moved && (pt.0 - start.0).hypot(pt.1 - start.1) > 3.0 {
                     *moved = true;
@@ -6152,14 +6169,8 @@ impl App {
                     }
                 }
             }
-            AnnotDraft::ResizeRect { page: dp, index, anchor } if *dp == page => {
-                let (ax, ay) = *anchor;
-                let new_r = corpeti_core::geom::Rect::new(
-                    ax.min(pt.0),
-                    ay.min(pt.1),
-                    ax.max(pt.0).max(ax.min(pt.0) + 18.0),
-                    ay.max(pt.1).max(ay.min(pt.1) + 14.0),
-                );
+            AnnotDraft::ResizeRect { page: dp, index, anchor, orig_size } if *dp == page => {
+                let new_r = annot_ui::constrain_resize_rect(*anchor, pt, *orig_size, shift);
                 if let Some(ann) = b.annot.per_page.get_mut(&page).and_then(|l| l.get_mut(*index)) {
                     match ann {
                         Annotation::Signature { rect, .. }
@@ -7210,6 +7221,83 @@ mod tests {
         assert!(
             app.book.as_ref().unwrap().annot.note_edit.is_none(),
             "clicking StrikeOut must NOT open a note editor"
+        );
+    }
+
+    #[test]
+    fn shift_constrains_annotation_shapes_arrows_and_aspect_ratio_resizes() {
+        let pdf = b"%PDF-1.7\n\
+            1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+            2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj\n\
+            3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] >> endobj\n";
+        let doc = Document::from_bytes(pdf.to_vec()).unwrap();
+        let mut app = App::new(Arc::new(|_| {}));
+        app.resize(1200, 800, 1.0);
+        app.show(PathBuf::from("shift.pdf"), doc);
+        app.book.as_mut().unwrap().annot.open = true;
+        app.layout();
+
+        // 1) Shift + Rect -> perfect square (even with non-square drag)
+        app.book.as_mut().unwrap().annot.tool = AnnotTool::Rect;
+        app.set_modifiers(false, false, true);
+        app.point(Some((350.0, 220.0)));
+        app.press(true, false);
+        app.point(Some((500.0, 290.0)));
+        app.press(false, false);
+        let sq = app.book.as_ref().unwrap().annot.per_page[&0][0].bounds();
+        assert!((sq.width() - sq.height()).abs() < 1e-4, "Shift+Rect must be a perfect square: {sq:?}");
+
+        // 2) Shift + Circle -> perfect circumference (width == height)
+        app.book.as_mut().unwrap().annot.tool = AnnotTool::Circle;
+        app.point(Some((550.0, 220.0)));
+        app.press(true, false);
+        app.point(Some((620.0, 360.0)));
+        app.press(false, false);
+        let ci = app.book.as_ref().unwrap().annot.per_page[&0][1].bounds();
+        assert!((ci.width() - ci.height()).abs() < 1e-4, "Shift+Circle must be a perfect circle: {ci:?}");
+
+        // 3) Shift + Arrow -> snaps to multiple of 45° (test ~40° drag -> exact 45°)
+        app.book.as_mut().unwrap().annot.tool = AnnotTool::Arrow;
+        app.point(Some((350.0, 450.0)));
+        app.press(true, false);
+        app.point(Some((490.0, 560.0)));
+        app.press(false, false);
+        match &app.book.as_ref().unwrap().annot.per_page[&0][2] {
+            Annotation::Arrow { from, to, .. } => {
+                let dx = (to.0 - from.0).abs();
+                let dy = (to.1 - from.1).abs();
+                assert!((dx - dy).abs() < 1e-4, "Shift+Arrow diagonal must snap to 45°: dx={dx} dy={dy}");
+            }
+            other => panic!("expected Arrow, got {other:?}"),
+        }
+
+        // 4) Draw a non-square 2:1 rectangle (without Shift), then resize its handle WITH Shift -> preserves exact ratio!
+        app.set_modifiers(false, false, false);
+        app.book.as_mut().unwrap().annot.tool = AnnotTool::Rect;
+        app.point(Some((400.0, 520.0)));
+        app.press(true, false);
+        app.point(Some((600.0, 620.0)));
+        app.press(false, false);
+        let orig = app.book.as_ref().unwrap().annot.per_page[&0][3].bounds();
+        let orig_ratio = orig.width() / orig.height();
+        assert!((orig_ratio - 2.0).abs() < 0.05, "expected ~2:1 rect, got {orig_ratio}");
+
+        // Grab bottom-right resize handle of selected rect #3 and drag with Shift held
+        app.book.as_mut().unwrap().annot.tool = AnnotTool::Select;
+        app.book.as_mut().unwrap().annot.selected = Some((0, 3));
+        let (placed, crop, rot, pane) = app.pdf_page_screen_info(0).unwrap();
+        let a = annot_ui::page_rect_to_area(&placed, crop, rot, pane, app.k, orig);
+        app.point(Some(((a.x + a.w) as f64, (a.y + a.h) as f64)));
+        app.press(true, false);
+        app.point(Some(((a.x + a.w + 100.0) as f64, (a.y + a.h + 15.0) as f64)));
+        // Press Shift mid-drag -> must immediately snap to preserve orig_ratio!
+        app.set_modifiers(false, false, true);
+        app.press(false, false);
+        let resized = app.book.as_ref().unwrap().annot.per_page[&0][3].bounds();
+        let new_ratio = resized.width() / resized.height();
+        assert!(
+            (new_ratio - orig_ratio).abs() < 1e-4,
+            "Shift+Resize must preserve aspect ratio: orig={orig_ratio} new={new_ratio}"
         );
     }
 }
