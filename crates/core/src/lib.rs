@@ -6,6 +6,7 @@ pub mod color;
 pub mod content;
 pub mod crypt;
 pub mod diff;
+pub mod djvu;
 pub mod document;
 pub mod edit;
 pub mod error;
