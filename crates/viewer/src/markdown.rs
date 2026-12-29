@@ -1783,6 +1783,16 @@ impl MdLayout {
                     let sy = pane.y + r.y_base - scroll_y;
                     let r_end = r.char_start + r.text.len();
 
+                    if r.kbd_bg {
+                        let ka = Area::new(sx - 4.0, sy - r.size * 0.86, r.w + 8.0, r.size * 1.20);
+                        p.rect(ka, 4.0, RAISED, 1.0);
+                        p.stroke_rect(ka, 4.0, 1.0, [0x58, 0x5c, 0x66], 0.9);
+                    } else if r.code_bg {
+                        p.rect(Area::new(sx - 3.5, sy - r.size * 0.84, r.w + 7.0, r.size * 1.16), 4.0, INLINE_CODE_BG, 1.0);
+                    } else if r.mark_bg {
+                        p.rect(Area::new(sx - 2.0, sy - r.size * 0.84, r.w + 4.0, r.size * 1.16), 3.0, MARK_BG, 0.9);
+                    }
+
                     if let Some((sa, sb)) = sel {
                         if sb > r.char_start && sa < r_end {
                             let lo = sa.max(r.char_start) - r.char_start;
@@ -1808,15 +1818,6 @@ impl MdLayout {
                         }
                     }
 
-                    if r.kbd_bg {
-                        let ka = Area::new(sx - 4.0, sy - r.size * 0.86, r.w + 8.0, r.size * 1.20);
-                        p.rect(ka, 4.0, RAISED, 1.0);
-                        p.stroke_rect(ka, 4.0, 1.0, [0x58, 0x5c, 0x66], 0.9);
-                    } else if r.code_bg {
-                        p.rect(Area::new(sx - 3.5, sy - r.size * 0.84, r.w + 7.0, r.size * 1.16), 4.0, INLINE_CODE_BG, 1.0);
-                    } else if r.mark_bg {
-                        p.rect(Area::new(sx - 2.0, sy - r.size * 0.84, r.w + 4.0, r.size * 1.16), 3.0, MARK_BG, 0.9);
-                    }
                     p.text_styled(r.style, &r.text, sx, sy, r.size, r.color);
                     if r.underline {
                         p.rect(Area::new(sx, sy + 2.0, r.w, 1.0), 0.0, r.color, 0.55);
@@ -2640,19 +2641,30 @@ impl Builder<'_> {
         struct Piece<'a> {
             text: &'a str,
             span: &'a Span,
+            span_idx: usize,
             style: Style,
             sz: f32,
             w: f32,
             is_space: bool,
             kind: PieceKind,
         }
+        let pill_pad = |sp: &Span| -> f32 {
+            if sp.kbd {
+                4.0
+            } else if sp.code {
+                3.5
+            } else {
+                0.0
+            }
+        };
 
         let mut pieces = Vec::new();
-        for sp in spans {
+        for (span_idx, sp) in spans.iter().enumerate() {
             if sp.hard_break {
                 pieces.push(Piece {
                     text: "",
                     span: sp,
+                    span_idx,
                     style: Style::Regular,
                     sz: size,
                     w: 0.0,
@@ -2676,6 +2688,7 @@ impl Builder<'_> {
                         pieces.push(Piece {
                             text: &sp.text,
                             span: sp,
+                            span_idx,
                             style: Style::Regular,
                             sz: size,
                             w: dw + 4.0,
@@ -2695,6 +2708,7 @@ impl Builder<'_> {
                         pieces.push(Piece {
                             text: &sp.text,
                             span: sp,
+                            span_idx,
                             style: Style::Regular,
                             sz: size,
                             w: w + 4.0,
@@ -2714,6 +2728,7 @@ impl Builder<'_> {
                 pieces.push(Piece {
                     text: &sp.text,
                     span: sp,
+                    span_idx,
                     style: Style::Math,
                     sz: size * 1.04,
                     w,
@@ -2740,7 +2755,7 @@ impl Builder<'_> {
                 }
                 let tok = &sp.text[start..idx];
                 let w = self.fonts.width_styled(style, tok, sz);
-                pieces.push(Piece { text: tok, span: sp, style, sz, w, is_space: is_sp, kind: PieceKind::Text });
+                pieces.push(Piece { text: tok, span: sp, span_idx, style, sz, w, is_space: is_sp, kind: PieceKind::Text });
             }
         }
 
@@ -2755,23 +2770,53 @@ impl Builder<'_> {
             }
             let cur_w = *line_ws.last().unwrap();
             let cur_empty = lines.last().unwrap().is_empty();
+            let pad = pill_pad(pc.span);
             if pc.is_space && cur_empty {
-                continue;
+                let prev_same_pill = pad > 0.0
+                    && lines.len() >= 2
+                    && lines[lines.len() - 2]
+                        .last()
+                        .is_some_and(|&prev| pieces[prev].span_idx == pc.span_idx);
+                if pad == 0.0 || prev_same_pill {
+                    continue;
+                }
             }
-            let extra = if pc.span.code || pc.span.kbd { 8.0 } else { 0.0 };
+            let same_pill = pad > 0.0
+                && lines
+                    .last()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|&prev| pieces[prev].span_idx == pc.span_idx);
+            let extra = if pad > 0.0 && !same_pill { pad * 2.0 } else { 0.0 };
             if !cur_empty && cur_w + pc.w + extra > max_w && !pc.is_space {
                 lines.push(Vec::new());
                 line_ws.push(0.0);
+                lines.last_mut().unwrap().push(pi);
+                *line_ws.last_mut().unwrap() += pc.w + pad * 2.0;
+            } else {
+                lines.last_mut().unwrap().push(pi);
+                *line_ws.last_mut().unwrap() += pc.w + extra;
             }
-            lines.last_mut().unwrap().push(pi);
-            *line_ws.last_mut().unwrap() += pc.w + if pc.span.code || pc.span.kbd { 6.0 } else { 0.0 };
         }
 
         let default_asc = size * 0.96;
         let default_desc = (line_h - default_asc).max(size * 0.32);
-        for (li, line_pcs) in lines.into_iter().enumerate() {
+        let total_lines = lines.len();
+        for li in 0..total_lines {
+            let line_pcs = &lines[li];
+            let next_first_span = lines
+                .get(li + 1)
+                .and_then(|nxt| nxt.first())
+                .map(|&pi| pieces[pi].span_idx);
             let mut end = line_pcs.len();
-            while end > 0 && pieces[line_pcs[end - 1]].is_space {
+            while end > 0 {
+                let pc = &pieces[line_pcs[end - 1]];
+                if !pc.is_space {
+                    break;
+                }
+                if pill_pad(pc.span) > 0.0 && next_first_span != Some(pc.span_idx) {
+                    break;
+                }
                 end -= 1;
             }
             let slice = &line_pcs[..end];
@@ -2795,10 +2840,15 @@ impl Builder<'_> {
                     _ => {}
                 }
             }
-            let used_w: f32 = slice
-                .iter()
-                .map(|&pi| pieces[pi].w + if pieces[pi].span.code || pieces[pi].span.kbd { 6.0 } else { 0.0 })
-                .sum();
+            let mut used_w = 0.0f32;
+            for (i, &pi) in slice.iter().enumerate() {
+                let pc = &pieces[pi];
+                used_w += pc.w;
+                let pad = pill_pad(pc.span);
+                if pad > 0.0 && (i == 0 || pieces[slice[i - 1]].span_idx != pc.span_idx) {
+                    used_w += pad * 2.0;
+                }
+            }
             let mut cx = match align {
                 Align::Left => x0,
                 Align::Center => x0 + ((max_w - used_w) / 2.0).max(0.0),
@@ -2855,7 +2905,9 @@ impl Builder<'_> {
                 let mut m = k + 1;
                 while m < slice.len() {
                     let nxt = &pieces[slice[m]];
-                    if matches!(nxt.kind, PieceKind::Text)
+                    let same_pill = (first.span.code || first.span.kbd) && nxt.span_idx == first.span_idx;
+                    let merge_plain = !first.span.code
+                        && !first.span.kbd
                         && nxt.style == first.style
                         && nxt.span.code == first.span.code
                         && nxt.span.kbd == first.span.kbd
@@ -2863,10 +2915,8 @@ impl Builder<'_> {
                         && nxt.span.sub == first.span.sub
                         && nxt.span.sup == first.span.sup
                         && nxt.span.strike == first.span.strike
-                        && nxt.span.link == first.span.link
-                        && !first.span.code
-                        && !first.span.kbd
-                    {
+                        && nxt.span.link == first.span.link;
+                    if matches!(nxt.kind, PieceKind::Text) && (same_pill || merge_plain) {
                         text.push_str(nxt.text);
                         w += nxt.w;
                         m += 1;
@@ -2874,7 +2924,7 @@ impl Builder<'_> {
                         break;
                     }
                 }
-                let pad_pill = if first.span.code || first.span.kbd { 3.0 } else { 0.0 };
+                let pad_pill = pill_pad(first.span);
                 cx += pad_pill;
                 let color = if first.span.link.is_some() {
                     ACCENT
@@ -3054,5 +3104,79 @@ Term
         let y_mid = lay.line_to_y(3.0);
         let l_back = lay.y_to_line(y_mid);
         assert!((l_back - 3.0).abs() < 0.05, "roundtrip line_to_y/y_to_line: {l_back}");
+    }
+
+    #[test]
+    fn inline_code_with_spaces_merges_into_single_run_per_line() {
+        let fonts = Fonts::default();
+
+        // Single inline code span with spaces stays as one TextRun / one pill
+        let blocks = parse("- **What each part does:** `./thicket docs`.\n");
+        let lay = MdLayout::build(&blocks, &fonts, 800.0, 1.0, 1);
+        let code_runs: Vec<&TextRun> = lay
+            .cmds
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::Run(r) if r.code_bg => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(code_runs.len(), 1, "expected 1 code run, got {:?}", code_runs);
+        assert_eq!(code_runs[0].text, "./thicket docs");
+        let expected_w = fonts.width_styled(Style::Mono, "./thicket docs", code_runs[0].size);
+        assert!((code_runs[0].w - expected_w).abs() < 0.01);
+
+        // Adjacent distinct <kbd> and <code> spans remain separate pills, while spaces inside one stay merged
+        let blocks2 = parse("Press <kbd>Ctrl</kbd><kbd>Shift + S</kbd> or <code>a b</code><code>c d</code>.\n");
+        let lay2 = MdLayout::build(&blocks2, &fonts, 800.0, 1.0, 1);
+        let kbd_texts: Vec<&str> = lay2
+            .cmds
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::Run(r) if r.kbd_bg => Some(r.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kbd_texts, vec!["Ctrl", "Shift + S"]);
+        let code_texts: Vec<&str> = lay2
+            .cmds
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::Run(r) if r.code_bg => Some(r.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(code_texts, vec!["a b", "c d"]);
+
+        // Long inline code with spaces wraps cleanly across lines with one run per wrapped line
+        let blocks3 = parse("Run `alpha beta gamma delta epsilon zeta eta theta`.\n");
+        let lay3 = MdLayout::build(&blocks3, &fonts, 260.0, 1.0, 1);
+        let wrapped_runs: Vec<&TextRun> = lay3
+            .cmds
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::Run(r) if r.code_bg => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert!(wrapped_runs.len() >= 2, "expected wrapped code runs, got {:?}", wrapped_runs);
+        for r in &wrapped_runs {
+            assert!(!r.text.starts_with(' ') && !r.text.ends_with(' '), "wrapped run should not have dangling edge spaces: {:?}", r.text);
+        }
+        let rejoined = wrapped_runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join(" ");
+        assert_eq!(rejoined, "alpha beta gamma delta epsilon zeta eta theta");
+
+        // Standalone single-space inline code is preserved
+        let blocks4 = parse("Use ` ` to separate.\n");
+        let lay4 = MdLayout::build(&blocks4, &fonts, 800.0, 1.0, 1);
+        let space_runs: Vec<&str> = lay4
+            .cmds
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::Run(r) if r.code_bg => Some(r.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(space_runs, vec![" "]);
     }
 }
